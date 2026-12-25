@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { ref, onMounted, onBeforeUnmount, watch } from 'vue'
 import { useCanvasCompositor } from '../../composables/useCanvasCompositor'
+import { normalizeReplaySignals, type ReplaySignalsState } from '../../composables/useReplayController'
 import { getReplayMetadata, getReplaySignals, getReplayVideoUrl } from '../../api'
 import type { StoryboardCamera } from '../../types/api'
 
@@ -33,7 +34,7 @@ const canvasRef = ref<HTMLCanvasElement | null>(null)
 const videoRef = ref<HTMLVideoElement | null>(null)
 
 const metadata = ref<any>(null)
-const signals = ref<any>(null)
+const signals = ref<ReplaySignalsState | null>(null)
 const loading = ref(true)
 const loadError = ref<string | null>(null)
 /** Local time the <video> is *supposed* to be at, in seconds. */
@@ -63,7 +64,7 @@ async function loadCameraData(): Promise<void> {
       getReplaySignals(props.camera.alert_id).catch(() => null),
     ])
     metadata.value = meta
-    signals.value = sig
+    signals.value = sig ? normalizeReplaySignals(sig) : null
     fps.value = meta?.fps || 15
     frameCount.value = meta?.frame_count || 0
     if (fps.value > 0 && frameCount.value > 0) {
@@ -140,8 +141,19 @@ function onVideoLoadedMetadata(): void {
   applyMasterTime()
 }
 
+function onVideoPlay(): void {
+  compositor.playing.value = true
+  compositor.start()
+}
+
+function onVideoPause(): void {
+  compositor.playing.value = false
+  compositor.renderOnce()
+}
+
 function onVideoError(): void {
   const el = videoRef.value
+  compositor.playing.value = false
   loadError.value = el?.error ? `视频错误 (code=${el.error.code})` : '视频加载失败'
 }
 
@@ -158,6 +170,7 @@ function applyMasterTime(): void {
   inRange.value = within
 
   if (!within) {
+    compositor.playing.value = false
     if (!vid.paused) vid.pause()
     // Clamp currentTime to the closer edge so the next resume picks up
     // smoothly when masterTime re-enters range.
@@ -173,6 +186,7 @@ function applyMasterTime(): void {
   }
   vid.playbackRate = Math.max(0.0625, Math.min(16, props.speed))
 
+  compositor.playing.value = props.playing
   if (props.playing && vid.paused) {
     // safePlay: ignore AbortError from user toggles during buffering.
     vid.play().catch(() => { /* ignored */ })
@@ -203,6 +217,10 @@ watch(() => props.masterTime, () => {
       playsinline
       style="display: none"
       @loadedmetadata="onVideoLoadedMetadata"
+      @play="onVideoPlay"
+      @pause="onVideoPause"
+      @ended="onVideoPause"
+      @seeked="compositor.renderOnce()"
       @error="onVideoError"
     />
     <canvas ref="canvasRef" class="storyboard-canvas" />

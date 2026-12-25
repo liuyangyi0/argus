@@ -147,6 +147,24 @@ def test_scene_job_refuses_claimed_ok_calibration_without_a_sealed_sidecar(scene
     scene_job.registry.register.assert_not_called()
 
 
+def test_scene_job_checks_calibration_against_camera_before_registration(scene_job, monkeypatch):
+    from contextlib import nullcontext
+
+    scene_job.executor._camera_manager = Mock()
+    scene_job.executor._camera_manager.get_camera_config.return_value = SimpleNamespace(
+        anomaly=SimpleNamespace(inference_backend="torch-cuda", threshold=0.7),
+    )
+    monkeypatch.setattr(scene_job.executor, "_training_mode_guard", lambda **_: nullcontext())
+    path = Path(scene_job.trainer.train.return_value.model_path).parent / "calibration.json"
+    calibration = json.loads(path.read_text(encoding="utf-8"))
+    calibration["sorted_scores"] = [0.1] * 34 + [1.0] * 16
+    path.write_text(json.dumps(calibration), encoding="utf-8")
+    with pytest.raises(ValueError, match="scene calibration.*cannot reach threshold 0.7"):
+        scene_job.executor._execute_head(scene_job.job)
+    scene_job.registry.register.assert_not_called()
+    scene_job.db.update_training_job.assert_not_called()
+
+
 @pytest.mark.parametrize("damage", ["one-score", "false-count", "nan", "unsorted", "thresholds", "alpha"])
 def test_scene_job_refuses_false_calibration_evidence_before_registration(scene_job, damage):
     artifact = Path(scene_job.trainer.train.return_value.model_path)

@@ -131,12 +131,32 @@ def _training_child(connection, plan, worker_ownership_path=None):
         connection.close()
         return
     finished = threading.Event()
-    def watch_parent():
-        try:
-            while connection.recv() != "cancel":
+    conn_lock = threading.Lock()
+    conn_closed = False
+
+    def _safe_send(payload: dict) -> None:
+        with conn_lock:
+            if conn_closed:
+                return
+            try:
+                connection.send(payload)
+            except (EOFError, OSError, ValueError):
                 pass
-        except (EOFError, OSError, ValueError):
-            pass
+
+    def watch_parent():
+        while not finished.is_set():
+            try:
+                with conn_lock:
+                    if conn_closed or finished.is_set():
+                        return
+                    has_msg = connection.poll(0.05)
+                    if not has_msg:
+                        continue
+                    msg = connection.recv()
+            except (EOFError, OSError, ValueError):
+                break
+            if msg == "cancel":
+                break
         if not finished.is_set():
             os._exit(2)
 
@@ -144,13 +164,18 @@ def _training_child(connection, plan, worker_ownership_path=None):
     try:
         from argus.core.task_training import execute_training_plan
         result = execute_training_plan(plan)
-        connection.send({"state": "complete", "result": result})
+        _safe_send({"state": "complete", "result": result})
     except Exception:
         # SDK paths/URLs and raw exception text never become API documents.
-        connection.send({"state": "failed", "error_code": "TRAINING_WORKER_FAILED"})
+        _safe_send({"state": "failed", "error_code": "TRAINING_WORKER_FAILED"})
     finally:
         finished.set()
-        connection.close()
+        with conn_lock:
+            conn_closed = True
+            try:
+                connection.close()
+            except (EOFError, OSError, ValueError):
+                pass
 
 
 class SpawnTrainingWorker:

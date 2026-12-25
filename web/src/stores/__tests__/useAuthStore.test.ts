@@ -126,4 +126,17 @@ describe('useAuthStore API envelope', () => {
     expect(cached).toEqual(first)
     expect(api.get).toHaveBeenCalledTimes(1)
   })
+
+  it('records authError and HTTP status on transient non-401 /api/me failure', async () => {
+    const { ApiError } = await import('../../types/api')
+    vi.mocked(api.get).mockRejectedValue(new ApiError({
+      httpStatus: 503,
+      message: 'service unavailable',
+    }))
+    const store = useAuthStore()
+
+    await expect(store.fetchCurrentUser()).resolves.toBeNull()
+    expect(store.lastErrorStatus).toBe(503)
+    expect(store.authError).toBe('service unavailable')
+  })
 })

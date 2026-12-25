@@ -8,13 +8,18 @@ from __future__ import annotations
 
 import base64
 import json
+import math
 import os
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import anyio
 from fastapi import APIRouter, Query, Request
 from fastapi.responses import Response, StreamingResponse
+from starlette.concurrency import run_in_threadpool
+from starlette.types import Receive, Scope, Send
 
+from argus.dashboard._security import is_safe_segment
 from argus.dashboard.api_contracts import (
     ReplayClipListResponse,
     ReplayClipMutationResponse,
@@ -48,6 +53,27 @@ _CORRELATION_WINDOW_SECONDS = 5.0
 _PRIVATE_MEDIA_CACHE = "private, max-age=3600"
 _MUTABLE_MEDIA_CACHE = "private, no-store"
 _RANGE_CHUNK_SIZE = 64 * 1024
+
+
+class _ReplayVideoResponse(StreamingResponse):
+    """Own the opened video file even when ASGI send fails before iteration starts."""
+
+    def __init__(self, content, *, video_file, **kwargs):
+        self._video_file = video_file
+        super().__init__(content, **kwargs)
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            with anyio.CancelScope(shield=True):
+                await run_in_threadpool(self._video_file.close)
+
+
+def _invalid_alert_id(alert_id: str):
+    if is_safe_segment(alert_id):
+        return None
+    return api_validation_error("无效的告警 ID")
 
 
 def _video_cache_control(store, alert_id: str) -> str:
@@ -152,6 +178,9 @@ def replay_metadata(request: Request, alert_id: str):
     """
     if not require_permission(request, "view_replay"):
         return api_forbidden("权限不足")
+    invalid = _invalid_alert_id(alert_id)
+    if invalid:
+        return invalid
 
     store = _get_recording_store(request)
     if store is None:
@@ -186,6 +215,9 @@ def replay_signals(request: Request, alert_id: str):
     """
     if not require_permission(request, "view_replay"):
         return api_forbidden("权限不足")
+    invalid = _invalid_alert_id(alert_id)
+    if invalid:
+        return invalid
 
     store = _get_recording_store(request)
     if store is None:
@@ -244,6 +276,9 @@ def replay_video(request: Request, alert_id: str):
     """
     if not require_permission(request, "view_replay"):
         return api_forbidden("权限不足")
+    invalid = _invalid_alert_id(alert_id)
+    if invalid:
+        return invalid
 
     store = _get_recording_store(request)
     if store is None:
@@ -272,55 +307,61 @@ def replay_video(request: Request, alert_id: str):
         return api_not_found("视频文件不存在")
 
     try:
-        file_size = os.fstat(video_file.fileno()).st_size
-    except OSError:
-        video_file.close()
-        return api_not_found("视频文件不存在")
-    range_header = request.headers.get("range")
-
-    def stream_open_file(start: int, content_length: int):
         try:
-            video_file.seek(start)
-            remaining = content_length
-            while remaining > 0:
-                chunk = video_file.read(min(_RANGE_CHUNK_SIZE, remaining))
-                if not chunk:
-                    break
-                remaining -= len(chunk)
-                yield chunk
-        finally:
+            file_size = os.fstat(video_file.fileno()).st_size
+        except OSError:
             video_file.close()
+            return api_not_found("视频文件不存在")
+        range_header = request.headers.get("range")
 
-    if range_header:
-        byte_range = _parse_single_byte_range(range_header, file_size)
-        if byte_range is None:
-            video_file.close()
-            return _range_not_satisfiable(file_size)
-        start, end = byte_range
-        content_length = end - start + 1
+        def stream_open_file(start: int, content_length: int):
+            try:
+                video_file.seek(start)
+                remaining = content_length
+                while remaining > 0:
+                    chunk = video_file.read(min(_RANGE_CHUNK_SIZE, remaining))
+                    if not chunk:
+                        break
+                    remaining -= len(chunk)
+                    yield chunk
+            finally:
+                video_file.close()
 
-        return StreamingResponse(
-            stream_open_file(start, content_length),
-            status_code=206,
+        if range_header:
+            byte_range = _parse_single_byte_range(range_header, file_size)
+            if byte_range is None:
+                video_file.close()
+                return _range_not_satisfiable(file_size)
+            start, end = byte_range
+            content_length = end - start + 1
+
+            return _ReplayVideoResponse(
+                stream_open_file(start, content_length),
+                video_file=video_file,
+                status_code=206,
+                media_type="video/mp4",
+                headers={
+                    "Content-Range": f"bytes {start}-{end}/{file_size}",
+                    "Accept-Ranges": "bytes",
+                    "Content-Length": str(content_length),
+                    "Cache-Control": cache_control,
+                },
+            )
+
+        # No Range header — stream the already-open file descriptor.
+        return _ReplayVideoResponse(
+            stream_open_file(0, file_size),
+            video_file=video_file,
             media_type="video/mp4",
             headers={
-                "Content-Range": f"bytes {start}-{end}/{file_size}",
                 "Accept-Ranges": "bytes",
-                "Content-Length": str(content_length),
+                "Content-Length": str(file_size),
                 "Cache-Control": cache_control,
             },
         )
-
-    # No Range header — stream the already-open file descriptor.
-    return StreamingResponse(
-        stream_open_file(0, file_size),
-        media_type="video/mp4",
-        headers={
-            "Accept-Ranges": "bytes",
-            "Content-Length": str(file_size),
-            "Cache-Control": cache_control,
-        },
-    )
+    except BaseException:
+        video_file.close()
+        raise
 
 
 @router.get("/{alert_id}/frame/{index}")
@@ -331,6 +372,9 @@ def replay_frame(request: Request, alert_id: str, index: int):
     """
     if not require_permission(request, "view_replay"):
         return api_forbidden("权限不足")
+    invalid = _invalid_alert_id(alert_id)
+    if invalid:
+        return invalid
 
     store = _get_recording_store(request)
     if store is None:
@@ -355,6 +399,9 @@ def replay_heatmap_frame(request: Request, alert_id: str, index: int):
     """Return a single heatmap overlay JPEG by index."""
     if not require_permission(request, "view_replay"):
         return api_forbidden("权限不足")
+    invalid = _invalid_alert_id(alert_id)
+    if invalid:
+        return invalid
 
     store = _get_recording_store(request)
     if store is None:
@@ -382,6 +429,8 @@ def replay_reference(
     time_str: str = Query(default="", alias="time", description="Reference time HH:MM:SS"),
     frame_offset_seconds: float = Query(
         default=0.0,
+        ge=-86400.0,
+        le=86400.0,
         description="Seconds to shift the reference frame relative to trigger time",
     ),
 ):
@@ -395,6 +444,11 @@ def replay_reference(
     """
     if not require_permission(request, "view_replay"):
         return api_forbidden("权限不足")
+    invalid = _invalid_alert_id(alert_id)
+    if invalid:
+        return invalid
+    if not math.isfinite(frame_offset_seconds):
+        return api_validation_error("frame_offset_seconds 必须为有限数值")
 
     store = _get_recording_store(request)
     if store is None:
@@ -548,6 +602,9 @@ async def pin_frame(
     """
     if not require_permission(request, "pin_frame"):
         return api_forbidden("权限不足")
+    invalid = _invalid_alert_id(alert_id)
+    if invalid:
+        return invalid
 
     store = _get_recording_store(request)
     if store is None:
@@ -575,6 +632,9 @@ async def add_clip(
     """
     if not require_permission(request, "pin_frame"):
         return api_forbidden("权限不足")
+    invalid = _invalid_alert_id(alert_id)
+    if invalid:
+        return invalid
 
     store = _get_recording_store(request)
     if store is None:
@@ -612,6 +672,9 @@ def delete_clip(request: Request, alert_id: str, index: int):
     """Remove a persisted clip by its array index."""
     if not require_permission(request, "pin_frame"):
         return api_forbidden("权限不足")
+    invalid = _invalid_alert_id(alert_id)
+    if invalid:
+        return invalid
 
     store = _get_recording_store(request)
     if store is None:
@@ -676,6 +739,9 @@ def replay_storyboard(request: Request, alert_id: str):
     """
     if not require_permission(request, "view_replay"):
         return api_forbidden("权限不足")
+    invalid = _invalid_alert_id(alert_id)
+    if invalid:
+        return invalid
 
     db = _get_db(request)
     if db is None:

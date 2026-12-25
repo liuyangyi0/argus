@@ -1,7 +1,6 @@
 <script setup lang="ts">
 import { computed, onUnmounted, ref, watch } from 'vue'
-import { getActivePinia } from 'pinia'
-import { useAuthStore } from '../../stores/useAuthStore'
+import { useOptionalAuthStore } from '../../stores/useAuthStore'
 import { useTrainingCandidateLedger, type ManualCandidateDraft } from '../../composables/useTrainingCandidateLedger'
 import type { TaskCandidateImportRequest } from '../../types/generated-openapi'
 import {
@@ -11,10 +10,10 @@ import {
   taskSampleImageUrl, suggestTaskAnnotations, type AnalysisTask,
 } from '../../api/analysisTasks'
 import { extractErrorMessage } from '../../utils/error'
+import { randomUUID } from '../../utils/uuid'
 
 const props = defineProps<{ task: AnalysisTask }>()
-const pinia = getActivePinia()
-const auth = pinia ? useAuthStore(pinia) : null
+const auth = useOptionalAuthStore()
 const username = computed(() => auth?.currentUser?.username ?? '')
 const role = computed(() => auth?.currentUser?.role ?? '')
 const canRegister = computed(() => !!username.value && ['admin', 'engineer'].includes(role.value))
@@ -50,7 +49,7 @@ let generation = 0
 let actionSequence = 0
 let refreshSequence = 0
 let disposed = false
-let createKey = crypto.randomUUID()
+let createKey = randomUUID()
 let timer: ReturnType<typeof setTimeout> | undefined
 const workflow = computed(() => workflows.value.find(row => row.workflow_id === workflowId.value))
 const manifest = computed(() => record(workflow.value?.manifest))
@@ -254,7 +253,7 @@ function download(payload: Record<string, unknown>, name: string) {
   setTimeout(() => URL.revokeObjectURL(url), 0)
 }
 async function create() {
-  await act(async current => { await createTaskWorkflow(props.task.task_id, createKey); if (current()) createKey = crypto.randomUUID() }, '已建立绑定当前配置的数据流程')
+  await act(async current => { await createTaskWorkflow(props.task.task_id, createKey); if (current()) createKey = randomUUID() }, '已建立绑定当前配置的数据流程')
 }
 async function exportDocument(target: 'cvat' | 'fiftyone' | 'training') {
   const taskId = props.task.task_id, id = workflowId.value, binding = canonical(taskBinding())
@@ -314,7 +313,7 @@ watch(workflowId, () => {
 watch(() => canonical([taskBinding(), manualCandidate.value?.phase, manualCandidate.value?.body,
   workflows.value.find(row => row.workflow_id === manualCandidate.value?.workflowId)]), () => { candidateConfirmed.value = false })
 watch([() => props.task.task_id, () => props.task.camera_id, username, role], () => {
-  generation += 1; createKey = crypto.randomUUID(); workflowId.value = ''; sampleId.value = ''; recipeId.value = ''
+  generation += 1; createKey = randomUUID(); workflowId.value = ''; sampleId.value = ''; recipeId.value = ''
   workflows.value = []; recipes.value = []; error.value = ''; notice.value = ''; busy.value = false
   candidateConfirmed.value = false; readFailed.value = false
   void refresh()

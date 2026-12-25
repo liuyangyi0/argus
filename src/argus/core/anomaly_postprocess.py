@@ -53,7 +53,13 @@ class AnomalyMapProcessor:
         if anomaly_map is None or anomaly_map.size == 0:
             return anomaly_map
 
-        working = anomaly_map.astype(np.float32).copy()
+        working = np.nan_to_num(
+            anomaly_map.astype(np.float32, copy=True),
+            nan=0.0,
+            posinf=1.0,
+            neginf=0.0,
+            copy=False,
+        )
 
         # Check if map is all zeros — skip processing
         if working.max() == 0:
@@ -99,7 +105,13 @@ class AnomalyMapProcessor:
         if anomaly_map is None or anomaly_map.size == 0:
             return []
 
-        working = anomaly_map.astype(np.float32)
+        working = np.nan_to_num(
+            anomaly_map.astype(np.float32, copy=True),
+            nan=0.0,
+            posinf=1.0,
+            neginf=0.0,
+            copy=False,
+        )
 
         # Threshold the map
         binary = (working >= threshold).astype(np.uint8) * 255

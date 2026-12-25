@@ -4,7 +4,13 @@ from __future__ import annotations
 
 from fastapi import APIRouter, Request
 
-from argus.dashboard.api_response import api_success, api_unavailable, api_validation_error
+from argus.dashboard.api_response import (
+    api_forbidden,
+    api_success,
+    api_unavailable,
+    api_validation_error,
+)
+from argus.dashboard.auth import require_permission
 
 router = APIRouter()
 
@@ -12,6 +18,9 @@ router = APIRouter()
 @router.get("/json")
 def tasks_list_json(request: Request):
     """JSON API: active tasks with progress."""
+    if not require_permission(request, "manage_training"):
+        return api_forbidden("权限不足")
+
     task_manager = getattr(request.app.state, "task_manager", None)
     if not task_manager:
         return api_success({"tasks": []})
@@ -35,6 +44,9 @@ def tasks_list_json(request: Request):
 @router.delete("/{task_id}")
 async def dismiss_task(request: Request, task_id: str):
     """Dismiss a completed/failed task."""
+    if not require_permission(request, "manage_training"):
+        return api_forbidden("权限不足")
+
     task_manager = getattr(request.app.state, "task_manager", None)
     if not task_manager:
         return api_unavailable("不可用")

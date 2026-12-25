@@ -46,6 +46,7 @@ class CircuitBreaker:
         self._failure_count = 0
         self._last_failure_time = 0.0
         self._half_open_attempts = 0
+        self._half_open_failures = 0
         self._lock = threading.Lock()
         self._last_persist_time = 0.0
         self._persist_min_interval = 5.0  # seconds — rate-limit disk writes
@@ -72,12 +73,19 @@ class CircuitBreaker:
                 if time.monotonic() - self._last_failure_time >= self._config.recovery_timeout_seconds:
                     self._state = CircuitState.HALF_OPEN
                     self._half_open_attempts = 0
+                    self._half_open_failures = 0
                     logger.info("circuit_breaker.half_open")
+                    if self._config.half_open_max_attempts <= 0:
+                        return False
+                    self._half_open_attempts = 1
                     return True
                 return False
 
-            # HALF_OPEN: allow limited attempts
-            return self._half_open_attempts < self._config.half_open_max_attempts
+            # HALF_OPEN: admit at most half_open_max_attempts probes (including in-flight)
+            if self._half_open_attempts < self._config.half_open_max_attempts:
+                self._half_open_attempts += 1
+                return True
+            return False
 
     def record_success(self) -> None:
         """Record a successful dispatch. Closes the circuit."""
@@ -88,25 +96,30 @@ class CircuitBreaker:
             self._state = CircuitState.CLOSED
             self._failure_count = 0
             self._half_open_attempts = 0
+            self._half_open_failures = 0
             self._persist_state(force=state_changed)
 
     def record_failure(self) -> None:
         """Record a failed dispatch. May open the circuit."""
         with self._lock:
+            prev_state = self._state
             self._failure_count += 1
             self._last_failure_time = time.monotonic()
             state_changed = False
 
             if self._state == CircuitState.HALF_OPEN:
-                self._half_open_attempts += 1
-                if self._half_open_attempts >= self._config.half_open_max_attempts:
+                self._half_open_failures += 1
+                if self._half_open_failures >= self._config.half_open_max_attempts:
                     self._state = CircuitState.OPEN
+                    self._half_open_attempts = 0
+                    self._half_open_failures = 0
                     state_changed = True
                     logger.warning("circuit_breaker.open", msg="Half-open test failed")
             elif self._failure_count >= self._config.failure_threshold:
                 self._state = CircuitState.OPEN
-                state_changed = True
-                logger.warning("circuit_breaker.open", failures=self._failure_count)
+                state_changed = prev_state != CircuitState.OPEN
+                if state_changed:
+                    logger.warning("circuit_breaker.open", failures=self._failure_count)
 
             self._persist_state(force=state_changed)
 

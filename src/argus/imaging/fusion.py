@@ -105,7 +105,7 @@ class ModalityFusion:
             tensor=tensor,
             channels=tensor.shape[-1],
             visible=vis,
-            dolp=dolp_u8,
+            dolp=dolp_u8 if dolp is not None else None,
             nir=nir_u8 if nir is not None else None,
         )
 
@@ -115,31 +115,68 @@ class ModalityFusion:
 
     @staticmethod
     def _to_single_channel_uint8(img: np.ndarray) -> np.ndarray:
-        """Convert an image to a single-channel uint8 array."""
-        if img.ndim == 3:
-            if img.shape[-1] == 1:
-                img = img[..., 0]
-            else:
-                import cv2
+        """Convert an image of any supported dtype/channel count to 2-D uint8."""
+        if img.size == 0:
+            shape = img.shape[:2] if img.ndim >= 2 else (0, 0)
+            return np.zeros(shape, dtype=np.uint8)
 
-                img = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+        # Convert/sanitize depth to uint8 BEFORE cv2.cvtColor so float64,
+        # signed integers, uint16, and NaN/Inf inputs never raise OpenCV
+        # depth errors or silently wrap modulo 256.
+        if img.dtype == np.uint8:
+            img_u8 = img
+        elif img.dtype == np.uint16:
+            img_u8 = np.rint(img.astype(np.float64) / 257.0).clip(0, 255).astype(np.uint8)
+        elif np.issubdtype(img.dtype, np.floating):
+            arr = img.astype(np.float64, copy=False)
+            finite = arr[np.isfinite(arr)]
+            is_unit_range = (
+                finite.size > 0
+                and float(finite.min()) >= 0.0
+                and float(finite.max()) <= 1.0
+            )
+            clean = np.nan_to_num(
+                arr,
+                nan=0.0,
+                posinf=1.0 if is_unit_range else 255.0,
+                neginf=0.0,
+            )
+            if is_unit_range:
+                clean = clean * 255.0
+            img_u8 = np.rint(np.clip(clean, 0.0, 255.0)).astype(np.uint8)
+        elif img.dtype == np.bool_:
+            img_u8 = img.astype(np.uint8) * 255
+        elif np.issubdtype(img.dtype, np.integer):
+            img_u8 = np.clip(img, 0, 255).astype(np.uint8)
+        else:
+            clean = np.nan_to_num(
+                img.astype(np.float64), nan=0.0, posinf=255.0, neginf=0.0,
+            )
+            img_u8 = np.rint(np.clip(clean, 0.0, 255.0)).astype(np.uint8)
 
-        if img.dtype == np.float32 or img.dtype == np.float64:
-            # Assume [0, 1] float range
-            if img.max() <= 1.0:
-                img = (img * 255.0).clip(0, 255)
-            else:
-                img = img.clip(0, 255)
-            return img.astype(np.uint8)
+        if img_u8.ndim == 3:
+            channels = img_u8.shape[-1]
+            if channels == 1:
+                return img_u8[..., 0]
+            import cv2
 
-        return img.astype(np.uint8)
+            if channels == 3:
+                return cv2.cvtColor(img_u8, cv2.COLOR_BGR2GRAY)
+            if channels == 4:
+                return cv2.cvtColor(img_u8, cv2.COLOR_BGRA2GRAY)
+            return np.rint(img_u8.mean(axis=-1)).clip(0, 255).astype(np.uint8)
+
+        return img_u8
 
     @staticmethod
     def _dolp_to_uint8(dolp: Optional[np.ndarray], h: int, w: int) -> np.ndarray:
         """Scale a [0, 1] DoLP map to uint8, or return zeros."""
-        if dolp is None:
+        if dolp is None or dolp.size == 0:
             return np.zeros((h, w), dtype=np.uint8)
-        scaled = (np.clip(dolp, 0.0, 1.0) * 255.0).astype(np.uint8)
+        clean = np.nan_to_num(
+            dolp.astype(np.float64, copy=False), nan=0.0, posinf=1.0, neginf=0.0,
+        )
+        scaled = (np.clip(clean, 0.0, 1.0) * 255.0).astype(np.uint8)
         if scaled.ndim == 3:
             scaled = scaled[..., 0]
         return scaled

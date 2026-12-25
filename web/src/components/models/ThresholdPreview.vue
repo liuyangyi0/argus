@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { ref, watch, onMounted } from 'vue'
-import { Card, Slider, Select, Statistic, Row, Col, Space, Typography, Spin } from 'ant-design-vue'
+import { ref, watch, onMounted, onUnmounted } from 'vue'
+import { Alert, Button, Card, Slider, Select, Statistic, Row, Col, Space, Typography, Spin } from 'ant-design-vue'
 import { use } from 'echarts/core'
 import { BarChart } from 'echarts/charts'
 import { CanvasRenderer } from 'echarts/renderers'
@@ -9,6 +9,7 @@ import VChart from 'vue-echarts'
 
 use([CanvasRenderer, BarChart, GridComponent, TooltipComponent, MarkLineComponent])
 import { getThresholdPreview } from '../../api/models'
+import { extractErrorMessage } from '../../utils/error'
 
 const props = defineProps<{ cameras: Array<{ camera_id: string; name?: string }> }>()
 
@@ -16,20 +17,30 @@ const selectedCamera = ref<string | undefined>(undefined)
 const threshold = ref(0.5)
 const days = ref(7)
 const loading = ref(false)
+const loadError = ref<string | null>(null)
 const previewData = ref<any>(null)
+let requestSeq = 0
 
 async function fetchPreview() {
+  const seq = ++requestSeq
   loading.value = true
+  loadError.value = null
   try {
-    previewData.value = await getThresholdPreview({
+    const res = await getThresholdPreview({
       camera_id: selectedCamera.value,
       threshold: threshold.value,
       days: days.value,
     })
-  } catch {
+    if (seq !== requestSeq) return
+    previewData.value = res
+  } catch (e) {
+    if (seq !== requestSeq) return
+    loadError.value = extractErrorMessage(e, '加载阈值预览失败')
     previewData.value = null
   } finally {
-    loading.value = false
+    if (seq === requestSeq) {
+      loading.value = false
+    }
   }
 }
 
@@ -44,6 +55,13 @@ function onThresholdChange(val: number | number[]) {
 
 watch([selectedCamera, days], fetchPreview)
 onMounted(fetchPreview)
+onUnmounted(() => {
+  if (timer) {
+    clearTimeout(timer)
+    timer = null
+  }
+  requestSeq++
+})
 
 const chartOption = ref({})
 watch(previewData, (data) => {
@@ -70,10 +88,10 @@ watch(previewData, (data) => {
         value: c,
         itemStyle: { color: i >= thresholdIdx ? '#e5484d' : '#2563eb' },
       })),
+      markLine: {
+        data: [{ xAxis: thresholdIdx }],
+      },
     }],
-    markLine: {
-      data: [{ xAxis: thresholdIdx }],
-    },
     grid: { left: 50, right: 20, top: 30, bottom: 40 },
   }
 }, { deep: true })
@@ -115,6 +133,18 @@ watch(previewData, (data) => {
           :marks="{ 0.3: '0.3', 0.5: '0.5', 0.7: '0.7', 0.9: '0.9' }"
         />
       </div>
+
+      <Alert
+        v-if="loadError"
+        type="error"
+        :message="loadError"
+        show-icon
+        style="margin-bottom: 12px"
+      >
+        <template #action>
+          <Button size="small" :loading="loading" @click="fetchPreview">重试</Button>
+        </template>
+      </Alert>
 
       <Spin :spinning="loading">
         <Row :gutter="16" v-if="previewData" style="margin-bottom: 16px">

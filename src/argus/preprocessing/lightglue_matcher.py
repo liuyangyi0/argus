@@ -455,12 +455,31 @@ class LightGlueMatcher:
     def _restore_points(
         points: np.ndarray, original: np.ndarray, processed: np.ndarray,
     ) -> np.ndarray:
+        raw = np.asarray(points, dtype=np.float64)
+        if (
+            raw.ndim != 2
+            or raw.shape[1] != 2
+            or not np.isfinite(raw).all()
+            or (raw < 0).any()
+            or (raw[:, 0] >= processed.shape[1]).any()
+            or (raw[:, 1] >= processed.shape[0]).any()
+        ):
+            raise LightGlueError(
+                "invalid_correspondences",
+                "Keypoints are nonfinite or outside the processed image",
+            )
         scale = np.array([
             original.shape[1] / processed.shape[1], original.shape[0] / processed.shape[0],
         ])
         # OpenCV's resize uses pixel centers, matching LightGlue's own inverse
-        # preprocessor transform. Width/height rounding is handled separately.
-        restored = (points + 0.5) * scale - 0.5
+        # preprocessor transform. Valid subpixel keypoints near the processed
+        # image border [dim_p - 0.5 + 0.5/scale, dim_p) can map slightly past
+        # [0, original_dim) under scale != 1, so clamp only that border margin.
+        restored = (raw + 0.5) * scale - 0.5
+        max_x = max(0.0, float(original.shape[1]) - 1e-6)
+        max_y = max(0.0, float(original.shape[0]) - 1e-6)
+        restored[:, 0] = np.clip(restored[:, 0], 0.0, max_x)
+        restored[:, 1] = np.clip(restored[:, 1], 0.0, max_y)
         if (
             not np.isfinite(restored).all() or (restored < 0).any()
             or (restored[:, 0] >= original.shape[1]).any()

@@ -92,11 +92,17 @@ _RETENTION = {
 
 
 def compress_frame(frame: np.ndarray, quality: int = 85, max_height: int = 720) -> bytes:
-    """Compress a BGR frame to JPEG bytes, scaling to max_height if needed."""
+    """Compress a BGR frame to JPEG bytes, scaling to max_height if needed.
+
+    Scaled dimensions are rounded to even integers >= 2 so downstream H.264
+    (yuv420p) encoding never fails on odd frame sizes.
+    """
     h, w = frame.shape[:2]
     if h > max_height:
-        scale = max_height / h
-        frame = cv2.resize(frame, (int(w * scale), max_height), interpolation=cv2.INTER_AREA)
+        new_h = max(2, max_height & ~1)
+        scale = new_h / h
+        new_w = max(2, int(w * scale) & ~1)
+        frame = cv2.resize(frame, (new_w, new_h), interpolation=cv2.INTER_AREA)
     ok, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, quality])
     if not ok:
         return b""

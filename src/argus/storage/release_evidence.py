@@ -25,7 +25,8 @@ import math
 import os
 import re
 import stat
-from collections.abc import Mapping
+import tempfile
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from fractions import Fraction
@@ -40,7 +41,12 @@ SOAK_REPORT_SCHEMA = "argus.soak-report.v2"
 SOAK_TRUST_STORE_SCHEMA = "argus.soak-trust-store.v1"
 SOAK_ATTESTATION_ALGORITHM = "hmac-sha256"
 SOAK_TRUST_STORE_ENV = "ARGUS_SOAK_TRUST_STORE"
+RELEASE_EVIDENCE_ROOTS_ENV = "ARGUS_RELEASE_EVIDENCE_ROOTS"
 EVIDENCE_ARTIFACT_HASH_SCHEME = "argus-evidence-artifact-v1"
+MAX_EVIDENCE_TREE_FILES = 10_000
+MAX_EVIDENCE_TREE_BYTES = 4 * 1024 * 1024 * 1024
+MAX_EVIDENCE_JSON_BYTES = 32 * 1024 * 1024
+MAX_EVIDENCE_YAML_BYTES = 4 * 1024 * 1024
 SCENE_PROFILE_BASELINE_V2_SCHEMA = "argus.scene-profile-baseline.v2"
 SCENE_PROFILE_BASELINE_V3_SCHEMA = "argus.scene-profile-baseline.v3"
 SCENE_PROFILE_BASELINE_SCHEMAS = frozenset(
@@ -103,7 +109,68 @@ def canonical_sha256(value: object) -> str:
     return hashlib.sha256(canonical_json(value).encode("utf-8")).hexdigest()
 
 
-def evidence_artifact_sha256(path: str | Path) -> str:
+def _allowed_evidence_root_pairs(
+    allowed_roots: Sequence[str | Path] | None = None,
+) -> tuple[tuple[Path, Path], ...] | None:
+    """Return ``(lexical_root, resolved_root)`` pairs for configured roots."""
+    raw_entries: Sequence[str | Path] | None = allowed_roots
+    if raw_entries is None:
+        env_value = os.environ.get(RELEASE_EVIDENCE_ROOTS_ENV)
+        if env_value is None or not env_value.strip():
+            return None
+        raw_entries = [part.strip() for part in env_value.split(os.pathsep) if part.strip()]
+
+    pairs: list[tuple[Path, Path]] = []
+    seen: set[tuple[Path, Path]] = set()
+    for entry in raw_entries:
+        text = str(entry).strip()
+        if not text:
+            continue
+        expanded = Path(text).expanduser()
+        pair = (Path(os.path.abspath(expanded)), expanded.resolve(strict=False))
+        if pair not in seen:
+            seen.add(pair)
+            pairs.append(pair)
+    return tuple(pairs)
+
+
+def resolve_allowed_evidence_roots(
+    allowed_roots: Sequence[str | Path] | None = None,
+) -> tuple[Path, ...] | None:
+    """Resolve explicit or env-configured allowed roots for evidence paths.
+
+    Returns ``None`` when neither *allowed_roots* nor ``ARGUS_RELEASE_EVIDENCE_ROOTS``
+    is configured.  When either is provided, returns a tuple of resolved root
+    directories (an empty tuple fails closed).
+    """
+    pairs = _allowed_evidence_root_pairs(allowed_roots)
+    if pairs is None:
+        return None
+    resolved_roots: list[Path] = []
+    for _lexical, resolved in pairs:
+        if resolved not in resolved_roots:
+            resolved_roots.append(resolved)
+    return tuple(resolved_roots)
+
+
+def _enforce_allowed_roots(
+    candidate: Path,
+    allowed_roots: tuple[Path, ...] | None,
+    *,
+    label: str,
+) -> None:
+    if allowed_roots is None:
+        return
+    if not allowed_roots or not any(candidate.is_relative_to(root) for root in allowed_roots):
+        raise ValueError(f"{label} must reside inside an allowed release evidence root")
+
+
+def evidence_artifact_sha256(
+    path: str | Path,
+    *,
+    max_files: int = MAX_EVIDENCE_TREE_FILES,
+    max_total_bytes: int = MAX_EVIDENCE_TREE_BYTES,
+) -> str:
     """Fingerprint one evidence file or complete directory tree.
 
     Directory hashes bind every relative filename, size, and byte in sorted
@@ -117,31 +184,60 @@ def evidence_artifact_sha256(path: str | Path) -> str:
         raise FileNotFoundError(f"Release evidence artifact not found: {source}")
     if source.is_symlink():
         raise ValueError(f"Release evidence artifact must not be a symlink: {source}")
+    files_with_rel: list[tuple[str, Path, int]] = []
+    total_bytes = 0
     if source.is_file():
-        files = [source]
-        root = source.parent
-    elif source.is_dir():
-        entries = sorted(source.rglob("*"))
-        symlinks = [item for item in entries if item.is_symlink()]
-        if symlinks:
+        size = source.stat().st_size
+        if size > max_total_bytes:
             raise ValueError(
-                "Release evidence artifact tree contains a symlink: "
-                f"{symlinks[0]}"
+                f"Release evidence artifact exceeds maximum size ({max_total_bytes} bytes)"
             )
-        files = [item for item in entries if item.is_file()]
-        root = source
+        files_with_rel.append((source.name, source, size))
+    elif source.is_dir():
+        for dirpath, dirnames, filenames in os.walk(source, followlinks=False):
+            dir_path = Path(dirpath)
+            for name in sorted(dirnames):
+                child = dir_path / name
+                if child.is_symlink():
+                    raise ValueError(
+                        "Release evidence artifact tree contains a symlink: "
+                        f"{child}"
+                    )
+            for name in sorted(filenames):
+                child = dir_path / name
+                if child.is_symlink():
+                    raise ValueError(
+                        "Release evidence artifact tree contains a symlink: "
+                        f"{child}"
+                    )
+                if not child.is_file():
+                    continue
+                if len(files_with_rel) >= max_files:
+                    raise ValueError(
+                        "Release evidence artifact tree exceeds maximum file count "
+                        f"({max_files})"
+                    )
+                size = child.stat().st_size
+                total_bytes += size
+                if total_bytes > max_total_bytes:
+                    raise ValueError(
+                        "Release evidence artifact tree exceeds maximum total size "
+                        f"({max_total_bytes} bytes)"
+                    )
+                files_with_rel.append((child.relative_to(source).as_posix(), child, size))
+        files_with_rel.sort(key=lambda item: item[0])
     else:
         raise ValueError(f"Unsupported release evidence artifact: {source}")
-    if not files:
+    if not files_with_rel:
         raise ValueError(f"Release evidence artifact tree is empty: {source}")
 
     digest = hashlib.sha256()
     digest.update(EVIDENCE_ARTIFACT_HASH_SCHEME.encode("ascii"))
-    for item in files:
-        relative = item.relative_to(root).as_posix().encode("utf-8")
+    for rel_posix, item, size in files_with_rel:
+        relative = rel_posix.encode("utf-8")
         digest.update(len(relative).to_bytes(4, "big"))
         digest.update(relative)
-        digest.update(item.stat().st_size.to_bytes(8, "big"))
+        digest.update(size.to_bytes(8, "big"))
         with item.open("rb") as handle:
             while chunk := handle.read(1024 * 1024):
                 digest.update(chunk)
@@ -207,10 +303,38 @@ def _stream_sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _has_symlink_component(path: Path) -> bool:
-    """Return whether any existing lexical path component is a symlink."""
+def _has_symlink_component(path: Path, *, stop_at: Path | None = None) -> bool:
+    """Return whether any lexical path component below *stop_at* is a symlink.
+
+    When *stop_at* is supplied, symlinked host ancestors strictly above
+    *stop_at* (such as ``/tmp -> /private/tmp`` or ``/opt/argus``) are ignored;
+    only components at or below *stop_at* (excluding *stop_at* itself when
+    *path* is strictly below it) are checked.
+    """
 
     absolute = Path(os.path.abspath(path))
+    if stop_at is not None:
+        anchor = Path(os.path.abspath(stop_at))
+        rel: Path | None = None
+        try:
+            rel = absolute.relative_to(anchor)
+        except ValueError:
+            resolved_anchor = stop_at.resolve(strict=False)
+            try:
+                rel = absolute.relative_to(resolved_anchor)
+                anchor = resolved_anchor
+            except ValueError:
+                rel = None
+        if rel is not None:
+            current = anchor
+            if not rel.parts:
+                return current.is_symlink()
+            for part in rel.parts:
+                current = current / part
+                if current.is_symlink():
+                    return True
+            return False
+
     parts = absolute.parts
     if not parts:
         return False
@@ -224,13 +348,54 @@ def _has_symlink_component(path: Path) -> bool:
     return False
 
 
-def _read_json_mapping(path: Path, *, label: str) -> Mapping[str, Any]:
+def _symlink_stop_root(
+    expanded: Path,
+    root_pairs: tuple[tuple[Path, Path], ...] | None,
+) -> Path | None:
+    """Pick the deepest configured/host anchor above *expanded* for symlink checks."""
+    absolute = Path(os.path.abspath(expanded))
+    candidates: list[Path] = []
+    if root_pairs is not None:
+        for lexical_root, resolved_root in root_pairs:
+            for candidate in (lexical_root, resolved_root):
+                try:
+                    absolute.relative_to(candidate)
+                    candidates.append(candidate)
+                except ValueError:
+                    continue
+    else:
+        for anchor in (
+            Path(os.path.abspath(Path.cwd())),
+            Path.cwd().resolve(strict=False),
+            Path(os.path.abspath(tempfile.gettempdir())),
+            Path(tempfile.gettempdir()).resolve(strict=False),
+        ):
+            try:
+                absolute.relative_to(anchor)
+                candidates.append(anchor)
+            except ValueError:
+                continue
+    if not candidates:
+        return None
+    return max(candidates, key=lambda p: len(p.parts))
+
+
+def _read_json_mapping(
+    path: Path,
+    *,
+    label: str,
+    max_bytes: int = MAX_EVIDENCE_JSON_BYTES,
+) -> Mapping[str, Any]:
     if path.is_symlink() or not path.is_file():
         raise ValueError(f"{label} must name a regular JSON file, not a symlink")
     try:
+        if path.stat().st_size > max_bytes:
+            raise ValueError(f"{label} exceeds maximum JSON size ({max_bytes} bytes)")
         parsed = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeError, json.JSONDecodeError) as exc:
-        raise ValueError(f"{label} is not readable JSON: {exc}") from exc
+        raise ValueError(
+            f"{label} is not readable JSON ({type(exc).__name__})"
+        ) from exc
     if not isinstance(parsed, Mapping):
         raise ValueError(f"{label} JSON root must be an object")
     return parsed
@@ -1299,12 +1464,19 @@ def _validate_regression_corpus(
     if not corpus_root.is_dir():
         raise ValueError("release_evidence_sources.corpus_path must be a directory")
     manifest_path = corpus_root / "manifest.yaml"
-    if not manifest_path.is_file():
+    if manifest_path.is_symlink() or not manifest_path.is_file():
         raise ValueError("release regression corpus must contain manifest.yaml")
     try:
+        if manifest_path.stat().st_size > MAX_EVIDENCE_YAML_BYTES:
+            raise ValueError(
+                "release regression corpus manifest exceeds maximum size "
+                f"({MAX_EVIDENCE_YAML_BYTES} bytes)"
+            )
         manifest = yaml.safe_load(manifest_path.read_text(encoding="utf-8"))
     except (OSError, UnicodeError, yaml.YAMLError) as exc:
-        raise ValueError(f"release regression corpus manifest is invalid: {exc}") from exc
+        raise ValueError(
+            f"release regression corpus manifest is invalid ({type(exc).__name__})"
+        ) from exc
     if not isinstance(manifest, Mapping):
         raise ValueError("release regression corpus manifest root must be an object")
     clips = manifest.get("clips")
@@ -2310,6 +2482,7 @@ def build_release_evidence_from_sources(
     operator_id: str,
     operator_approved: bool,
     approved_at: str,
+    allowed_roots: Sequence[str | Path] | None = None,
 ) -> dict[str, Any]:
     """Build evidence from server-read artifacts instead of client assertions.
 
@@ -2355,6 +2528,12 @@ def build_release_evidence_from_sources(
             )
         raise ValueError("release_evidence_sources " + "; ".join(details))
 
+    root_pairs = _allowed_evidence_root_pairs(allowed_roots)
+    effective_roots = (
+        tuple(dict.fromkeys(resolved for _lexical, resolved in root_pairs))
+        if root_pairs is not None
+        else None
+    )
     paths: dict[str, Path] = {}
     for field in sorted(expected):
         raw_path = sources.get(field)
@@ -2368,11 +2547,25 @@ def build_release_evidence_from_sources(
                 "surrounding whitespace"
             )
         expanded = Path(raw_path).expanduser()
-        if _has_symlink_component(expanded):
+        # Check containment BEFORE strict existence resolution so paths outside
+        # allowed roots cannot be probed as a file-existence oracle.
+        _enforce_allowed_roots(
+            expanded.resolve(strict=False),
+            effective_roots,
+            label=f"release_evidence_sources.{field}",
+        )
+        stop_root = _symlink_stop_root(expanded, root_pairs)
+        if _has_symlink_component(expanded, stop_at=stop_root):
             raise ValueError(
                 f"release_evidence_sources.{field} must not traverse a symlink"
             )
-        paths[field] = expanded.resolve(strict=True)
+        resolved = expanded.resolve(strict=True)
+        _enforce_allowed_roots(
+            resolved,
+            effective_roots,
+            label=f"release_evidence_sources.{field}",
+        )
+        paths[field] = resolved
 
     initial_source_digests = {
         field: evidence_artifact_sha256(path)
@@ -2434,7 +2627,7 @@ def build_release_evidence_from_sources(
             or not isinstance(recall_by_kind, Mapping)
             or isinstance(recall_by_kind.get(kind), bool)
             or not isinstance(recall_by_kind.get(kind), (int, float))
-            or float(recall_by_kind[kind]) < MIN_EVENT_RECALL
+            or not MIN_EVENT_RECALL <= recall_by_kind[kind] <= 1.0
         ):
             raise ValueError(
                 f"regression report lacks canonical {kind} event evidence"
@@ -2583,6 +2776,10 @@ def build_release_evidence_from_sources(
 
 __all__ = [
     "EVIDENCE_ARTIFACT_HASH_SCHEME",
+    "MAX_EVIDENCE_JSON_BYTES",
+    "MAX_EVIDENCE_TREE_BYTES",
+    "MAX_EVIDENCE_TREE_FILES",
+    "MAX_EVIDENCE_YAML_BYTES",
     "MAX_FALSE_POSITIVES_PER_HOUR",
     "MAX_P95_DELAY_SECONDS",
     "MAX_SOAK_SAMPLE_INTERVAL_SECONDS",
@@ -2593,6 +2790,7 @@ __all__ = [
     "MIN_SOAK_HOURS",
     "MIN_STATIC_FOREIGN_EVENTS",
     "MIN_STATIC_FOREIGN_RECALL",
+    "RELEASE_EVIDENCE_ROOTS_ENV",
     "RELEASE_EVIDENCE_SCHEMA",
     "SCENE_PROFILE_BASELINE_V2_SCHEMA",
     "SCENE_PROFILE_BASELINE_V3_SCHEMA",
@@ -2605,6 +2803,7 @@ __all__ = [
     "canonical_sha256",
     "evidence_artifact_sha256",
     "registry_training_data_hash",
+    "resolve_allowed_evidence_roots",
     "validate_baseline_manifest_source",
     "validate_release_evidence",
 ]

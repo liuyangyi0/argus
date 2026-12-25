@@ -53,6 +53,8 @@ export const useAuthStore = defineStore('auth', () => {
   const currentUser = ref<CurrentUser | null>(null)
   const isLoading = ref(false)
   const lastFetchedAt = ref<number>(0)
+  const authError = ref<string | null>(null)
+  const lastErrorStatus = ref<number | null>(null)
   // Store-scoped coalescing avoids leaking a request/result across Pinia app
   // instances. Generation invalidation prevents a request started before
   // logout from restoring a stale role after clear().
@@ -83,6 +85,8 @@ export const useAuthStore = defineStore('auth', () => {
         const user = validateCurrentUser(unwrap(response))
         currentUser.value = user
         lastFetchedAt.value = Date.now()
+        authError.value = null
+        lastErrorStatus.value = null
         return user
       } catch (err: unknown) {
         if (generation !== requestGeneration) return null
@@ -93,9 +97,16 @@ export const useAuthStore = defineStore('auth', () => {
         // 401: client.ts interceptor already triggered the /login redirect.
         // Just clear local state and return null so the guard can cancel nav.
         const status = err instanceof ApiError ? err.httpStatus : null
-        if (status === 401) return null
-        // Other errors (network, 5xx, etc.): log and degrade to null. We do
-        // not throw — a thrown error inside beforeEach hangs the router.
+        lastErrorStatus.value = status
+        if (status === 401) {
+          authError.value = null
+          return null
+        }
+        // Other errors (network, 5xx, malformed identity): record error so the
+        // router guard can recover instead of stranding the user on a blank page.
+        authError.value = err instanceof Error && err.message
+          ? err.message
+          : '身份验证服务暂时不可用'
         logger.error('[auth] fetchCurrentUser failed', err)
         return null
       }
@@ -118,6 +129,8 @@ export const useAuthStore = defineStore('auth', () => {
     currentUser.value = null
     lastFetchedAt.value = 0
     isLoading.value = false
+    authError.value = null
+    lastErrorStatus.value = null
   }
 
   function hasRole(roles: string[]): boolean {
@@ -129,8 +142,22 @@ export const useAuthStore = defineStore('auth', () => {
     currentUser,
     isLoading,
     lastFetchedAt,
+    authError,
+    lastErrorStatus,
     fetchCurrentUser,
     clear,
     hasRole,
   }
 })
+
+/**
+ * Resolve auth store when Pinia is installed without emitting a Vue injection
+ * warning in standalone component tests mounted without Pinia.
+ */
+export function useOptionalAuthStore() {
+  try {
+    return useAuthStore()
+  } catch {
+    return null
+  }
+}

@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import importlib
+import math
 from abc import ABC, abstractmethod
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from typing import Any
 
 import numpy as np
@@ -79,6 +80,10 @@ class UniformSampler(BaseSampler):
     """Sample frames at uniform time intervals."""
 
     def __init__(self, duration_hours: float, target_frames: int) -> None:
+        if not math.isfinite(duration_hours) or duration_hours <= 0:
+            raise ValueError("duration_hours must be finite and positive")
+        if target_frames <= 0:
+            raise ValueError("target_frames must be positive")
         self.duration_hours = duration_hours
         self.target_frames = target_frames
 
@@ -142,17 +147,9 @@ class ActiveSampler(BaseSampler):
             )
             self.image_size = resolved_image_size
 
-        try:
-            torch.set_num_threads(self.cpu_threads)
-        except Exception:
-            logger.debug("active_sampler_set_num_threads_failed", exc_info=True)
-
-        if hasattr(faiss, "omp_set_num_threads"):
-            try:
-                faiss.omp_set_num_threads(self.cpu_threads)
-            except Exception:
-                logger.debug("active_sampler_set_faiss_threads_failed", exc_info=True)
-
+        # Do not mutate process-global torch/faiss thread pools from a capture
+        # worker thread: doing so throttles concurrent inference pipelines across
+        # the whole process permanently.
         self._faiss_index = faiss.IndexFlatIP(self._feature_dim)
         logger.info(
             "active_sampler_ready",
@@ -252,17 +249,23 @@ class ScheduledSampler(BaseSampler):
         inner_sampler: BaseSampler | None = None,
         duration_hours: float = 72.0,
     ) -> None:
+        if frames_per_period <= 0:
+            raise ValueError("frames_per_period must be positive")
         self.schedule_periods = schedule_periods
         self.frames_per_period = frames_per_period
         self.inner_sampler = inner_sampler
         self.duration_hours = duration_hours
 
-        # Quota tracker: {period_name: frames_collected}
+        # Quota tracker for the current occurrence of each period:
+        # {period_name: frames_collected}, plus the logical start date of the
+        # active occurrence so multi-day jobs collect a fresh quota each day
+        # without resetting mid-way through an overnight window.
         self._quota: dict[str, int] = {name: 0 for name in schedule_periods}
+        self._quota_window: dict[str, date] = {}
 
-    def _current_period(self) -> str | None:
+    def _current_period(self, now: datetime | None = None) -> str | None:
         """Return the name of the currently active period, or None."""
-        hour = datetime.now().hour
+        hour = (now or datetime.now()).hour
         for name, (start, end) in self.schedule_periods.items():
             if start <= end:
                 # Normal range, e.g. (5, 8) means hours 5, 6, 7
@@ -273,6 +276,21 @@ class ScheduledSampler(BaseSampler):
                 if hour >= start or hour < end:
                     return name
         return None
+
+    def _period_window_date(self, period: str, now: datetime) -> date:
+        """Logical start date of the currently active occurrence of *period*."""
+        start, end = self.schedule_periods[period]
+        if start > end and now.hour < end:
+            # Post-midnight tail of an overnight window belongs to yesterday's window.
+            return now.date() - timedelta(days=1)
+        return now.date()
+
+    def _sync_period_quota(self, period: str, now: datetime) -> None:
+        """Reset *period*'s quota when a new daily occurrence begins."""
+        window_date = self._period_window_date(period, now)
+        if self._quota_window.get(period) != window_date:
+            self._quota[period] = 0
+            self._quota_window[period] = window_date
 
     def _period_duration_hours(self, name: str) -> float:
         """Compute the duration of a period in hours."""
@@ -306,10 +324,13 @@ class ScheduledSampler(BaseSampler):
         return best if best != float("inf") else 60.0
 
     def should_accept(self, frame: np.ndarray) -> tuple[bool, dict]:
-        period = self._current_period()
+        now = datetime.now()
+        period = self._current_period(now)
 
         if period is None:
             return False, {"strategy": "scheduled", "reason": "outside_window"}
+
+        self._sync_period_quota(period, now)
 
         if self._quota[period] >= self.frames_per_period:
             return False, {
@@ -337,8 +358,10 @@ class ScheduledSampler(BaseSampler):
         }
 
     def on_frame_saved(self, frame: np.ndarray, index: int) -> None:
-        period = self._current_period()
+        now = datetime.now()
+        period = self._current_period(now)
         if period is not None:
+            self._sync_period_quota(period, now)
             self._quota[period] += 1
             logger.debug(
                 "scheduled_sampler_saved",

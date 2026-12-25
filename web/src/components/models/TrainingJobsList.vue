@@ -63,22 +63,31 @@ type LoadJobsOptions = {
   background?: boolean
 }
 
+let loadJobsSeq = 0
+let backgroundInFlight = false
+let detailSeq = 0
+
 async function loadJobs(options: LoadJobsOptions = {}) {
-  if (options.background && loading.value) return
-  if (!options.background) loading.value = true
+  if (options.background && (loading.value || backgroundInFlight)) return
+  const seq = ++loadJobsSeq
+  if (options.background) backgroundInFlight = true
+  else loading.value = true
   try {
     const params: Record<string, any> = {}
     if (filterStatus.value) params.status = filterStatus.value
     if (filterJobType.value) params.job_type = filterJobType.value
     const res = await getTrainingJobs(params)
+    if (seq !== loadJobsSeq) return
     jobs.value = res.jobs || []
     emit('update:pendingCount', res.pending_count || 0)
   } catch (e) {
+    if (seq !== loadJobsSeq) return
     if (!options.background) {
       message.error(extractErrorMessage(e, '加载训练任务失败'))
     }
   } finally {
-    if (!options.background) loading.value = false
+    if (options.background) backgroundInFlight = false
+    if (!options.background && seq === loadJobsSeq) loading.value = false
   }
 }
 
@@ -87,11 +96,14 @@ function refreshJobs() {
 }
 
 async function showDetail(jobId: string) {
+  const seq = ++detailSeq
   try {
     const res = await getTrainingJob(jobId)
+    if (seq !== detailSeq) return
     detailJob.value = res
     detailDrawer.value = true
   } catch (e) {
+    if (seq !== detailSeq) return
     message.error(extractErrorMessage(e, '加载详情失败'))
   }
 }

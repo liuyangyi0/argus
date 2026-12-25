@@ -173,6 +173,12 @@ class AlertRecord(Base):
                 evidence_parsed = _json.loads(self.evidence_json)
             except Exception:
                 evidence_parsed = None
+        trajectory_points_parsed: list | None = None
+        if self.trajectory_points:
+            try:
+                trajectory_points_parsed = _json.loads(self.trajectory_points)
+            except Exception:
+                trajectory_points_parsed = None
         return {
             "id": self.id,
             "alert_id": self.alert_id,
@@ -215,7 +221,7 @@ class AlertRecord(Base):
             "segmentation_objects": segmentation_objects_parsed,
             "category": self.category,
             "severity_adjusted_by_classifier": self.severity_adjusted_by_classifier,
-            "trajectory_points": _json.loads(self.trajectory_points) if self.trajectory_points else None,
+            "trajectory_points": trajectory_points_parsed,
             "model_version_id": self.model_version_id,
             "created_at": self.created_at.isoformat() if self.created_at else None,
         }

@@ -15,11 +15,15 @@ import {
   updateSegmenterParams,
   type SegmenterConfigPayload,
 } from '../../api'
+import { useAuthStore } from '../../stores/useAuthStore'
 import { extractErrorMessage } from '../../utils/error'
 import { notifyModuleToggleResult, type ModuleToggleFeedback } from '../../utils/moduleToggleFeedback'
 import AuxiliaryRuntimeStatus from './AuxiliaryRuntimeStatus.vue'
 
 defineOptions({ name: 'SegmenterPanel' })
+
+const auth = useAuthStore()
+const canManage = computed(() => auth.hasRole(['admin', 'engineer']))
 
 interface DraftParams {
   max_points: number
@@ -71,7 +75,7 @@ watch(cfg, (next) => {
 })
 
 function enterEdit() {
-  if (!cfg.value) return
+  if (!canManage.value || !cfg.value) return
   draft.value = {
     max_points: cfg.value.max_points,
     min_anomaly_score: cfg.value.min_anomaly_score,
@@ -94,7 +98,7 @@ function cancelEdit() {
 }
 
 async function saveDraft() {
-  if (!cfg.value) return
+  if (!canManage.value || !cfg.value) return
   saving.value = true
   try {
     const result: any = await updateSegmenterParams({
@@ -117,7 +121,7 @@ async function saveDraft() {
 }
 
 async function handleToggle(checked: string | number | boolean) {
-  if (!cfg.value || toggling.value || loading.value) return
+  if (!canManage.value || !cfg.value || toggling.value || loading.value) return
   const next = Boolean(checked)
   toggling.value = true
   try {
@@ -182,7 +186,7 @@ onMounted(load)
           <Switch
             :checked="cfg.enabled"
             :loading="toggling"
-            :disabled="loading || saving"
+            :disabled="!canManage || loading || saving"
             @update:checked="handleToggle"
           />
         </div>
@@ -193,13 +197,13 @@ onMounted(load)
       <div class="panel-section">
         <div class="vocab-header">
           <Typography.Text strong>运行时参数</Typography.Text>
-          <Space v-if="!editing">
+          <Space v-if="canManage && !editing">
             <Button size="small" @click="enterEdit">
               <template #icon><EditOutlined /></template>
               编辑
             </Button>
           </Space>
-          <Space v-else>
+          <Space v-else-if="canManage && editing">
             <Button size="small" @click="cancelEdit" :disabled="saving">
               <template #icon><CloseOutlined /></template>
               取消

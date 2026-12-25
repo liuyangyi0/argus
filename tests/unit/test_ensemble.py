@@ -377,7 +377,7 @@ class TestGetStatus:
 class TestGracefulDegradation:
     @patch("argus.anomaly.ensemble.AnomalibDetector")
     def test_load_with_invalid_paths(self, mock_detector_cls):
-        """Models that fail to load are still kept (SSIM fallback)."""
+        """Models that fail to load are excluded (no silent SSIM fallback mixing)."""
         mock_instance = MagicMock()
         mock_instance.load.return_value = False
         mock_instance.predict.return_value = _make_result(0.0)
@@ -390,11 +390,13 @@ class TestGracefulDegradation:
         loaded = ensemble.load()
 
         assert loaded is False
-        assert ensemble.model_count == 2  # detectors created even if load failed
+        assert ensemble.model_count == 0
+        result = ensemble.predict(DUMMY_FRAME)
+        assert result.detection_failed is True
 
     @patch("argus.anomaly.ensemble.AnomalibDetector")
     def test_partial_load(self, mock_detector_cls):
-        """If one model loads and one fails, ensemble still works."""
+        """If one model loads and one fails, ensemble uses only the loaded model."""
         good = MagicMock()
         good.load.return_value = True
         good.predict.return_value = _make_result(0.6)
@@ -410,10 +412,11 @@ class TestGracefulDegradation:
         loaded = ensemble.load()
 
         assert loaded is True
-        assert ensemble.model_count == 2
+        assert ensemble.model_count == 1
 
         result = ensemble.predict(DUMMY_FRAME)
-        assert result.anomaly_score == pytest.approx(0.3)  # mean of 0.6 and 0.0
+        assert result.detection_failed is False
+        assert result.anomaly_score == pytest.approx(0.6)
 
 
 # ---------------------------------------------------------------------------

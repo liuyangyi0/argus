@@ -80,6 +80,46 @@ function normalizeYoloBoxes(
   }))
 }
 
+export function normalizeReplaySignals(
+  sigRes: ReplaySignalsPayload,
+): ReplaySignalsState {
+  // Transform backend's {track_id: [{frame_index, x, y, t}]} into a
+  // frame-indexed array per track for the canvas compositor.
+  const {
+    trajectory_points: tracksMap = {},
+    yolo_boxes: rawYoloBoxes,
+    ...signalFields
+  } = sigRes
+  const frameCount = Array.isArray(sigRes?.timestamps) ? sigRes.timestamps.length : 0
+  const enrichedSignals: ReplaySignalsState = {
+    ...signalFields,
+    ...(rawYoloBoxes ? { yolo_boxes: normalizeYoloBoxes(rawYoloBoxes) } : {}),
+  }
+  if (frameCount > 0 && tracksMap && typeof tracksMap === 'object') {
+    const byTrack: Record<string, ReplayTrackPoints> = {}
+    for (const [tid, pts] of Object.entries(tracksMap)) {
+      if (!Array.isArray(pts)) continue
+      const arr: ReplayTrackPoints = new Array(frameCount).fill(null)
+      for (const p of pts) {
+        const idx = p?.frame_index
+        if (
+          Number.isInteger(idx)
+          && idx >= 0
+          && idx < frameCount
+          && isFiniteNumber(p.x)
+          && isFiniteNumber(p.y)
+        ) {
+          arr[idx] = { x: p.x, y: p.y }
+        }
+      }
+      byTrack[tid] = arr
+    }
+    enrichedSignals.trajectory_points_by_track = byTrack
+    enrichedSignals.trajectory_points = Object.values(byTrack)[0]
+  }
+  return enrichedSignals
+}
+
 function isReferenceOption(value: unknown): value is ReferenceOption {
   return value === 'yesterday'
     || value === 'last_week'
@@ -150,6 +190,9 @@ export function useReplayController(alertId: string) {
   let metadataLoadRevision = 0
   let signalsLoadRevision = 0
   let trajectoryLoadRevision = 0
+  let referenceLoadRevision = 0
+  let initialTriggerApplied = false
+  let disposed = false
 
   function clearRecordingRefresh() {
     if (recordingRefreshTimer) {
@@ -160,10 +203,11 @@ export function useReplayController(alertId: string) {
 
   function scheduleRecordingRefresh() {
     clearRecordingRefresh()
-    if (metadata.value?.status !== 'recording') return
+    if (disposed || metadata.value?.status !== 'recording') return
     recordingRefreshTimer = setTimeout(() => {
       recordingRefreshTimer = null
-      loadData()
+      if (disposed) return
+      void loadData()
     }, 2000)
   }
 
@@ -195,23 +239,25 @@ export function useReplayController(alertId: string) {
   // data loading. Each resource commits independently so a missing signal or
   // trajectory document never discards usable metadata/video state.
   async function loadMetadata(): Promise<void> {
+    if (disposed) return
     const revision = ++metadataLoadRevision
     metadataState.value = 'loading'
     metadataError.value = ''
     metadataErrorStatus.value = null
     try {
       const metaRes = await getReplayMetadata(alertId)
-      if (revision !== metadataLoadRevision) return
+      if (disposed || revision !== metadataLoadRevision) return
       metadata.value = metaRes
       metadataState.value = 'ready'
       const triggerFrameIndex = metadata.value?.trigger_frame_index
-      if (triggerFrameIndex !== undefined) {
+      if (!initialTriggerApplied && triggerFrameIndex !== undefined) {
+        initialTriggerApplied = true
         pendingSeekIndex.value = triggerFrameIndex
         currentIndex.value = triggerFrameIndex
       }
       void loadReference()
     } catch (err) {
-      if (revision !== metadataLoadRevision) return
+      if (disposed || revision !== metadataLoadRevision) return
       const apiError = toApiError(err, '回放元数据加载失败')
       metadataError.value = apiError.message
       metadataErrorStatus.value = apiError.httpStatus
@@ -220,53 +266,21 @@ export function useReplayController(alertId: string) {
   }
 
   async function loadSignals(): Promise<void> {
+    if (disposed) return
     const revision = ++signalsLoadRevision
     signalsState.value = 'loading'
     signalsError.value = ''
     signalsErrorStatus.value = null
     try {
       const sigRes = await getReplaySignals(alertId)
-      if (revision !== signalsLoadRevision) return
+      if (disposed || revision !== signalsLoadRevision) return
 
-      // Transform backend's {track_id: [{frame_index, x, y, t}]} into a
-      // frame-indexed array per track for the canvas compositor.
-      const {
-        trajectory_points: tracksMap = {},
-        yolo_boxes: rawYoloBoxes,
-        ...signalFields
-      } = sigRes
-      const frameCount = Array.isArray(sigRes?.timestamps) ? sigRes.timestamps.length : 0
-      const enrichedSignals: ReplaySignalsState = {
-        ...signalFields,
-        ...(rawYoloBoxes ? { yolo_boxes: normalizeYoloBoxes(rawYoloBoxes) } : {}),
-      }
-      if (frameCount > 0 && tracksMap && typeof tracksMap === 'object') {
-        const byTrack: Record<string, ReplayTrackPoints> = {}
-        for (const [tid, pts] of Object.entries(tracksMap)) {
-          const arr: ReplayTrackPoints = new Array(frameCount).fill(null)
-          for (const p of pts) {
-            const idx = p?.frame_index
-            if (
-              Number.isInteger(idx)
-              && idx >= 0
-              && idx < frameCount
-              && isFiniteNumber(p.x)
-              && isFiniteNumber(p.y)
-            ) {
-              arr[idx] = { x: p.x, y: p.y }
-            }
-          }
-          byTrack[tid] = arr
-        }
-        enrichedSignals.trajectory_points_by_track = byTrack
-        enrichedSignals.trajectory_points = Object.values(byTrack)[0]
-      }
-      signals.value = enrichedSignals
+      signals.value = normalizeReplaySignals(sigRes)
       signalsState.value = 'ready'
       // Rehydrate operator-persisted clip ranges so they survive reload.
       persistedClips.value = Array.isArray(sigRes.clips) ? sigRes.clips : []
     } catch (err) {
-      if (revision !== signalsLoadRevision) return
+      if (disposed || revision !== signalsLoadRevision) return
       const apiError = toApiError(err, '回放信号加载失败')
       signalsError.value = apiError.message
       signalsErrorStatus.value = apiError.httpStatus
@@ -275,17 +289,18 @@ export function useReplayController(alertId: string) {
   }
 
   async function loadTrajectory(): Promise<void> {
+    if (disposed) return
     const revision = ++trajectoryLoadRevision
     trajectoryState.value = 'loading'
     trajectoryError.value = ''
     trajectoryErrorStatus.value = null
     try {
       const response = await getAlertTrajectory(alertId)
-      if (revision !== trajectoryLoadRevision) return
+      if (disposed || revision !== trajectoryLoadRevision) return
       trajectoryFits.value = response?.trajectories ?? []
       trajectoryState.value = response ? 'ready' : 'unavailable'
     } catch (err) {
-      if (revision !== trajectoryLoadRevision) return
+      if (disposed || revision !== trajectoryLoadRevision) return
       const apiError = toApiError(err, '轨迹数据加载失败')
       if (apiError.httpStatus === 404 || /404|not found|不存在/i.test(apiError.message)) {
         trajectoryFits.value = []
@@ -299,6 +314,7 @@ export function useReplayController(alertId: string) {
   }
 
   async function loadData(): Promise<void> {
+    if (disposed) return
     const revision = ++loadDataRevision
     clearRecordingRefresh()
     await Promise.allSettled([
@@ -306,17 +322,22 @@ export function useReplayController(alertId: string) {
       loadSignals(),
       loadTrajectory(),
     ])
-    if (revision !== loadDataRevision) return
+    if (disposed || revision !== loadDataRevision) return
     scheduleRecordingRefresh()
   }
 
   async function retryMetadata(): Promise<void> {
+    if (disposed) return
+    const revision = ++loadDataRevision
     clearRecordingRefresh()
     await loadMetadata()
+    if (disposed || revision !== loadDataRevision) return
     scheduleRecordingRefresh()
   }
 
   async function loadReference(date?: string) {
+    if (disposed) return
+    const revision = ++referenceLoadRevision
     loadingRef.value = true
     lastRefDate.value = date ?? lastRefDate.value
     try {
@@ -327,6 +348,7 @@ export function useReplayController(alertId: string) {
         params.frame_offset_seconds = referenceOffsetSeconds.value
       }
       const res = await getReplayReference(alertId, params)
+      if (disposed || revision !== referenceLoadRevision) return
       if (res.available && res.frame_base64) {
         referenceFrame.value = `data:image/jpeg;base64,${res.frame_base64}`
       } else {
@@ -334,9 +356,12 @@ export function useReplayController(alertId: string) {
       }
       referenceDate.value = res.source_date || ''
     } catch {
+      if (disposed || revision !== referenceLoadRevision) return
       referenceFrame.value = null
     } finally {
-      loadingRef.value = false
+      if (!disposed && revision === referenceLoadRevision) {
+        loadingRef.value = false
+      }
     }
   }
 
@@ -567,13 +592,24 @@ export function useReplayController(alertId: string) {
   watch(referenceOffsetSeconds, () => {
     if (refOffsetTimer) clearTimeout(refOffsetTimer)
     refOffsetTimer = setTimeout(() => {
-      loadReference()
+      refOffsetTimer = null
+      if (disposed) return
+      void loadReference()
     }, 150)
   })
 
   onUnmounted(() => {
+    disposed = true
+    loadDataRevision++
+    metadataLoadRevision++
+    signalsLoadRevision++
+    trajectoryLoadRevision++
+    referenceLoadRevision++
     clearRecordingRefresh()
-    if (refOffsetTimer) clearTimeout(refOffsetTimer)
+    if (refOffsetTimer) {
+      clearTimeout(refOffsetTimer)
+      refOffsetTimer = null
+    }
   })
 
   // Shortcuts logic (exposed so component can addEventListener on mount)

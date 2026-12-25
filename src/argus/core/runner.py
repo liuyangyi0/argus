@@ -200,12 +200,22 @@ class CameraInferenceRunner:
             else None
         )
 
-        # Track consecutive detection failures
-        if explicit_kind is FrameOutcomeKind.FAILED:
+        # Track consecutive anomaly-detector failures.  When the appearance
+        # channel was gated solely because the YOLO person filter is offline,
+        # reloading the anomaly model cannot fix YOLO and would repeatedly
+        # reset all independent safety channels (Simplex, water/plume, etc.).
+        blocked_by_person_filter = bool(
+            getattr(self._pipeline, "last_appearance_blocked_by_person_filter", False)
+        )
+        if explicit_kind is FrameOutcomeKind.FAILED and not blocked_by_person_filter:
             self._consecutive_failures += 1
             if self._consecutive_failures >= self._max_consecutive_failures:
                 self._handle_failure_threshold()
-        elif analysis_performed and self._pipeline.last_detection_failed:
+        elif (
+            analysis_performed
+            and self._pipeline.last_detection_failed
+            and not blocked_by_person_filter
+        ):
             self._consecutive_failures += 1
             if self._consecutive_failures >= self._max_consecutive_failures:
                 self._handle_failure_threshold()

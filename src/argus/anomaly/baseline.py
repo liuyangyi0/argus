@@ -10,7 +10,7 @@ from __future__ import annotations
 import re
 import shutil
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 import cv2
 import numpy as np
@@ -19,6 +19,27 @@ import structlog
 from argus.storage.models import BaselineState
 
 logger = structlog.get_logger()
+
+
+def _validate_segment(value: str, label: str) -> str:
+    """Reject traversal, separators, drive prefixes, and null bytes."""
+    if not isinstance(value, str) or not value:
+        raise ValueError(f"Invalid {label}: must be a non-empty string")
+    if value != value.strip():
+        raise ValueError(
+            f"Invalid {label}: leading or trailing whitespace is not allowed"
+        )
+    if (
+        value in {".", ".."}
+        or ".." in value
+        or "/" in value
+        or "\\" in value
+        or "\x00" in value
+        or ":" in value
+        or PureWindowsPath(value).drive
+    ):
+        raise ValueError(f"Invalid {label}: {value!r}")
+    return value
 
 
 class BaselineManager:
@@ -41,6 +62,14 @@ class BaselineManager:
         self.baselines_dir.mkdir(parents=True, exist_ok=True)
         self._lifecycle = lifecycle
 
+    def _assert_contained(self, path: Path, root: Path | None = None) -> Path:
+        """Ensure *path* resolves within *root* (defaults to ``self.baselines_dir``)."""
+        base = (root or self.baselines_dir).resolve()
+        resolved = path.resolve()
+        if not resolved.is_relative_to(base):
+            raise ValueError(f"Baseline path escapes root directory: {path}")
+        return path
+
     @staticmethod
     def _resolve_current_version(base: Path) -> Path:
         """Resolve the current version directory from a base path.
@@ -49,12 +78,27 @@ class BaselineManager:
         the bare *base* directory itself — that would cause the trainer
         to scan the wrong location and report misleading "图片不足" errors.
         """
+        base_resolved = base.resolve()
         current_marker = base / "current.txt"
-        if current_marker.exists():
-            version = current_marker.read_text().strip()
-            version_dir = base / version
-            if version_dir.is_dir():
-                return version_dir
+        if current_marker.exists() and not current_marker.is_symlink():
+            version = current_marker.read_text(encoding="utf-8").strip()
+            if version:
+                try:
+                    _validate_segment(version, "version")
+                except ValueError:
+                    logger.warning(
+                        "baseline.invalid_current_marker",
+                        marker=str(current_marker),
+                        version=version,
+                    )
+                else:
+                    version_dir = base / version
+                    if (
+                        version_dir.is_dir()
+                        and not version_dir.is_symlink()
+                        and version_dir.resolve().is_relative_to(base_resolved)
+                    ):
+                        return version_dir
         versions = sorted(base.glob("v*"), reverse=True)
         if versions:
             return versions[0]
@@ -81,25 +125,34 @@ class BaselineManager:
 
     def get_baseline_dir(self, camera_id: str, zone_id: str = "default") -> Path:
         """Get the current baseline directory for a camera/zone."""
-        return self._resolve_current_version(self.baselines_dir / camera_id / zone_id)
+        cam = _validate_segment(camera_id, "camera_id")
+        zone = _validate_segment(zone_id, "zone_id")
+        base = self._assert_contained(self.baselines_dir / cam / zone)
+        return self._assert_contained(self._resolve_current_version(base), base)
 
     def create_new_version(self, camera_id: str, zone_id: str = "default") -> Path:
         """Create a new baseline version directory."""
-        base = self.baselines_dir / camera_id / zone_id
+        cam = _validate_segment(camera_id, "camera_id")
+        zone = _validate_segment(zone_id, "zone_id")
+        base = self._assert_contained(self.baselines_dir / cam / zone)
         version_dir, version = self._create_version_dir(base)
         if self._lifecycle:
-            self._lifecycle.register_version(camera_id, zone_id, version)
+            self._lifecycle.register_version(cam, zone, version)
         return version_dir
 
     def set_current_version(self, camera_id: str, zone_id: str, version: str) -> None:
         """Set the current active baseline version."""
-        base = self.baselines_dir / camera_id / zone_id
+        cam = _validate_segment(camera_id, "camera_id")
+        zone = _validate_segment(zone_id, "zone_id")
+        ver = _validate_segment(version, "version")
+        base = self._assert_contained(self.baselines_dir / cam / zone)
+        self._assert_contained(base / ver, base)
         base.mkdir(parents=True, exist_ok=True)
         marker = base / "current.txt"
         tmp = marker.with_suffix(".tmp")
-        tmp.write_text(version)
+        tmp.write_text(ver, encoding="utf-8")
         tmp.replace(marker)
-        logger.info("baseline.version_set", camera_id=camera_id, zone_id=zone_id, version=version)
+        logger.info("baseline.version_set", camera_id=cam, zone_id=zone, version=ver)
 
     def save_frame(self, frame: np.ndarray, output_dir: Path, index: int) -> Path:
         """Save a single frame as a baseline image.
@@ -141,21 +194,40 @@ class BaselineManager:
         Each selection item must point at an existing version directory under
         ``baselines_dir/<camera_id>/<zone_id>/<version>``; missing or empty
         directories raise ``FileNotFoundError`` so the caller fails loudly
-        rather than silently producing an empty training set.
+        rather than silently producing an empty training set. When a lifecycle
+        is wired, tracked versions must be in VERIFIED or ACTIVE state.
         """
         if selection is None:
             raise ValueError("DatasetSelection is required")
         resolved: list[Path] = []
+        root_resolved = self.baselines_dir.resolve()
         for item in selection.items:
-            path = self.baselines_dir / item.camera_id / item.zone_id / item.version
+            cam_id = _validate_segment(item.camera_id, "camera_id")
+            z_id = _validate_segment(item.zone_id, "zone_id")
+            ver = _validate_segment(item.version, "version")
+            path = self.baselines_dir / cam_id / z_id / ver
+            if path.is_symlink() or not path.resolve().is_relative_to(root_resolved):
+                raise ValueError(
+                    f"Baseline path escapes baselines_dir: {cam_id}/{z_id}/{ver}"
+                )
             if not path.is_dir():
                 raise FileNotFoundError(
-                    f"Baseline version not found: {item.camera_id}/{item.zone_id}/{item.version}"
+                    f"Baseline version not found: {cam_id}/{z_id}/{ver}"
                 )
             if not (any(path.glob("*.png")) or any(path.glob("*.jpg"))):
                 raise FileNotFoundError(
-                    f"Baseline version has no images: {item.camera_id}/{item.zone_id}/{item.version}"
+                    f"Baseline version has no images: {cam_id}/{z_id}/{ver}"
                 )
+            if self._lifecycle is not None:
+                rec = self._lifecycle.get_version(cam_id, z_id, ver)
+                if rec is not None and rec.state not in {
+                    BaselineState.VERIFIED,
+                    BaselineState.ACTIVE,
+                }:
+                    raise ValueError(
+                        f"基线版本 {cam_id}/{z_id}/{ver} 处于 {rec.state} 状态，"
+                        "仅 Verified 或 Active 版本可用于训练"
+                    )
             resolved.append(path)
         return resolved
 
@@ -194,7 +266,10 @@ class BaselineManager:
 
     def _version_dir(self, camera_id: str, version: str, zone_id: str = "default") -> Path:
         """Resolve the on-disk directory for a specific version (no legacy flat fallback)."""
-        return self.baselines_dir / camera_id / zone_id / version
+        cam = _validate_segment(camera_id, "camera_id")
+        zone = _validate_segment(zone_id, "zone_id")
+        ver = _validate_segment(version, "version")
+        return self._assert_contained(self.baselines_dir / cam / zone / ver)
 
     def _is_active_version(self, camera_id: str, version: str, zone_id: str = "default") -> bool:
         """True if the version is in ACTIVE lifecycle state."""
@@ -261,6 +336,18 @@ class BaselineManager:
             )
             return False
 
+        try:
+            version_dir = self._version_dir(camera_id, version, zone_id)
+        except ValueError:
+            logger.warning(
+                "baseline.image_delete_rejected_unsafe",
+                camera_id=camera_id,
+                zone_id=zone_id,
+                version=version,
+                filename=filename,
+            )
+            return False
+
         if self._is_active_version(camera_id, version, zone_id):
             logger.warning(
                 "baseline.image_delete_rejected_active",
@@ -269,15 +356,20 @@ class BaselineManager:
             )
             return False
 
-        version_dir = self._version_dir(camera_id, version, zone_id)
         target = version_dir / filename
-        # Containment check — resolve and confirm parent is the version dir.
+        # Containment check — resolve and confirm parent is inside baselines_dir.
         try:
+            resolved_root = self.baselines_dir.resolve()
             resolved_target = target.resolve()
             resolved_parent = version_dir.resolve()
         except OSError:
             return False
-        if resolved_target.parent != resolved_parent:
+        if (
+            version_dir.is_symlink()
+            or target.is_symlink()
+            or not resolved_parent.is_relative_to(resolved_root)
+            or resolved_target.parent != resolved_parent
+        ):
             logger.warning(
                 "baseline.image_delete_rejected_outside_version_dir",
                 camera_id=camera_id,
@@ -340,10 +432,13 @@ class BaselineManager:
         if not data:
             raise ValueError("图片内容为空")
 
+        version_dir = self._version_dir(camera_id, version, zone_id)
+        if version_dir.is_symlink():
+            raise ValueError(f"基线版本路径不允许符号链接: {camera_id}/{zone_id}/{version}")
+
         if self._is_active_version(camera_id, version, zone_id):
             raise ValueError("生产中的基线版本不可上传图片，请先退役")
 
-        version_dir = self._version_dir(camera_id, version, zone_id)
         if not version_dir.is_dir():
             raise ValueError(f"基线版本不存在: {camera_id}/{zone_id}/{version}")
 
@@ -477,7 +572,9 @@ class BaselineManager:
         self, camera_id: str, zone_id: str = "default", keep: int = 3
     ) -> int:
         """Remove old baseline versions, keeping the N most recent."""
-        base = self.baselines_dir / camera_id / zone_id
+        cam = _validate_segment(camera_id, "camera_id")
+        zone = _validate_segment(zone_id, "zone_id")
+        base = self._assert_contained(self.baselines_dir / cam / zone)
         versions = sorted(base.glob("v*"))
 
         if len(versions) <= keep:
@@ -505,9 +602,11 @@ class BaselineManager:
 
     def get_group_baseline_dir(self, group_id: str, zone_id: str = "default") -> Path:
         """Get the current baseline directory for a camera group."""
-        return self._resolve_current_version(
-            self.baselines_dir / "_groups" / group_id / zone_id
-        )
+        gid = _validate_segment(group_id, "group_id")
+        zone = _validate_segment(zone_id, "zone_id")
+        groups_root = self.baselines_dir / "_groups"
+        base = self._assert_contained(groups_root / gid / zone, groups_root)
+        return self._assert_contained(self._resolve_current_version(base), base)
 
     def create_group_version(self, group_id: str, zone_id: str = "default") -> Path:
         """Create a new version directory for a camera group baseline.
@@ -516,7 +615,10 @@ class BaselineManager:
         merge_camera_baselines) should register after populating the version
         so image_count is accurate.
         """
-        base = self.baselines_dir / "_groups" / group_id / zone_id
+        gid = _validate_segment(group_id, "group_id")
+        zone = _validate_segment(zone_id, "zone_id")
+        groups_root = self.baselines_dir / "_groups"
+        base = self._assert_contained(groups_root / gid / zone, groups_root)
         version_dir, _version = self._create_version_dir(base)
         return version_dir
 

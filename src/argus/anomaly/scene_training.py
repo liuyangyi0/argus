@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping
 
+from argus.anomaly.calibration_guard import CalibrationScoreError, validate_calibration_range
 from argus.storage.release_evidence import (
     evidence_artifact_sha256,
     validate_baseline_manifest_source,
@@ -280,6 +281,7 @@ def revalidate_scene_training_input(value: SceneTrainingInput) -> SceneTrainingI
 
 def validate_scene_training_calibration(
     *, model_path: str | Path, scene_training_input: SceneTrainingInput,
+    image_threshold: float | None = None,
 ) -> dict[str, Any]:
     """Verify the serialized runtime calibration against the frozen V3 split.
 
@@ -318,6 +320,10 @@ def validate_scene_training_calibration(
         or any(left > right for left, right in zip(scores, scores[1:]))
     ):
         raise ValueError("scene calibration sorted_scores must completely cover the frozen split with finite sorted scores")
+    try:
+        validate_calibration_range(scores, image_threshold=image_threshold)
+    except CalibrationScoreError as exc:
+        raise ValueError(f"scene {exc}") from exc
     levels = ("info", "low", "medium", "high")
     thresholds = [calibration.get(level) for level in levels]
     if (

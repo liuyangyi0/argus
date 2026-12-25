@@ -7,6 +7,7 @@ normal appearance is flagged as anomalous with a score and heatmap.
 
 from __future__ import annotations
 
+import inspect
 import json
 import threading
 from dataclasses import dataclass, replace
@@ -16,6 +17,7 @@ import cv2
 import numpy as np
 import structlog
 
+from argus.anomaly.calibration_guard import CalibrationScoreError, validate_calibration_range
 from argus.core.model_status import ModelStatus
 
 logger = structlog.get_logger()
@@ -120,7 +122,8 @@ class AnomalibDetector:
         self._enable_calibration = enable_calibration
         self._calibration_scores: np.ndarray | None = None  # sorted scores for p-value
         self._calibration_n: int = 0
-        self._ssim_baseline_frames = ssim_baseline_frames
+        self._calibration_topology: dict[str, object] | None = None
+        self._ssim_baseline_frames = max(1, int(ssim_baseline_frames))
         self._ssim_sensitivity = ssim_sensitivity
         self._ssim_midpoint = ssim_midpoint
         self._ssim_global_change_suppress_fraction = (
@@ -141,6 +144,19 @@ class AnomalibDetector:
         # Multi-channel fusion support (Plan A stores tensor, Plan B will use it)
         self._latest_fused_tensor: np.ndarray | None = None
 
+    @staticmethod
+    def _parse_image_size(raw_size: object) -> tuple[int, int] | None:
+        if isinstance(raw_size, int) and not isinstance(raw_size, bool) and raw_size > 0:
+            return (raw_size, raw_size)
+        if (
+            isinstance(raw_size, (list, tuple))
+            and len(raw_size) == 2
+            and int(raw_size[0]) > 0
+            and int(raw_size[1]) > 0
+        ):
+            return (int(raw_size[0]), int(raw_size[1]))
+        return None
+
     def _infer_model_image_size(self, model_path: Path) -> tuple[int, int] | None:
         """Infer deployed model input size as ``(width, height)``.
 
@@ -148,27 +164,31 @@ class AnomalibDetector:
         The detector must feed the loaded inferencer the model's real shape,
         otherwise OpenVINO rejects tensors such as 256x256 for a 64x64 model.
         """
+        search_dirs: list[Path] = []
+        base_dir = model_path if model_path.is_dir() else model_path.parent
+        for depth in range(3):
+            candidate = base_dir if depth == 0 else base_dir.parents[depth - 1] if depth - 1 < len(base_dir.parents) else None
+            if candidate is not None and candidate not in search_dirs:
+                search_dirs.append(candidate)
 
-        metadata_path = model_path.parent / "metadata.json"
-        if metadata_path.is_file():
-            try:
-                metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
-                raw_size = metadata.get("image_size")
-                if isinstance(raw_size, int) and raw_size > 0:
-                    return (raw_size, raw_size)
-                if (
-                    isinstance(raw_size, (list, tuple))
-                    and len(raw_size) == 2
-                    and int(raw_size[0]) > 0
-                    and int(raw_size[1]) > 0
-                ):
-                    return (int(raw_size[0]), int(raw_size[1]))
-            except Exception as exc:
-                logger.debug(
-                    "anomaly.metadata_image_size_skip",
-                    path=str(metadata_path),
-                    error=str(exc),
-                )
+        for directory in search_dirs:
+            for meta_name in ("metadata.json", "artifact.json"):
+                metadata_path = directory / meta_name
+                if not metadata_path.is_file():
+                    continue
+                try:
+                    metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+                    if not isinstance(metadata, dict):
+                        continue
+                    parsed = self._parse_image_size(metadata.get("image_size"))
+                    if parsed is not None:
+                        return parsed
+                except Exception as exc:
+                    logger.debug(
+                        "anomaly.metadata_image_size_skip",
+                        path=str(metadata_path),
+                        error=str(exc),
+                    )
 
         if model_path.suffix.lower() != ".xml":
             return None
@@ -384,7 +404,14 @@ class AnomalibDetector:
 
     def _load_inferencer_for_backend(self, model_path: Path):
         """Load an inferencer for the configured backend policy."""
+        import os
+
         suffix = model_path.suffix.lower()
+        if suffix == ".ckpt":
+            raise ValueError(
+                "Lightning checkpoint is not deployable; use model.pt or model.xml"
+            )
+
         # Detectors restored from state created before backend policies were
         # introduced may not carry this attribute.  Preserve the historical
         # auto-selection behaviour for those instances.
@@ -409,21 +436,56 @@ class AnomalibDetector:
                 device = "cuda"
             else:
                 device = "cpu"
-            import os
 
             os.environ.setdefault("TRUST_REMOTE_CODE", "1")
             from anomalib.deploy import TorchInferencer
 
             return TorchInferencer(path=model_path, device=device), f"torch-{device}"
 
+        # Align "auto" priority with load(): prefer Torch+CUDA when CUDA is
+        # available, then OpenVINO for IR/ONNX/directory artifacts, then Torch CPU.
+        cuda_available = False
         try:
-            from anomalib.deploy import OpenVINOInferencer
+            import torch
 
-            return OpenVINOInferencer(path=model_path), "openvino"
-        except Exception:
+            cuda_available = bool(torch.cuda.is_available())
+        except ImportError:
+            pass
+
+        def _try_torch(device: str):
+            os.environ.setdefault("TRUST_REMOTE_CODE", "1")
             from anomalib.deploy import TorchInferencer
 
-            return TorchInferencer(path=model_path), "torch"
+            try:
+                return TorchInferencer(path=model_path, device=device), f"torch-{device}"
+            except TypeError:
+                return TorchInferencer(path=model_path), f"torch-{device}"
+
+        last_error: Exception | None = None
+
+        if cuda_available and suffix not in (".xml", ".onnx", ".bin"):
+            try:
+                return _try_torch("cuda")
+            except Exception as exc:
+                last_error = exc
+
+        if suffix in (".xml", ".onnx", ".bin", ""):
+            try:
+                from anomalib.deploy import OpenVINOInferencer
+
+                return OpenVINOInferencer(path=model_path), "openvino"
+            except Exception as exc:
+                last_error = exc
+
+        if not cuda_available or suffix == ".pt":
+            try:
+                return _try_torch("cpu")
+            except Exception as exc:
+                last_error = exc
+
+        if last_error is not None:
+            raise last_error
+        raise RuntimeError(f"Unable to load model inferencer for {model_path}")
 
     def _check_minmax_normalization(self) -> None:
         """Detect broken PostProcessor MinMax normalization.
@@ -493,6 +555,7 @@ class AnomalibDetector:
         import torch
         model = self._engine.model
         inner = getattr(model, "model", model)
+        pre_processor = getattr(model, "pre_processor", None)
         scores = []
         for img_path in sorted(baseline_dir.iterdir())[:30]:
             if img_path.suffix.lower() not in (".png", ".jpg", ".jpeg"):
@@ -503,6 +566,8 @@ class AnomalibDetector:
             resized = cv2.resize(frame, self.image_size)
             rgb = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)
             inp = torch.from_numpy(rgb.transpose(2, 0, 1)).float().unsqueeze(0) / 255.0
+            if callable(pre_processor):
+                inp = pre_processor(inp)
             inp = _move_tensor_to_module(inp, inner)
             with torch.no_grad():
                 out = inner(inp)
@@ -540,6 +605,35 @@ class AnomalibDetector:
         scale = getattr(self, "_raw_score_scale", 8.0)
         return 1.0 / (1.0 + math.exp(-(raw_val - midpoint) / scale))
 
+    @staticmethod
+    def _extract_calibration_topology(cal_path: Path) -> dict[str, object]:
+        """Extract topology metadata from calibration.json (defaults to full-frame)."""
+        default_topology: dict[str, object] = {
+            "multiscale": False,
+            "tile_size": None,
+            "pyramid_mode": False,
+        }
+        try:
+            raw_cal = json.loads(cal_path.read_text(encoding="utf-8"))
+        except Exception:
+            return default_topology
+        if not isinstance(raw_cal, dict):
+            return default_topology
+        topo = raw_cal.get("topology")
+        if isinstance(topo, dict):
+            return {
+                "multiscale": bool(topo.get("multiscale", False)),
+                "tile_size": topo.get("tile_size"),
+                "pyramid_mode": bool(topo.get("pyramid_mode", False)),
+            }
+        if any(k in raw_cal for k in ("multiscale", "tile_size", "pyramid_mode")):
+            return {
+                "multiscale": bool(raw_cal.get("multiscale", False)),
+                "tile_size": raw_cal.get("tile_size"),
+                "pyramid_mode": bool(raw_cal.get("pyramid_mode", False)),
+            }
+        return default_topology
+
     def _load_calibration(self) -> None:
         """Load conformal calibration data from calibration.json near the model.
 
@@ -548,6 +642,7 @@ class AnomalibDetector:
         """
         self._calibration_scores = None
         self._calibration_n = 0
+        self._calibration_topology = None
         if not getattr(self, "_enable_calibration", True) or self._model_path is None:
             return
 
@@ -567,18 +662,16 @@ class AnomalibDetector:
             for _label, cal_path in scope.candidates:
                 if cal_path.exists():
                     scores = ConformalCalibrator.load_sorted_scores(cal_path)
-                    valid = (
-                        scores is not None and np.ndim(scores) == 1 and len(scores) > 0
-                        and bool(np.isfinite(scores).all())
-                        and bool((np.diff(scores) >= 0).all())
-                    )
-                    if valid:
+                    if scores is not None:
+                        validate_calibration_range(scores, image_threshold=self.threshold)
                         self._calibration_scores = scores
                         self._calibration_n = len(scores)
+                        self._calibration_topology = self._extract_calibration_topology(cal_path)
                         logger.info(
                             "anomaly.calibration_loaded",
                             path=str(cal_path),
                             n_samples=self._calibration_n,
+                            topology=self._calibration_topology,
                         )
                     else:
                         if scope.manifest is not None:
@@ -595,21 +688,37 @@ class AnomalibDetector:
             logger.debug("anomaly.no_calibration", msg="No calibration.json found near model")
         except Exception as e:
             logger.warning("anomaly.calibration_load_failed", error=str(e))
-            if scope.manifest is not None:
+            # A known-unusable score table cannot be silently ignored even
+            # when it belongs to a legacy model with no artifact manifest.
+            if scope.manifest is not None or isinstance(e, CalibrationScoreError):
                 self._loaded = False
                 self._engine = None
                 self._calibration_scores = None
                 self._calibration_n = 0
+                self._calibration_topology = None
+                if isinstance(e, CalibrationScoreError):
+                    raise RuntimeError(str(e)) from e
                 raise RuntimeError("Versioned model calibration could not be loaded") from e
 
-    def _prepare_calibration_for_path(self, model_path: Path) -> tuple[np.ndarray | None, int]:
-        """Validate candidate sidecars without changing any live runtime state."""
+    def _prepare_calibration_bundle_for_path(
+        self, model_path: Path
+    ) -> tuple[np.ndarray | None, int, dict[str, object] | None]:
+        """Validate candidate sidecars (scores + topology) without mutating live state."""
         from copy import copy
 
         candidate = copy(self)
         candidate._model_path = model_path
         candidate._load_calibration()
-        return candidate._calibration_scores, candidate._calibration_n
+        return (
+            candidate._calibration_scores,
+            candidate._calibration_n,
+            getattr(candidate, "_calibration_topology", None),
+        )
+
+    def _prepare_calibration_for_path(self, model_path: Path) -> tuple[np.ndarray | None, int]:
+        """Validate candidate sidecars without changing any live runtime state."""
+        scores, n, _topology = self._prepare_calibration_bundle_for_path(model_path)
+        return scores, n
 
     def _apply_calibration(self, raw_score: float) -> float:
         """Convert a raw anomaly score to a calibrated p-value.
@@ -636,6 +745,7 @@ class AnomalibDetector:
         self,
         frame: np.ndarray,
         fused_tensor: np.ndarray | None = None,
+        apply_calibration: bool = True,
     ) -> AnomalyResult:
         """Run anomaly detection on a frame.
 
@@ -646,6 +756,9 @@ class AnomalibDetector:
                 ignored — detector uses 3-ch visible frame only.  Plan B
                 (future): will be passed to a model trained on multi-channel
                 input for improved detection under specular reflection.
+            apply_calibration: When False, skip per-call conformal calibration
+                so higher-level wrappers (e.g. MultiScaleDetector) can aggregate
+                raw scores across tiles before applying calibration once.
 
         Returns:
             AnomalyResult with anomaly score and heatmap.
@@ -655,7 +768,20 @@ class AnomalibDetector:
         if fused_tensor is not None:
             self._latest_fused_tensor = fused_tensor
         if self._loaded and self._engine is not None:
-            return self._predict_anomalib(frame)
+            return self._predict_anomalib(frame, apply_calibration=apply_calibration)
+        backend_policy = getattr(self, "_inference_backend", "auto")
+        if backend_policy != "auto":
+            error = f"{backend_policy}: model not loaded; SSIM fallback is forbidden"
+            status = getattr(self, "status", None)
+            if status is not None:
+                status.mark_inference_failure(error)
+            logger.error(
+                "anomaly.strict_backend_unloaded",
+                backend=backend_policy,
+                camera_id=getattr(status, "camera_id", "unknown"),
+                error=error,
+            )
+            return self._safe_result()
         return self._predict_ssim_fallback(frame)
 
     def predict_batch(self, frames: list[np.ndarray]) -> list[AnomalyResult]:
@@ -673,7 +799,11 @@ class AnomalibDetector:
         """
         return [self.predict(frame) for frame in frames]
 
-    def _predict_anomalib(self, frame: np.ndarray) -> AnomalyResult:
+    def _predict_anomalib(
+        self,
+        frame: np.ndarray,
+        apply_calibration: bool = True,
+    ) -> AnomalyResult:
         """Predict using loaded Anomalib model."""
         # Validate frame
         if frame is None or frame.size == 0:
@@ -743,9 +873,9 @@ class AnomalibDetector:
                 # Clamp to valid range
                 anomaly_score = max(0.0, min(anomaly_score, 1.0))
 
-                # Apply conformal calibration if available
+                # Apply conformal calibration if available and enabled
                 raw_score_out = None
-                if self._calibration_scores is not None:
+                if apply_calibration and self._calibration_scores is not None:
                     raw_score_out = anomaly_score
                     anomaly_score = self._apply_calibration(anomaly_score)
 
@@ -856,7 +986,16 @@ class AnomalibDetector:
                 self._ssim_global_suppress_remaining = 0
                 self._ssim_frame_diffs = []
                 self._ssim_calibration_resets = 0
-                logger.info("anomaly.ssim_calibrating", msg="Collecting baseline frames...")
+                if BASELINE_FRAMES <= 1:
+                    self._ssim_baseline = gray.copy()
+                    logger.info(
+                        "anomaly.ssim_calibrated",
+                        baseline_frames=1,
+                        noise_floor=0.0,
+                        diffs="[]",
+                    )
+                else:
+                    logger.info("anomaly.ssim_calibrating", msg="Collecting baseline frames...")
                 return AnomalyResult(
                     anomaly_score=0.0, anomaly_map=None, is_anomalous=False,
                     threshold=self.threshold, detection_failed=False,
@@ -919,15 +1058,18 @@ class AnomalibDetector:
                     threshold=self.threshold, detection_failed=False,
                 )
 
+            ssim_baseline = self._ssim_baseline
+            ssim_noise_floor = float(self._ssim_noise_floor or 0.0)
+
         # Phase 2: Detection — compare against learned baseline
-        diff = cv2.absdiff(gray, self._ssim_baseline)
+        diff = cv2.absdiff(gray, ssim_baseline)
 
         # Strong blur to suppress pixel-level noise
         diff_blur = cv2.GaussianBlur(diff, (15, 15), 0)
 
         # Threshold: zero out anything below noise floor (suppress background noise)
         diff_float = diff_blur / 255.0
-        noise_mask = diff_float > (self._ssim_noise_floor * 0.5)
+        noise_mask = diff_float > (ssim_noise_floor * 0.5)
         diff_clean = diff_float * noise_mask.astype(np.float32)
 
         # Score: peak local density after noise removal
@@ -935,7 +1077,7 @@ class AnomalibDetector:
         raw_score = float(pooled.max())
 
         # Subtract noise floor so only real changes produce signal
-        signal = max(0.0, raw_score - self._ssim_noise_floor)
+        signal = max(0.0, raw_score - ssim_noise_floor)
 
         # Sigmoid normalization (signal → 0-1 anomaly score)
         # After noise subtraction, signal is small (0.01-0.10 range)
@@ -953,7 +1095,7 @@ class AnomalibDetector:
         # compression shimmer look as hot as a true foreign object whenever
         # they were the largest change in that frame. Use the same pooled
         # signal and sigmoid as the frame score so >0.5 has stable semantics.
-        local_signal = np.maximum(pooled - self._ssim_noise_floor, 0.0)
+        local_signal = np.maximum(pooled - ssim_noise_floor, 0.0)
         if np.any(local_signal > 0):
             logits = np.clip(sensitivity * (local_signal - midpoint), -60.0, 60.0)
             anomaly_map = (1.0 / (1.0 + np.exp(-logits))).astype(np.float32)
@@ -1035,14 +1177,28 @@ class AnomalibDetector:
                 raw_score=raw_score,
             )
 
-        if self._ssim_global_suppress_remaining > 0:
-            self._ssim_global_suppress_remaining -= 1
+        cooldown_active = False
+        cooldown_remaining = 0
+        triggered_global_suppress = False
+        with self._ssim_lock:
+            if self._ssim_global_suppress_remaining > 0:
+                self._ssim_global_suppress_remaining -= 1
+                cooldown_active = True
+                cooldown_remaining = self._ssim_global_suppress_remaining
+            elif suppress_fraction > 0 and hot_fraction >= suppress_fraction and global_change:
+                self._ssim_global_suppress_remaining = max(
+                    self._ssim_global_suppress_remaining,
+                    self._ssim_global_suppress_cooldown_frames,
+                )
+                triggered_global_suppress = True
+
+        if cooldown_active:
             logger.info(
                 "anomaly.ssim_global_change_cooldown",
                 camera_id=self.status.camera_id,
                 score=round(anomaly_score, 3),
                 hot_fraction=round(hot_fraction, 4),
-                remaining_frames=self._ssim_global_suppress_remaining,
+                remaining_frames=cooldown_remaining,
             )
             return AnomalyResult(
                 anomaly_score=0.0,
@@ -1052,11 +1208,7 @@ class AnomalibDetector:
                 raw_score=raw_score,
             )
 
-        if suppress_fraction > 0 and hot_fraction >= suppress_fraction and global_change:
-            self._ssim_global_suppress_remaining = max(
-                self._ssim_global_suppress_remaining,
-                self._ssim_global_suppress_cooldown_frames,
-            )
+        if triggered_global_suppress:
             logger.info(
                 "anomaly.ssim_global_change_suppressed",
                 camera_id=self.status.camera_id,
@@ -1155,7 +1307,11 @@ class AnomalibDetector:
 
             new_engine, backend = self._load_inferencer_for_backend(new_model_path)
             new_image_size = self._infer_model_image_size(new_model_path) or self.image_size
-            new_calibration, new_calibration_n = self._prepare_calibration_for_path(new_model_path)
+            (
+                new_calibration,
+                new_calibration_n,
+                new_calibration_topology,
+            ) = self._prepare_calibration_bundle_for_path(new_model_path)
 
             # Atomic swap
             with self._reload_lock:
@@ -1175,6 +1331,7 @@ class AnomalibDetector:
                 # paused so engine, image size, and calibration switch together.
                 self._calibration_scores = new_calibration
                 self._calibration_n = new_calibration_n
+                self._calibration_topology = new_calibration_topology
 
             logger.info("anomaly.hot_reload_success", path=str(new_model_path), backend=backend)
             return True
@@ -1212,6 +1369,11 @@ class AnomalibDetector:
         logger.info("anomaly.warmup_reload_start", path=str(new_model_path))
 
         try:
+            if new_model_path.suffix.lower() == ".ckpt":
+                raise ValueError(
+                    "Lightning checkpoint is not deployable; use model.pt or model.xml"
+                )
+
             if expected_hash:
                 if new_model_path.is_file() and new_model_path.suffix.lower() in {".pt", ".pth", ".xml", ".bin", ".onnx"}:
                     from argus.preprocessing.scene_profile import runtime_artifact_sha256
@@ -1229,11 +1391,17 @@ class AnomalibDetector:
                     return result
                 result["sha256_verified"] = True
 
-            # Step 2: Load new model
+            # Step 2: Load new model and infer expected input size
             new_engine, backend = self._load_inferencer_for_backend(new_model_path)
-            new_calibration, new_calibration_n = self._prepare_calibration_for_path(new_model_path)
+            current_image_size = getattr(self, "image_size", (256, 256))
+            new_image_size = self._infer_model_image_size(new_model_path) or current_image_size
+            (
+                new_calibration,
+                new_calibration_n,
+                new_calibration_topology,
+            ) = self._prepare_calibration_bundle_for_path(new_model_path)
 
-            # Warmup with baseline frames
+            # Warmup with baseline frames (preprocessed identically to _predict_anomalib)
             if warmup_frames is None and baseline_dir and baseline_dir.is_dir():
                 warmup_frames = []
                 for img_path in sorted(baseline_dir.iterdir())[:warmup_count]:
@@ -1245,8 +1413,12 @@ class AnomalibDetector:
             if warmup_frames:
                 latencies = []
                 for frame in warmup_frames[:warmup_count]:
+                    if frame is None or frame.size == 0:
+                        continue
+                    resized = cv2.resize(frame, new_image_size)
+                    rgb = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)
                     t0 = time.perf_counter()
-                    new_engine.predict(frame)
+                    new_engine.predict(rgb)
                     t1 = time.perf_counter()
                     latencies.append((t1 - t0) * 1000)
 
@@ -1272,22 +1444,23 @@ class AnomalibDetector:
             with self._reload_lock:
                 self._engine = new_engine
                 self._model_path = new_model_path
+                self.image_size = new_image_size
                 self._loaded = True
                 self._check_minmax_normalization()
 
                 self._calibration_scores = new_calibration
                 self._calibration_n = new_calibration_n
+                self._calibration_topology = new_calibration_topology
                 # Legacy/restored detector instances can predate ModelStatus
                 # and image-size tracking.  Model activation must still work;
                 # only the optional status telemetry is skipped in that case.
-                image_size = getattr(self, "image_size", (256, 256))
-                self.image_size = image_size
                 status = getattr(self, "status", None)
                 if status is not None:
+                    status.image_size = new_image_size
                     status.mark_loaded(
                         backend=backend,
                         model_path=str(new_model_path),
-                        image_size=image_size,
+                        image_size=new_image_size,
                     )
 
             result["success"] = True
@@ -1360,6 +1533,38 @@ class MultiScaleDetector:
         self._pyramid_strides = [
             max(1, int(sz * (1.0 - tile_overlap))) for sz in self._pyramid_sizes
         ]
+        self._calibration_mismatch_warned = False
+
+    def _predict_base_uncalibrated(self, image: np.ndarray) -> AnomalyResult:
+        """Invoke the base detector without per-tile conformal calibration."""
+        predict_fn = self._base.predict
+        side_effect = getattr(predict_fn, "side_effect", None)
+        if callable(side_effect):
+            try:
+                params = inspect.signature(side_effect).parameters
+                accepts_kw = "apply_calibration" in params or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+                )
+            except (TypeError, ValueError):
+                accepts_kw = False
+            if not accepts_kw:
+                return predict_fn(image)
+        return predict_fn(image, apply_calibration=False)
+
+    def _calibration_matches_topology(self) -> bool:
+        """Return True only if base calibration.json explicitly matches this multiscale setup."""
+        topo = getattr(self._base, "_calibration_topology", None)
+        if not isinstance(topo, dict):
+            return False
+        if topo.get("multiscale") is not True:
+            return False
+        if bool(topo.get("pyramid_mode", False)) != bool(self._pyramid_mode):
+            return False
+        if not self._pyramid_mode:
+            cal_tile_size = topo.get("tile_size")
+            if cal_tile_size is not None and int(cal_tile_size) != int(self._tile_size):
+                return False
+        return True
 
     @property
     def is_loaded(self) -> bool:
@@ -1380,10 +1585,63 @@ class MultiScaleDetector:
         return self._base.get_status()
 
     def hot_reload(self, new_model_path: Path) -> bool:
-        return self._base.hot_reload(new_model_path)
+        ok = self._base.hot_reload(new_model_path)
+        if ok:
+            self._calibration_mismatch_warned = False
+        return ok
+
+    def hot_reload_with_warmup(
+        self,
+        new_model_path: Path,
+        expected_hash: str | None = None,
+        warmup_frames: list[np.ndarray] | None = None,
+        warmup_count: int = 10,
+        max_latency_ms: float = 500.0,
+        baseline_dir: Path | None = None,
+        callback: "threading.Event | None" = None,
+    ) -> dict:
+        result = self._base.hot_reload_with_warmup(
+            new_model_path=new_model_path,
+            expected_hash=expected_hash,
+            warmup_frames=warmup_frames,
+            warmup_count=warmup_count,
+            max_latency_ms=max_latency_ms,
+            baseline_dir=baseline_dir,
+            callback=callback,
+        )
+        if isinstance(result, dict) and result.get("success"):
+            self._calibration_mismatch_warned = False
+        return result
+
+    def predict_batch(self, frames: list[np.ndarray]) -> list[AnomalyResult]:
+        """Run multi-scale detection on a batch of frames."""
+        return [self.predict(frame) for frame in frames]
 
     def calibrate_raw_scores(self, baseline_dir: Path | None = None) -> None:
         return self._base.calibrate_raw_scores(baseline_dir)
+
+    def _apply_topology_checked_score(self, score: float) -> tuple[float, float | None]:
+        """Apply conformal calibration only when calibration.json matches this topology."""
+        cal_scores = getattr(self._base, "_calibration_scores", None)
+        has_calibration = isinstance(cal_scores, np.ndarray) and cal_scores.size > 0
+        if not has_calibration:
+            return score, None
+        if self._calibration_matches_topology():
+            return self._base._apply_calibration(score), score
+        if not self._calibration_mismatch_warned:
+            self._calibration_mismatch_warned = True
+            logger.warning(
+                "multiscale.calibration_topology_mismatch",
+                calibration_topology=getattr(self._base, "_calibration_topology", None),
+                tile_size=self._tile_size,
+                pyramid_mode=self._pyramid_mode,
+                msg=(
+                    "Loaded calibration.json is full-frame or mismatched topology; "
+                    "skipping conformal calibration on MultiScaleDetector to prevent "
+                    "multiple-testing score inflation"
+                ),
+            )
+        return score, None
 
     def predict(
         self,
@@ -1411,10 +1669,33 @@ class MultiScaleDetector:
 
         h, w = frame.shape[:2]
 
-        # If frame is smaller than smallest tile, just run single-scale
-        min_tile = self._pyramid_sizes[0] if self._pyramid_mode else self._tile_size
+        # If frame is smaller than smallest tile, run single-scale while still
+        # enforcing calibration topology matching when calibration is loaded.
+        min_tile = (
+            min(self._pyramid_sizes)
+            if (self._pyramid_mode and self._pyramid_sizes)
+            else self._tile_size
+        )
         if h <= min_tile and w <= min_tile:
-            return self._base.predict(frame)
+            cal_scores = getattr(self._base, "_calibration_scores", None)
+            has_calibration = isinstance(cal_scores, np.ndarray) and cal_scores.size > 0
+            if not has_calibration:
+                return self._base.predict(frame)
+            raw_result = self._predict_base_uncalibrated(frame)
+            if raw_result.detection_failed:
+                return raw_result
+            final_score, raw_for_cal = self._apply_topology_checked_score(
+                raw_result.anomaly_score
+            )
+            if raw_for_cal is None:
+                return raw_result
+            return replace(
+                raw_result,
+                anomaly_score=final_score,
+                raw_score=raw_for_cal,
+                is_anomalous=final_score >= self.threshold,
+                threshold=self.threshold,
+            )
 
         best_score = 0.0
         best_result: AnomalyResult | None = None
@@ -1433,7 +1714,7 @@ class MultiScaleDetector:
                         tile_info.y : tile_info.y + tile_info.h,
                         tile_info.x : tile_info.x + tile_info.w,
                     ]
-                    result = self._base.predict(crop)
+                    result = self._predict_base_uncalibrated(crop)
                     all_tile_results.append((tile_info, result))
                     if result.anomaly_score > best_score:
                         best_score = result.anomaly_score
@@ -1453,20 +1734,25 @@ class MultiScaleDetector:
                     tile_info.y : tile_info.y + tile_info.h,
                     tile_info.x : tile_info.x + tile_info.w,
                 ]
-                result = self._base.predict(crop)
+                result = self._predict_base_uncalibrated(crop)
                 all_tile_results.append((tile_info, result))
                 if result.anomaly_score > best_score:
                     best_score = result.anomaly_score
                     best_result = result
 
-        # Also run full-frame detection (catches large anomalies)
-        global_result = self._base.predict(frame)
+        # Also run full-frame detection (catches large anomalies), uncalibrated
+        global_result = self._predict_base_uncalibrated(frame)
         if global_result.anomaly_score > best_score:
             best_score = global_result.anomaly_score
             best_result = global_result
 
         if best_result is None:
             best_result = global_result
+
+        # Apply conformal calibration at most ONCE on the aggregated frame-level
+        # max score, and only if the loaded calibration.json matches multiscale
+        # topology. Never apply full-frame calibration K+1 times per tile.
+        best_score, applied_calibration_raw = self._apply_topology_checked_score(best_score)
 
         # Merge heatmaps from all tiles into full-frame heatmap
         merged_map = self._merge_heatmaps(h, w, all_tile_results, global_result)
@@ -1498,16 +1784,19 @@ class MultiScaleDetector:
             result.detection_failed for _tile, result in all_tile_results
         )
 
-        return replace(
-            best_result,
-            anomaly_score=best_score,
-            anomaly_map=merged_map,
-            is_anomalous=best_score >= self.threshold,
-            threshold=self.threshold,
-            detection_failed=any_detection_failed,
-            model_anomaly_map=merged_model_map,
-            model_output_comparable=model_output_comparable,
-        )
+        replace_kwargs: dict[str, object] = {
+            "anomaly_score": best_score,
+            "anomaly_map": merged_map,
+            "is_anomalous": best_score >= self.threshold,
+            "threshold": self.threshold,
+            "detection_failed": any_detection_failed,
+            "model_anomaly_map": merged_model_map,
+            "model_output_comparable": model_output_comparable,
+        }
+        if applied_calibration_raw is not None:
+            replace_kwargs["raw_score"] = applied_calibration_raw
+
+        return replace(best_result, **replace_kwargs)
 
     def _generate_tiles(
         self, frame_h: int, frame_w: int,

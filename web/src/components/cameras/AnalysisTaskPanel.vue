@@ -1,7 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onUnmounted, ref, watch } from 'vue'
-import { getActivePinia } from 'pinia'
-import { useAuthStore } from '../../stores/useAuthStore'
+import { useOptionalAuthStore } from '../../stores/useAuthStore'
 import { getAnalysisTasks, type AnalysisTask } from '../../api/analysisTasks'
 import { extractErrorMessage, toApiError } from '../../utils/error'
 import TaskWorkbench from './TaskWorkbench.vue'
@@ -19,8 +18,7 @@ const taskAccessDenied = ref(false)
 const eventReviewTaskId = ref('')
 const sourceSection = ref<HTMLElement | null>(null)
 const taskCards = ref<HTMLElement[]>([])
-const pinia = getActivePinia()
-const auth = pinia ? useAuthStore(pinia) : null
+const auth = useOptionalAuthStore()
 const authenticationIdentity = computed(() => JSON.stringify([auth?.currentUser?.username, auth?.currentUser?.role]))
 const identityReady = computed(() => !auth || !!auth.currentUser?.username)
 const canReviewTaskEvents = computed(() => !!auth?.currentUser?.username && auth.currentUser.role === 'operator')

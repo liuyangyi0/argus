@@ -19,11 +19,13 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from argus.dashboard.api_response import (
+    api_forbidden,
     api_not_found,
     api_success,
     api_unavailable,
     api_validation_error,
 )
+from argus.dashboard.auth import require_permission
 
 logger = structlog.get_logger()
 router = APIRouter()
@@ -34,9 +36,13 @@ class SensorSignalRequest(BaseModel):
 
     camera_id: str = Field(description="Camera ID or '*' for a global signal")
     zone_id: str = Field(description="Zone ID or '*' for a camera-wide signal")
-    multiplier: float = Field(description="Severity bias (0.1-5.0, 1.0 = neutral)")
+    multiplier: float = Field(
+        allow_inf_nan=False,
+        description="Severity bias (0.1-5.0, 1.0 = neutral)",
+    )
     valid_for_s: float | None = Field(
         default=None,
+        allow_inf_nan=False,
         description="Signal TTL in seconds. Falls back to sensor_fusion.default_valid_for_s",
     )
 
@@ -49,11 +55,12 @@ class SensorReadingRequest(BaseModel):
     sensor_type: str = Field(
         description="gas_ppm, pressure_drop_kpa, humidity, or temperature_c",
     )
-    value: float = Field(description="Raw sensor value")
+    value: float = Field(allow_inf_nan=False, description="Raw sensor value")
     unit: str | None = Field(default=None, description="Optional display unit")
     source: str | None = Field(default=None, description="Sensor identifier")
     valid_for_s: float | None = Field(
         default=None,
+        allow_inf_nan=False,
         description="Signal TTL in seconds. Falls back to sensor_fusion.default_valid_for_s",
     )
 
@@ -77,6 +84,9 @@ async def set_signal(request: Request, payload: SensorSignalRequest) -> JSONResp
     Returns 503 if fusion was never configured on this app, 400 on
     validation errors (including out-of-range multiplier).
     """
+    if not require_permission(request, "edit_config"):
+        return api_forbidden("权限不足")
+
     fusion = _get_fusion(request)
     if fusion is None:
         return api_unavailable("传感器融合未配置")
@@ -104,6 +114,9 @@ async def set_signal(request: Request, payload: SensorSignalRequest) -> JSONResp
 @router.post("/reading")
 async def set_reading(request: Request, payload: SensorReadingRequest) -> JSONResponse:
     """Evaluate and upsert a typed external sensor reading."""
+    if not require_permission(request, "edit_config"):
+        return api_forbidden("权限不足")
+
     fusion = _get_fusion(request)
     if fusion is None:
         return api_unavailable("传感器融合未配置")
@@ -142,6 +155,9 @@ async def set_reading(request: Request, payload: SensorReadingRequest) -> JSONRe
 @router.get("/signals")
 async def list_signals(request: Request) -> JSONResponse:
     """Return all currently-active sensor signals."""
+    if not require_permission(request, "read_cameras"):
+        return api_forbidden("权限不足")
+
     fusion = _get_fusion(request)
     if fusion is None:
         return api_unavailable("传感器融合未配置")
@@ -157,6 +173,9 @@ async def delete_signal(
     request: Request, payload: SensorSignalDeleteRequest
 ) -> JSONResponse:
     """Remove a sensor signal."""
+    if not require_permission(request, "edit_config"):
+        return api_forbidden("权限不足")
+
     fusion = _get_fusion(request)
     if fusion is None:
         return api_unavailable("传感器融合未配置")

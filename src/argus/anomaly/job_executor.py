@@ -11,7 +11,9 @@ Processes confirmed (queued) training jobs:
 
 from __future__ import annotations
 
+import inspect
 import json
+import math
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -20,6 +22,9 @@ from typing import TYPE_CHECKING
 import structlog
 
 from argus.anomaly.artifacts import artifact_metadata, exported_artifact, training_directory
+from argus.anomaly.baseline import BaselineManager
+from argus.anomaly.baseline_lifecycle import BaselineLifecycle
+from argus.anomaly.calibration_guard import configured_image_threshold
 from argus.anomaly.scene_training import (
     revalidate_scene_training_input,
     validate_scene_training_calibration,
@@ -27,8 +32,10 @@ from argus.anomaly.scene_training import (
     validate_scene_training_input,
 )
 from argus.anomaly.trainer import ModelTrainer, TrainingStatus
+from argus.storage.database import Database
 from argus.storage.models import (
     BackboneRecord,
+    BaselineState,
     ModelStage,
     ReleaseOperationStatus,
     TrainingJobStatus,
@@ -40,7 +47,6 @@ if TYPE_CHECKING:
     from argus.anomaly.model_package import ModelPackager
     from argus.anomaly.training_validator import TrainingValidator
     from argus.capture.manager import CameraManager
-    from argus.storage.database import Database
     from argus.storage.model_release_service import ModelReleaseService
     from argus.storage.model_registry import ModelRegistry
 
@@ -124,6 +130,9 @@ def validate_hyperparameters(params: dict) -> list[str]:
         if spec is None:
             continue  # unknown params are passed through
         expected_type = spec["type"]
+        if isinstance(value, bool):
+            errors.append(f"{key}: expected {expected_type.__name__}, got bool")
+            continue
         if not isinstance(value, expected_type):
             # Allow int where float is expected
             if expected_type is float and isinstance(value, int):
@@ -131,6 +140,9 @@ def validate_hyperparameters(params: dict) -> list[str]:
             else:
                 errors.append(f"{key}: expected {expected_type.__name__}, got {type(value).__name__}")
                 continue
+        if isinstance(value, (int, float)) and not math.isfinite(value):
+            errors.append(f"{key}={value} must be finite")
+            continue
         if "min" in spec and value < spec["min"]:
             errors.append(f"{key}={value} below minimum {spec['min']}")
         if "max" in spec and value > spec["max"]:
@@ -162,6 +174,7 @@ class TrainingJobExecutor:
         model_packages_dir: Path = Path("data/model_packages"),
         camera_manager: "CameraManager | None" = None,
         model_release_service: "ModelReleaseService | None" = None,
+        lifecycle: BaselineLifecycle | None = None,
     ):
         if model_packager is not None and model_release_service is None:
             raise ValueError(
@@ -177,6 +190,23 @@ class TrainingJobExecutor:
             # Register while a temporary merged dataset still exists inside
             # trainer.train(), so its data hash describes what was consumed.
             trainer.bind_model_registry(model_registry)
+        bm = getattr(trainer, "_baseline_manager", None)
+        if lifecycle is None:
+            trainer_lc = (
+                getattr(trainer, "_lifecycle", None)
+                if issubclass(type(trainer), ModelTrainer)
+                else None
+            )
+            bm_lc = bm._lifecycle if isinstance(bm, BaselineManager) else None
+            lifecycle = trainer_lc or bm_lc
+            if lifecycle is None and isinstance(database, Database):
+                lifecycle = BaselineLifecycle(database)
+        self._lifecycle = lifecycle
+        if lifecycle is not None:
+            if issubclass(type(trainer), ModelTrainer):
+                trainer.bind_lifecycle(lifecycle)
+            elif isinstance(bm, BaselineManager) and bm._lifecycle is None:
+                bm._lifecycle = lifecycle
         self._baselines_dir = baselines_dir
         self._model_packages_dir = model_packages_dir
         self._model_packages_dir.mkdir(parents=True, exist_ok=True)
@@ -348,20 +378,32 @@ class TrainingJobExecutor:
         ):
             raise ValueError("scene workflow input is only supported for anomaly_head training")
 
-        # Get all camera IDs from config (or use all available)
+        # Get all camera IDs from baselines root (excluding dotfiles and _groups)
         camera_ids = []
         for cam_dir in self._baselines_dir.iterdir():
-            if cam_dir.is_dir() and not cam_dir.name.startswith("."):
+            if cam_dir.is_dir() and not cam_dir.name.startswith((".", "_")):
                 camera_ids.append(cam_dir.name)
 
+        backbone_kwargs = dict(
+            camera_ids=camera_ids,
+            baselines_dir=self._baselines_dir,
+            backbone_type=params.get("backbone_type", "dinov2_vitb14"),
+            epochs=params.get("epochs", 5),
+            lr=params.get("lr", 1e-5),
+        )
+        if self._lifecycle is not None:
+            try:
+                sig = inspect.signature(self._backbone_trainer.train)
+                if "lifecycle" in sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD
+                    for p in sig.parameters.values()
+                ):
+                    backbone_kwargs["lifecycle"] = self._lifecycle
+            except (TypeError, ValueError):
+                pass
+
         with self._training_mode_guard(reason=f"backbone_train:{job.job_id}"):
-            result = self._backbone_trainer.train(
-                camera_ids=camera_ids,
-                baselines_dir=self._baselines_dir,
-                backbone_type=params.get("backbone_type", "dinov2_vitb14"),
-                epochs=params.get("epochs", 5),
-                lr=params.get("lr", 1e-5),
-            )
+            result = self._backbone_trainer.train(**backbone_kwargs)
 
         if not result.success:
             raise RuntimeError(result.error or "Backbone training failed")
@@ -373,7 +415,7 @@ class TrainingJobExecutor:
             checkpoint_path=result.checkpoint_path,
             checkpoint_hash=result.checkpoint_hash,
             dataset_hash=result.dataset_hash,
-            camera_ids_used=json.dumps(camera_ids),
+            camera_ids_used=json.dumps(camera_ids, ensure_ascii=False, allow_nan=False),
             training_job_id=job.job_id,
             is_active=False,
         )
@@ -388,7 +430,7 @@ class TrainingJobExecutor:
                 "final_loss": result.final_loss,
                 "total_images": result.total_images,
                 "epochs": result.epochs_completed,
-            }),
+            }, ensure_ascii=False, allow_nan=False),
             artifacts_path=result.checkpoint_path,
         )
         if not completed:
@@ -523,6 +565,22 @@ class TrainingJobExecutor:
                 from argus.anomaly.trainer import _DatasetMerger, _build_merger_items
 
                 bm = self._trainer._baseline_manager
+                effective_lifecycle = self._lifecycle or (
+                    bm._lifecycle if isinstance(bm, BaselineManager) else None
+                )
+                if effective_lifecycle is not None:
+                    for sel_item in selection.items:
+                        rec = effective_lifecycle.get_version(
+                            sel_item.camera_id, sel_item.zone_id, sel_item.version,
+                        )
+                        if rec is not None and rec.state not in {
+                            BaselineState.VERIFIED,
+                            BaselineState.ACTIVE,
+                        }:
+                            raise ValueError(
+                                f"基线版本 {sel_item.camera_id}/{sel_item.zone_id}/{sel_item.version} "
+                                f"处于 {rec.state} 状态，仅 Verified 或 Active 版本可用于训练"
+                            )
                 resolved_dirs = bm.resolve_dataset_dirs(selection)
                 image_count = bm.count_images_multi(resolved_dirs)
                 merger_items = _build_merger_items(selection, resolved_dirs)
@@ -576,6 +634,7 @@ class TrainingJobExecutor:
                 raise RuntimeError("Scene training requires a finalized calibrated runtime artifact")
             validate_scene_training_calibration(
                 model_path=runtime_artifact, scene_training_input=scene_input,
+                image_threshold=configured_image_threshold(anomaly_config),
             )
 
         model_version_id = result.model_version_id
@@ -655,7 +714,7 @@ class TrainingJobExecutor:
                     backbone_ref=backbone.backbone_version_id if backbone else "pretrained",
                     dataset_ref=job.dataset_version or "",
                     camera_id=camera_id,
-                    model_type=job.model_type,
+                    model_type=model_type,
                     training_params=params,
                 )
                 artifacts_path = str(pkg_path)
@@ -768,8 +827,12 @@ class TrainingJobExecutor:
             error=None,
             completed_at=datetime.now(timezone.utc),
             duration_seconds=result.duration_seconds,
-            metrics=json.dumps(metrics),
-            validation_report=json.dumps(val_report_dict) if val_report_dict else None,
+            metrics=json.dumps(metrics, ensure_ascii=False, allow_nan=False),
+            validation_report=(
+                json.dumps(val_report_dict, ensure_ascii=False, allow_nan=False)
+                if val_report_dict
+                else None
+            ),
             artifacts_path=artifacts_path,
             model_version_id=model_version_id,
         )

@@ -135,7 +135,7 @@ const router = createRouter({
               path: 'labeling',
               name: 'models-labeling',
               component: () => import('../views/models/LabelingView.vue'),
-              meta: { title: '标注队列', requiresAuth: true },
+              meta: { title: '标注队列', requiresAuth: true, requiresRole: ['admin', 'engineer', 'operator'] },
             },
             {
               path: 'threshold',
@@ -236,7 +236,7 @@ const router = createRouter({
               path: 'regions',
               name: 'system-regions',
               component: () => import('../views/system/RegionsView.vue'),
-              meta: { title: '区域管理', requiresAuth: true },
+              meta: { title: '区域管理', requiresAuth: true, requiresRole: ['admin'] },
             },
           ],
         },
@@ -244,13 +244,13 @@ const router = createRouter({
           path: 'replay/:alertId',
           name: 'replay',
           component: () => import('../views/ReplayView.vue'),
-          meta: { title: '录像回放', requiresAuth: true },
+          meta: { title: '录像回放', requiresAuth: true, requiresRole: ['admin', 'engineer', 'operator'] },
         },
         {
           path: 'replay/:alertId/storyboard',
           name: 'replay-storyboard',
           component: () => import('../views/StoryboardReplay.vue'),
-          meta: { title: '多机位回放', requiresAuth: true },
+          meta: { title: '多机位回放', requiresAuth: true, requiresRole: ['admin', 'engineer', 'operator'] },
         },
         {
           path: 'warehouse3D',
@@ -278,9 +278,19 @@ router.beforeEach(async (to) => {
   // server-side disable/downgrade checks on subsequent navigations.
   const user = await auth.fetchCurrentUser()
 
-  // Not authenticated: client.ts's 401 interceptor already kicked off a
-  // full-page redirect to /login. Just cancel the in-app navigation here.
-  if (!user) return false
+  // Not authenticated: on 401 client.ts already triggered full-page redirect
+  // to /login. On transient non-401 /api/me failures (5xx / network error),
+  // redirect cleanly to /login with an error reason instead of stranding the
+  // user on a blank page.
+  if (!user) {
+    if (auth.lastErrorStatus !== 401 && typeof window !== 'undefined' && window.location.pathname !== '/login') {
+      const { message } = await import('ant-design-vue')
+      message.error(auth.authError || '身份验证失败，请重新登录')
+      const next = encodeURIComponent(to.fullPath || '/overview')
+      window.location.href = `/login?next=${next}&reason=auth_error`
+    }
+    return false
+  }
 
   // Role check (only for routes that opt in via meta.requiresRole).
   if (to.meta.requiresRole && Array.isArray(to.meta.requiresRole)) {

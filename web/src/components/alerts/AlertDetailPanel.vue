@@ -38,6 +38,7 @@ const { selectedAlert } = storeToRefs(store)
 // 403s these endpoints anyway; we just hide the buttons to remove dead clicks.
 const auth = useAuthStore()
 const canMutateAlert = computed(() => auth.hasRole(['admin', 'operator', 'engineer']))
+const canViewReplay = computed(() => auth.hasRole(['admin', 'engineer', 'operator']))
 const canViewModelRegistry = computed(() => auth.hasRole(['admin', 'engineer']))
 
 const imageMode = ref<'composite' | 'snapshot' | 'heatmap' | 'compare'>('composite')
@@ -59,32 +60,61 @@ watch(() => selectedAlert.value?.alert_id, async (alertId) => {
 // Track the compare/annotation layer's rendered size so we aren't hard-coding
 // 640×480 for frames that may actually be 1280×720 or larger.
 const compareContainerRef = ref<HTMLDivElement | null>(null)
+const detailImageRef = ref<HTMLImageElement | null>(null)
 const compareSize = ref({ width: 640, height: 480 })
+const annotationSize = ref({ width: 640, height: 480 })
 let compareResizeObs: ResizeObserver | null = null
 
 function updateCompareSize() {
   const el = compareContainerRef.value
   if (!el) return
   const w = el.clientWidth || 640
-  // 4:3 fallback when we have no natural dimensions yet — we intentionally
-  // don't read the image because it may still be loading.
   const h = Math.round(w * 0.5625) // 16:9 by default (matches most cameras)
   compareSize.value = { width: w, height: h }
 }
 
+function updateAnnotationSize() {
+  const img = detailImageRef.value
+  if (!img) return
+  const w = img.naturalWidth || img.clientWidth || compareSize.value.width || 640
+  const h = img.naturalHeight || img.clientHeight || compareSize.value.height || 480
+  if (w > 0 && h > 0) {
+    annotationSize.value = { width: Math.round(w), height: Math.round(h) }
+  }
+}
+
+watch(compareContainerRef, (el, prev) => {
+  if (prev && compareResizeObs) compareResizeObs.unobserve(prev)
+  if (el && compareResizeObs) {
+    compareResizeObs.observe(el)
+    updateCompareSize()
+  }
+})
+
+watch(detailImageRef, (img, prev) => {
+  if (prev && compareResizeObs) compareResizeObs.unobserve(prev)
+  if (img && compareResizeObs) {
+    compareResizeObs.observe(img)
+    updateAnnotationSize()
+  }
+})
+
 onMounted(() => {
   updateCompareSize()
+  updateAnnotationSize()
   if (typeof ResizeObserver !== 'undefined') {
-    compareResizeObs = new ResizeObserver(() => updateCompareSize())
-    // Observer is attached lazily once the element actually renders.
-    watch(compareContainerRef, (el) => {
-      if (el && compareResizeObs) compareResizeObs.observe(el)
-    }, { immediate: true })
+    compareResizeObs = new ResizeObserver(() => {
+      updateCompareSize()
+      updateAnnotationSize()
+    })
+    if (compareContainerRef.value) compareResizeObs.observe(compareContainerRef.value)
+    if (detailImageRef.value) compareResizeObs.observe(detailImageRef.value)
   }
 })
 
 onBeforeUnmount(() => {
   compareResizeObs?.disconnect()
+  compareResizeObs = null
 })
 
 const severityColor: Record<string, string> = {
@@ -117,11 +147,13 @@ const detectionTypeMeta: Record<string, { label: string; color: string }> = {
 }
 const workflowLabel: Record<string, string> = {
   new: '待处理', acknowledged: '已确认', investigating: '调查中',
-  resolved: '已解决', closed: '已关闭', false_positive: '误报', uncertain: '待定',
+  resolved: '已解决', closed: '已关闭', false_positive: '误报',
+  confirmed_anomaly: '真异常', uncertain: '待定',
 }
 const workflowColor: Record<string, string> = {
   new: 'default', acknowledged: 'green', investigating: 'blue',
-  resolved: 'cyan', closed: 'default', false_positive: 'orange', uncertain: 'gold',
+  resolved: 'cyan', closed: 'default', false_positive: 'orange',
+  confirmed_anomaly: 'red', uncertain: 'gold',
 }
 const candidateTypeMeta: Record<string, { label: string; color: string }> = {
   persistent_change: { label: '固定变化', color: 'orange' },
@@ -166,7 +198,8 @@ const alertReplayPath = computed(() => (
 const replayReady = computed(() => selectedAlert.value?.replay_ready === true)
 const activeViewMode = computed<'recording' | 'snapshot'>(() => {
   if (
-    replayReady.value
+    canViewReplay.value
+    && replayReady.value
     && (!selectedAlert.value?.snapshot_path || viewMode.value === 'recording')
   ) {
     return 'recording'
@@ -188,7 +221,7 @@ const recordingUnavailableText = computed(() => {
     ring_buffer_solidify_failed: '录像片段固化失败',
     recording_store_error: '录像状态读取失败',
   }
-  return labels[reason] || (status === 'incomplete' ? '录像数据不完整' : '')
+  return (reason ? labels[reason] : undefined) || (status === 'incomplete' ? '录像数据不完整' : '')
 })
 
 // Pixels are hard to eyeball — kilo-pixels give a more scannable magnitude
@@ -346,7 +379,7 @@ async function handleDelete() {
 }
 
 async function handleEvidenceExport() {
-  if (!selectedAlert.value) return
+  if (!selectedAlert.value || !canViewReplay.value) return
   try {
     await downloadEvidencePackage(selectedAlert.value.alert_id)
     message.success('证据包下载已开始')
@@ -382,7 +415,7 @@ function goToModelVersion() {
         <span class="detail-crumb-sep">/</span>
         {{ selectedAlert.zone_id || 'DEFAULT' }}
         <span class="detail-crumb-sep">/</span>
-        {{ formatTimestamp(selectedAlert.timestamp || selectedAlert.created_at) }}
+        {{ formatTimestamp(selectedAlert.timestamp || selectedAlert.created_at || undefined) }}
       </div>
 
       <div class="detail-header-actions">
@@ -392,7 +425,7 @@ function goToModelVersion() {
         >
           {{ workflowLabel[selectedAlert.workflow_status] || '待处理' }}
         </Tag>
-        <Tooltip v-if="replayReady" title="在独立页面查看录像回放">
+        <Tooltip v-if="canViewReplay && replayReady" title="在独立页面查看录像回放">
           <Button
             size="small"
             type="text"
@@ -403,7 +436,7 @@ function goToModelVersion() {
             查看录像
           </Button>
         </Tooltip>
-        <Tooltip v-if="hasMultiCam" title="在共享时间线上同步播放所有关联摄像头">
+        <Tooltip v-if="canViewReplay && hasMultiCam" title="在共享时间线上同步播放所有关联摄像头">
           <Button
             size="small"
             type="text"
@@ -414,7 +447,7 @@ function goToModelVersion() {
             多机位回放
           </Button>
         </Tooltip>
-        <Tooltip title="导出证据包">
+        <Tooltip v-if="canViewReplay" title="导出证据包">
           <Button
             size="small"
             type="text"
@@ -448,7 +481,7 @@ function goToModelVersion() {
       </div>
 
       <div
-        v-if="replayReady && selectedAlert.snapshot_path"
+        v-if="canViewReplay && replayReady && selectedAlert.snapshot_path"
         class="view-mode-bar"
       >
         <Segmented
@@ -462,7 +495,7 @@ function goToModelVersion() {
       </div>
 
       <ReplayPlayer
-        v-if="replayReady && activeViewMode === 'recording'"
+        v-if="canViewReplay && replayReady && activeViewMode === 'recording'"
         :key="selectedAlert.alert_id"
         :alert-id="selectedAlert.alert_id"
         class="detail-section-spacing"
@@ -505,8 +538,8 @@ function goToModelVersion() {
         <div v-if="imageMode === 'compare'" class="compare-section">
           <div ref="compareContainerRef" class="compare-responsive-wrap">
             <ImageCompareSlider
-              :left-src="`/api/alerts/${selectedAlert.alert_id}/image/snapshot`"
-              :right-src="`/api/alerts/${selectedAlert.alert_id}/image/heatmap`"
+              :left-src="`/api/alerts/${encodeURIComponent(selectedAlert.alert_id)}/image/snapshot`"
+              :right-src="`/api/alerts/${encodeURIComponent(selectedAlert.alert_id)}/image/heatmap`"
               left-label="原始帧"
               right-label="热力图"
               :width="compareSize.width"
@@ -518,31 +551,40 @@ function goToModelVersion() {
           </Typography.Text>
         </div>
         <div v-else class="image-viewer">
-          <img
-            :src="`/api/alerts/${selectedAlert.alert_id}/image/${imageMode}`"
-            class="alert-detail-img"
-            :alt="selectedAlert.alert_id"
-          />
-          <AnnotationOverlay
-            v-if="annotationMode"
-            :width="compareSize.width"
-            :height="compareSize.height"
-            :alert-id="selectedAlert.alert_id"
-            :camera-id="selectedAlert.camera_id"
-          />
+          <div class="image-stage">
+            <img
+              ref="detailImageRef"
+              :src="`/api/alerts/${encodeURIComponent(selectedAlert.alert_id)}/image/${imageMode}`"
+              class="alert-detail-img"
+              :alt="selectedAlert.alert_id"
+              @load="updateAnnotationSize"
+            />
+            <AnnotationOverlay
+              v-if="annotationMode && canMutateAlert"
+              :width="annotationSize.width"
+              :height="annotationSize.height"
+              :alert-id="selectedAlert.alert_id"
+              :camera-id="selectedAlert.camera_id"
+            />
+          </div>
         </div>
         <div class="image-action-bar">
           <Button size="small" :type="imageMode === 'compare' ? 'primary' : 'default'" @click="imageMode = imageMode === 'compare' ? 'composite' : 'compare'">
             {{ imageMode === 'compare' ? '返回普通视图' : '对比滑块' }}
           </Button>
-          <Button size="small" :type="annotationMode ? 'primary' : 'default'" @click="annotationMode = !annotationMode">
+          <Button
+            v-if="canMutateAlert"
+            size="small"
+            :type="annotationMode ? 'primary' : 'default'"
+            @click="annotationMode = !annotationMode"
+          >
             {{ annotationMode ? '关闭标注' : '标注画框' }}
           </Button>
         </div>
       </div>
 
       <div
-        v-if="!replayReady && !selectedAlert.snapshot_path"
+        v-if="(!replayReady || !canViewReplay) && !selectedAlert.snapshot_path"
         class="no-image-placeholder"
       >
         <Typography.Text type="secondary" style="font-size: 14px">
@@ -711,7 +753,7 @@ function goToModelVersion() {
             </div>
             <div class="meta-row">
               <span class="meta-k">触发时间</span>
-              <span class="meta-v">{{ formatTimestamp(selectedAlert.timestamp || selectedAlert.created_at) }}</span>
+              <span class="meta-v">{{ formatTimestamp(selectedAlert.timestamp || selectedAlert.created_at || undefined) }}</span>
             </div>
             <div v-if="selectedAlert.evidence_summary" class="meta-row">
               <span class="meta-k">证据摘要</span>
@@ -750,7 +792,7 @@ function goToModelVersion() {
                 </span>
               </span>
             </div>
-            <div v-if="replayReady && alertReplayPath" class="meta-row">
+            <div v-if="canViewReplay && replayReady && alertReplayPath" class="meta-row">
               <span class="meta-k">证据回放</span>
               <span class="meta-v">
                 <Button
@@ -920,7 +962,14 @@ function goToModelVersion() {
   text-align: center;
   position: relative;
 }
+.image-stage {
+  position: relative;
+  display: inline-block;
+  max-width: 100%;
+  line-height: 0;
+}
 .alert-detail-img {
+  display: block;
   max-width: 100%;
   max-height: 480px;
   object-fit: contain;

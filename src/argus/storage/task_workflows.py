@@ -30,6 +30,27 @@ _PROCESS_IDENTITY = uuid.uuid4().hex
 _MAX_ACTIVE_COLLECTIONS = 32
 
 
+_WIN32_KERNEL32 = None
+
+
+def _get_win32_kernel32():
+    """Return a WinDLL('kernel32', use_last_error=True) handle with explicit Win64 prototypes."""
+    global _WIN32_KERNEL32
+    if _WIN32_KERNEL32 is None:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel.OpenProcess.restype = wintypes.HANDLE
+        kernel.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        kernel.GetExitCodeProcess.restype = wintypes.BOOL
+        kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel.CloseHandle.restype = wintypes.BOOL
+        _WIN32_KERNEL32 = kernel
+    return _WIN32_KERNEL32
+
+
 def _process_alive(process_id: int) -> bool:
     """Only declare an owner lost when the OS positively reports its exit."""
     if type(process_id) is not int or process_id < 1:
@@ -38,13 +59,14 @@ def _process_alive(process_id: int) -> bool:
         return True
     if os.name == "nt":
         import ctypes
+        from ctypes import wintypes
 
-        kernel = ctypes.windll.kernel32
+        kernel = _get_win32_kernel32()
         handle = kernel.OpenProcess(0x1000, False, process_id)
         if not handle:
-            return ctypes.GetLastError() != 87  # ERROR_INVALID_PARAMETER: no such PID.
+            return ctypes.get_last_error() != 87  # ERROR_INVALID_PARAMETER: no such PID.
         try:
-            code = ctypes.c_ulong()
+            code = wintypes.DWORD()
             return not kernel.GetExitCodeProcess(handle, ctypes.byref(code)) or code.value == 259
         finally:
             kernel.CloseHandle(handle)

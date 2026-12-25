@@ -38,6 +38,7 @@ import structlog
 
 from argus.anomaly.artifacts import (
     MANIFEST_NAME,
+    _directory_component,
     artifact_metadata,
     write_portable_artifact_manifest,
 )
@@ -160,13 +161,33 @@ class ModelPackager:
         if not os.access(output_dir, os.W_OK):
             raise PermissionError(f"Output directory not writable: {output_dir}")
 
+        if camera_id:
+            if "\x00" in camera_id:
+                raise ValueError("Invalid camera_id for artifact directory")
+            safe_camera = _directory_component(camera_id, "camera_id")
+        else:
+            safe_camera = "backbone"
+
+        if model_type:
+            if "\x00" in model_type:
+                raise ValueError("Invalid model_type for artifact directory")
+            safe_model_type = _directory_component(model_type, "model_type")
+        else:
+            safe_model_type = "ssl"
+
         ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
         short_id = uuid.uuid4().hex[:6]
-        pkg_name = f"{camera_id or 'backbone'}_{model_type or 'ssl'}_{ts}_{short_id}"
+        pkg_name = f"{safe_camera}_{safe_model_type}_{ts}_{short_id}"
+        output_root = output_dir.resolve()
         final_dir = output_dir / pkg_name
 
         # Assemble in a temp directory; atomic rename on success
         tmp_dir = output_dir / f".tmp_{pkg_name}"
+        if (
+            final_dir.resolve().parent != output_root
+            or tmp_dir.resolve().parent != output_root
+        ):
+            raise ValueError(f"Package directory escapes output_dir: {pkg_name!r}")
         try:
             tmp_dir.mkdir(parents=True, exist_ok=True)
             self._assemble(

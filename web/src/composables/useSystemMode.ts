@@ -38,14 +38,23 @@ export function useSystemMode(intervalMs = 3000) {
   const cameras = ref<Record<string, PipelineMode>>({})
   const globalState = ref<SystemModeSummary['global_state']>('normal')
   let timer: ReturnType<typeof setInterval> | null = null
+  let refreshInFlight = false
+  let refreshSeq = 0
+  let disposed = false
 
   async function refresh() {
+    if (refreshInFlight || disposed) return
+    refreshInFlight = true
+    const seq = ++refreshSeq
     try {
       const data = await getSystemModeSummary()
+      if (disposed || seq !== refreshSeq) return
       cameras.value = (data?.cameras ?? {}) as Record<string, PipelineMode>
       globalState.value = data?.global_state ?? 'normal'
     } catch {
       // Network blip: keep the last good snapshot rather than dropping to default.
+    } finally {
+      refreshInFlight = false
     }
   }
 
@@ -54,6 +63,8 @@ export function useSystemMode(intervalMs = 3000) {
     timer = setInterval(refresh, intervalMs)
   })
   onBeforeUnmount(() => {
+    disposed = true
+    refreshSeq++
     if (timer !== null) clearInterval(timer)
   })
 

@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
+from urllib.parse import urlsplit
 
 import structlog
 
@@ -15,6 +17,27 @@ from argus.streaming.go2rtc_manager import (
 )
 
 logger = structlog.get_logger()
+
+_ALLOWED_RTSP_SCHEMES = frozenset({"rtsp", "rtsps"})
+
+
+def _validate_rtsp_source(source: str) -> str:
+    """Fail closed unless an RTSP source uses rtsp:// or rtsps:// with a host."""
+    if not isinstance(source, str) or not source:
+        raise ValueError("RTSP camera source must be a non-empty string")
+    if any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in source):
+        raise ValueError(
+            "RTSP camera source must not contain whitespace or control characters"
+        )
+    parsed = urlsplit(source)
+    scheme = parsed.scheme.lower()
+    if scheme not in _ALLOWED_RTSP_SCHEMES:
+        raise ValueError(
+            f"RTSP camera source must use rtsp:// or rtsps:// scheme, got {scheme or 'none'!r}"
+        )
+    if not parsed.hostname:
+        raise ValueError("RTSP camera source must include a hostname")
+    return source
 
 
 _PLAN_CAMERA_FIELDS = (
@@ -42,6 +65,10 @@ class StreamDeclaration:
     def __post_init__(self) -> None:
         if not self.stream_name:
             object.__setattr__(self, "stream_name", self.camera_id)
+        if self.protocol == "rtsp":
+            _validate_rtsp_source(self.source)
+            if self.go2rtc_source is not None:
+                _validate_rtsp_source(self.go2rtc_source)
 
     @property
     def registration_signature(self) -> tuple[str, str, str | None]:
@@ -261,6 +288,7 @@ class StreamRegistry:
 
     def __init__(self, manager: Any) -> None:
         self.manager = manager
+        self._lock = threading.RLock()
         self._desired: dict[str, StreamDeclaration] = {}
         self._registered: dict[str, tuple[str, str, str | None]] = {}
         self._resolutions: dict[str, CameraSourceResolution] = {}
@@ -268,22 +296,24 @@ class StreamRegistry:
 
     @property
     def desired_streams(self) -> dict[str, StreamDeclaration]:
-        return dict(self._desired)
+        with self._lock:
+            return dict(self._desired)
 
     @property
     def resolutions(self) -> dict[str, CameraSourceResolution]:
-        return dict(self._resolutions)
+        with self._lock:
+            return dict(self._resolutions)
 
     def declare_plan(self, plan: Any) -> dict[str, StreamDeclaration]:
         """Replace desired streams with the cameras found in a plan-like object."""
-
-        desired: dict[str, StreamDeclaration] = {}
-        for item in _plan_items(plan):
-            declaration = _declaration_from_camera(item)
-            if declaration is not None:
-                desired[str(declaration.stream_name)] = declaration
-        self._desired = desired
-        return self.desired_streams
+        with self._lock:
+            desired: dict[str, StreamDeclaration] = {}
+            for item in _plan_items(plan):
+                declaration = _declaration_from_camera(item)
+                if declaration is not None:
+                    desired[str(declaration.stream_name)] = declaration
+            self._desired = desired
+            return dict(self._desired)
 
     def declare_camera(
         self,
@@ -296,27 +326,27 @@ class StreamRegistry:
         capture_script: str | None = None,
     ) -> StreamDeclaration | None:
         """Declare a single desired stream without registering it immediately."""
-
-        if camera is None:
-            camera = {
-                "camera_id": camera_id,
-                "source": source,
-                "protocol": protocol,
-                "stream_name": stream_name,
-                "capture_script": capture_script,
-            }
-        declaration = _declaration_from_camera(
-            camera,
-            camera_id=camera_id,
-            source=source,
-            protocol=protocol,
-            stream_name=stream_name,
-            capture_script=capture_script,
-        )
-        if declaration is None:
-            return None
-        self._desired[str(declaration.stream_name)] = declaration
-        return declaration
+        with self._lock:
+            if camera is None:
+                camera = {
+                    "camera_id": camera_id,
+                    "source": source,
+                    "protocol": protocol,
+                    "stream_name": stream_name,
+                    "capture_script": capture_script,
+                }
+            declaration = _declaration_from_camera(
+                camera,
+                camera_id=camera_id,
+                source=source,
+                protocol=protocol,
+                stream_name=stream_name,
+                capture_script=capture_script,
+            )
+            if declaration is None:
+                return None
+            self._desired[str(declaration.stream_name)] = declaration
+            return declaration
 
     def ensure_registered(
         self,
@@ -330,51 +360,51 @@ class StreamRegistry:
         capture_script: str | None = None,
     ) -> CameraSourceResolution | None:
         """Declare and register one camera, retrying later if registration fails."""
-
-        declaration = self.declare_camera(
-            camera,
-            camera_id=camera_id,
-            source=source,
-            protocol=protocol,
-            stream_name=stream_name,
-            capture_script=capture_script,
-        )
-        if declaration is None:
-            return None
-        restored = False
-        if start_if_needed:
-            restored = self._ensure_started()
-        if restored:
-            return self._resolutions.get(declaration.camera_id)
-        return self._ensure_registered(declaration)
+        with self._lock:
+            declaration = self.declare_camera(
+                camera,
+                camera_id=camera_id,
+                source=source,
+                protocol=protocol,
+                stream_name=stream_name,
+                capture_script=capture_script,
+            )
+            if declaration is None:
+                return None
+            restored = False
+            if start_if_needed:
+                restored = self._ensure_started()
+            if restored:
+                return self._resolutions.get(declaration.camera_id)
+            return self._ensure_registered(declaration)
 
     def undeclare_camera(self, camera_or_id: Any, *, remove_runtime: bool = True) -> bool:
         """Remove a desired stream and optionally remove its go2rtc runtime stream."""
+        with self._lock:
+            stream_name = self._stream_name_for(camera_or_id)
+            if stream_name is None:
+                return False
 
-        stream_name = self._stream_name_for(camera_or_id)
-        if stream_name is None:
-            return False
+            declaration = self._desired.pop(stream_name, None)
+            if declaration is None:
+                declaration = self._declaration_by_camera_id(str(stream_name))
 
-        declaration = self._desired.pop(stream_name, None)
-        if declaration is None:
-            declaration = self._declaration_by_camera_id(str(stream_name))
+            camera_id = declaration.camera_id if declaration else str(stream_name)
+            self._resolutions.pop(camera_id, None)
+            self._drop_resolution_for_stream(stream_name)
 
-        camera_id = declaration.camera_id if declaration else str(stream_name)
-        self._resolutions.pop(camera_id, None)
-        self._drop_resolution_for_stream(stream_name)
-
-        was_registered = self._registered.pop(stream_name, None) is not None
-        initial_config_stream = (
-            declaration is not None and self._requires_initial_config(declaration)
-        )
-        if initial_config_stream and self._is_running():
-            # Initial-config exec sources cannot be deleted/re-added safely via
-            # REST. Restart only the manager-owned process with the remaining
-            # desired map, then replay all dynamic streams.
-            self._ensure_started()
-        elif remove_runtime and was_registered:
-            self._remove_stream(stream_name)
-        return declaration is not None or was_registered
+            was_registered = self._registered.pop(stream_name, None) is not None
+            initial_config_stream = (
+                declaration is not None and self._requires_initial_config(declaration)
+            )
+            if remove_runtime and initial_config_stream and self._is_running():
+                # Initial-config exec sources cannot be deleted/re-added safely via
+                # REST. Restart only the manager-owned process with the remaining
+                # desired map, then replay all dynamic streams.
+                self._ensure_started()
+            elif remove_runtime and was_registered:
+                self._remove_stream(stream_name)
+            return declaration is not None or was_registered
 
     def reconcile(
         self,
@@ -384,35 +414,35 @@ class StreamRegistry:
         remove_stale: bool = True,
     ) -> dict[str, CameraSourceResolution]:
         """Make go2rtc match the currently declared desired stream set."""
+        with self._lock:
+            if plan is not None:
+                self.declare_plan(plan)
 
-        if plan is not None:
-            self.declare_plan(plan)
+            restored = self._ensure_started() if start_if_needed else False
 
-        restored = self._ensure_started() if start_if_needed else False
+            desired_names = set(self._desired)
+            if remove_stale:
+                for camera_id, resolution in list(self._resolutions.items()):
+                    if resolution.stream_name not in desired_names:
+                        self._resolutions.pop(camera_id, None)
+                for stale_name in list(self._registered):
+                    if stale_name not in desired_names:
+                        self._registered.pop(stale_name, None)
+                        self._drop_resolution_for_stream(stale_name)
+                        self._remove_stream(stale_name)
 
-        desired_names = set(self._desired)
-        if remove_stale:
-            for camera_id, resolution in list(self._resolutions.items()):
-                if resolution.stream_name not in desired_names:
-                    self._resolutions.pop(camera_id, None)
-            for stale_name in list(self._registered):
-                if stale_name not in desired_names:
-                    self._registered.pop(stale_name, None)
-                    self._drop_resolution_for_stream(stale_name)
-                    self._remove_stream(stale_name)
+            if not restored:
+                for declaration in self._desired.values():
+                    self._ensure_registered(declaration)
 
-        if not restored:
-            for declaration in self._desired.values():
-                self._ensure_registered(declaration)
-
-        desired_camera_ids = {
-            declaration.camera_id for declaration in self._desired.values()
-        }
-        return {
-            camera_id: resolution
-            for camera_id, resolution in self._resolutions.items()
-            if camera_id in desired_camera_ids
-        }
+            desired_camera_ids = {
+                declaration.camera_id for declaration in self._desired.values()
+            }
+            return {
+                camera_id: resolution
+                for camera_id, resolution in self._resolutions.items()
+                if camera_id in desired_camera_ids
+            }
 
     def runtime_camera_config(
         self,
@@ -420,19 +450,31 @@ class StreamRegistry:
         resolution: CameraSourceResolution | None = None,
     ) -> Any:
         """Return a runtime config copy for a declared camera."""
+        with self._lock:
+            if resolution is None:
+                camera_id = str(_attr(camera, "camera_id", camera) or "")
+                resolution = self._resolutions.get(camera_id)
+            if resolution is not None:
+                return runtime_camera_config(camera, resolution)
 
-        if resolution is None:
-            camera_id = str(_attr(camera, "camera_id", camera) or "")
-            resolution = self._resolutions.get(camera_id)
-        if resolution is not None:
-            return runtime_camera_config(camera, resolution)
-
-        declaration = _declaration_from_camera(camera) or StreamDeclaration(
-            camera_id=str(_attr(camera, "camera_id", "") or ""),
-            source=str(_attr(camera, "source", "") or ""),
-            protocol=str(_attr(camera, "protocol", None) or "rtsp"),
-        )
-        return runtime_camera_config(camera, _resolution_for(declaration, None))
+            declaration = _declaration_from_camera(camera)
+            if declaration is not None:
+                return runtime_camera_config(camera, _resolution_for(declaration, None))
+            fallback_camera_id = str(_attr(camera, "camera_id", "") or "")
+            fallback_source = str(_attr(camera, "source", "") or "")
+            fallback_protocol = str(_attr(camera, "protocol", None) or "rtsp")
+            return runtime_camera_config(
+                camera,
+                CameraSourceResolution(
+                    camera_id=fallback_camera_id,
+                    original_source=fallback_source,
+                    original_protocol=fallback_protocol,
+                    runtime_source=fallback_source,
+                    runtime_protocol=fallback_protocol,
+                    stream_name=fallback_camera_id,
+                    go2rtc_managed=False,
+                ),
+            )
 
     def _ensure_started(self) -> bool:
         """Ensure the owned manager is running.
@@ -452,15 +494,21 @@ class StreamRegistry:
                     desired=sorted(initial_streams),
                 )
                 self.manager.stop()
+                # Clear runtime tracking BEFORE start() so a failed restart
+                # never leaves stale active/registered metadata behind.
+                self._initial_config_streams.clear()
+                self._registered.clear()
+                self._resolutions.clear()
                 self.manager.start(initial_streams=initial_streams or None)
                 self._initial_config_streams = dict(initial_streams)
-                self._registered.clear()
                 self._restore_desired_registrations()
                 return True
             return False
+        self._initial_config_streams.clear()
+        self._registered.clear()
+        self._resolutions.clear()
         self.manager.start(initial_streams=initial_streams or None)
         self._initial_config_streams = dict(initial_streams)
-        self._registered.clear()
         self._restore_desired_registrations()
         return True
 
@@ -488,6 +536,10 @@ class StreamRegistry:
 
         rtsp_url: str | None = None
         if declaration.supported_by_go2rtc:
+            if declaration.protocol == "rtsp":
+                _validate_rtsp_source(declaration.source)
+                if declaration.go2rtc_source is not None:
+                    _validate_rtsp_source(declaration.go2rtc_source)
             if self._requires_initial_config(declaration):
                 expected_source = self._initial_source(declaration)
                 if self._initial_config_streams.get(stream_name) != expected_source:

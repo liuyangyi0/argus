@@ -11,6 +11,7 @@ Uses APScheduler to run maintenance tasks on configurable intervals:
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -26,6 +27,38 @@ if TYPE_CHECKING:
     from argus.storage.database import Database
 
 logger = structlog.get_logger()
+
+_DATE_DIR_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def _extract_last_image_count(models: list) -> int:
+    """Read image_count (or train_count + val_count) from the newest model record."""
+    if not models:
+        return 0
+    raw_params = getattr(models[0], "training_params", None)
+    if not isinstance(raw_params, str):
+        return 0
+    try:
+        previous_params = json.loads(raw_params)
+    except (ValueError, TypeError):
+        return 0
+    if not isinstance(previous_params, dict):
+        return 0
+    recorded_count = previous_params.get("image_count")
+    if type(recorded_count) is int:
+        return recorded_count
+    return sum(
+        count
+        for key in ("train_count", "val_count")
+        if type(count := previous_params.get(key)) is int
+    )
+
+
+def _ensure_utc(dt: datetime) -> datetime:
+    """Normalize naive SQLite datetimes to UTC before comparison/subtraction."""
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
 
 
 class TaskScheduler:
@@ -184,11 +217,13 @@ def create_maintenance_tasks(
 
             # Prune old date directories from disk
             if inference_path.is_dir():
-                cutoff = (datetime.now() - timedelta(days=inference_retention_days)).strftime("%Y-%m-%d")
+                cutoff = (
+                    datetime.now(timezone.utc) - timedelta(days=inference_retention_days)
+                ).strftime("%Y-%m-%d")
                 removed_dirs = 0
                 freed_bytes = 0
                 for date_dir in inference_path.iterdir():
-                    if not date_dir.is_dir() or not date_dir.name[:10].replace("-", "").isdigit():
+                    if not date_dir.is_dir() or not _DATE_DIR_RE.match(date_dir.name):
                         continue
                     if date_dir.name >= cutoff:
                         continue
@@ -216,7 +251,10 @@ def create_maintenance_tasks(
     # Monitor disk space every 5 minutes
     def check_disk_space():
         try:
-            usage = shutil.disk_usage(alerts_path)
+            probe_path = alerts_path.resolve()
+            while not probe_path.exists() and probe_path != probe_path.parent:
+                probe_path = probe_path.parent
+            usage = shutil.disk_usage(probe_path)
             free_mb = usage.free / (1024 * 1024)
             used_pct = (usage.used / usage.total) * 100
             if free_mb < 1000:  # Less than 1GB
@@ -284,8 +322,10 @@ def create_backbone_retraining_task(
     def _backbone_check():
         try:
             active_backbone = database.get_active_backbone()
-            if active_backbone:
-                age_days = (datetime.now(timezone.utc) - active_backbone.created_at).days
+            if active_backbone and active_backbone.created_at is not None:
+                age_days = (
+                    datetime.now(timezone.utc) - _ensure_utc(active_backbone.created_at)
+                ).days
                 if age_days < interval_days:
                     logger.debug(
                         "scheduler.backbone_not_due",
@@ -389,7 +429,9 @@ def _resolve_dataset_selection_for_retrain(
             None,
         )
         if last_complete is not None:
-            since = getattr(last_complete, "trained_at", None)
+            raw_since = getattr(last_complete, "trained_at", None)
+            if isinstance(raw_since, datetime):
+                since = _ensure_utc(raw_since)
         # Optional lookback cap
         if lookback_days is not None and lookback_days > 0:
             cap = datetime.now(timezone.utc) - timedelta(days=lookback_days)
@@ -485,24 +527,7 @@ def create_retraining_task(
 
                 # Check last training record to see if images have grown
                 models = model_registry.list_models(camera_id=camera_id)
-                last_image_count = 0
-                if models:
-                    last = models[0]
-                    raw_params = getattr(last, "training_params", None)
-                    if isinstance(raw_params, str):
-                        try:
-                            previous_params = json.loads(raw_params)
-                        except (ValueError, TypeError):
-                            previous_params = {}
-                        if isinstance(previous_params, dict):
-                            recorded_count = previous_params.get("image_count")
-                            if type(recorded_count) is int:
-                                last_image_count = recorded_count
-                            else:
-                                last_image_count = sum(
-                                    count for key in ("train_count", "val_count")
-                                    if type(count := previous_params.get(key)) is int
-                                )
+                last_image_count = _extract_last_image_count(models)
 
                 new_images = current_count - last_image_count
                 if new_images < retrain_cfg.min_new_baselines:
@@ -740,13 +765,28 @@ def create_retraining_task(
                 group_images = (
                     len(list(group_dir.glob("*.png")))
                     + len(list(group_dir.glob("*.jpg")))
+                    + len(list(group_dir.glob("*.jpeg")))
                 )
                 if group_images < retrain_cfg.min_new_baselines:
+                    continue
+
+                group_camera_id = f"group:{group.group_id}"
+                group_models = model_registry.list_models(camera_id=group_camera_id)
+                group_last_count = _extract_last_image_count(group_models)
+                group_new_images = group_images - group_last_count
+                if group_new_images < retrain_cfg.min_new_baselines:
+                    logger.debug(
+                        "retraining.group_skip_no_new",
+                        group_id=group.group_id,
+                        new_images=group_new_images,
+                        required=retrain_cfg.min_new_baselines,
+                    )
                     continue
 
                 logger.info(
                     "retraining.group_triggered",
                     group_id=group.group_id,
+                    new_images=group_new_images,
                     images=group_images,
                 )
                 # Use first member camera's anomaly config for model type
@@ -759,8 +799,8 @@ def create_retraining_task(
 
                 group_backend = getattr(group_cam.anomaly, "inference_backend", "auto")
                 group_torch_backend = group_backend in {"torch-cuda", "torch-cpu"}
-                trainer.train(
-                    camera_id=f"group:{group.group_id}",
+                group_result = trainer.train(
+                    camera_id=group_camera_id,
                     zone_id=group.zone_id,
                     model_type=group_cam.anomaly.model_type,
                     image_size=group_cam.anomaly.image_size[0]
@@ -770,6 +810,15 @@ def create_retraining_task(
                     quantization="fp32" if group_torch_backend else group_cam.anomaly.quantization,
                     anomaly_config=group_cam.anomaly,
                     group_id=group.group_id,
+                )
+                group_grade = getattr(getattr(group_result, "quality_report", None), "grade", None)
+                if not isinstance(group_grade, str):
+                    group_grade = getattr(group_result, "quality_grade", "F")
+                logger.info(
+                    "retraining.group_complete",
+                    group_id=group.group_id,
+                    grade=group_grade,
+                    status=getattr(group_result, "status", None),
                 )
             except Exception as e:
                 logger.error(

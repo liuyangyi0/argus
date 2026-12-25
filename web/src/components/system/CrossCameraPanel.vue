@@ -16,10 +16,14 @@ import {
   toggleModule,
   type CrossCameraConfigPayload,
 } from '../../api'
+import { useAuthStore } from '../../stores/useAuthStore'
 import { extractErrorMessage } from '../../utils/error'
 import { notifyModuleToggleResult } from '../../utils/moduleToggleFeedback'
 
 defineOptions({ name: 'CrossCameraPanel' })
+
+const auth = useAuthStore()
+const canManage = computed(() => auth.hasRole(['admin', 'engineer']))
 
 /* ── Draft types ── */
 interface DraftScalars {
@@ -83,7 +87,7 @@ watch(cfg, (next) => {
 
 /* ── Toggle ── */
 async function handleToggle(checked: string | number | boolean) {
-  if (!cfg.value) return
+  if (!canManage.value || !cfg.value) return
   const next = Boolean(checked)
   toggling.value = true
   try {
@@ -100,7 +104,7 @@ async function handleToggle(checked: string | number | boolean) {
 
 /* ── Edit mode ── */
 function enterEdit() {
-  if (!cfg.value) return
+  if (!canManage.value || !cfg.value) return
   resetDraftFromCfg(cfg.value)
   editing.value = true
 }
@@ -127,7 +131,7 @@ function resetToIdentity(index: number) {
 }
 
 async function saveDraft() {
-  if (!cfg.value) return
+  if (!canManage.value || !cfg.value) return
   saving.value = true
   try {
     const result: any = await updateCrossCameraConfig({
@@ -196,6 +200,7 @@ onMounted(load)
           <Switch
             :checked="cfg.enabled"
             :loading="toggling"
+            :disabled="!canManage || loading || saving"
             @update:checked="handleToggle"
           />
         </div>
@@ -217,13 +222,13 @@ onMounted(load)
       <div class="panel-section">
         <div class="vocab-header">
           <Typography.Text strong>模型配置</Typography.Text>
-          <Space v-if="!editing">
+          <Space v-if="canManage && !editing">
             <Button size="small" @click="enterEdit">
               <template #icon><EditOutlined /></template>
               编辑
             </Button>
           </Space>
-          <Space v-else>
+          <Space v-else-if="canManage && editing">
             <Button size="small" @click="cancelEdit" :disabled="saving">
               <template #icon><CloseOutlined /></template>
               取消

@@ -316,25 +316,90 @@ class BaselineLifecycle:
         user: str,
         ip_address: str = "",
     ) -> BaselineVersionRecord:
-        """Verified -> Active. Auto-retires previous Active version."""
-        current_active = self.get_active_version(camera_id, zone_id)
-        if current_active and current_active.version != version:
-            now = datetime.now(timezone.utc)
-            self._transition(
-                camera_id, zone_id, current_active.version,
-                BaselineState.RETIRED, user=user, ip_address=ip_address,
-                detail=f"Auto-retired: replaced by {version}",
-                extra_updates={
-                    "retired_at": now,
-                    "retirement_reason": f"Replaced by {version}",
-                },
+        """Verified -> Active. Atomically auto-retires previous Active version."""
+        now = datetime.now(timezone.utc)
+        retired_versions: list[str] = []
+
+        with self._db.get_session() as session:
+            target = session.scalar(
+                select(BaselineVersionRecord)
+                .where(BaselineVersionRecord.camera_id == camera_id)
+                .where(BaselineVersionRecord.zone_id == zone_id)
+                .where(BaselineVersionRecord.version == version)
+            )
+            if target is None:
+                raise BaselineLifecycleError(
+                    f"Baseline version not found: {camera_id}/{zone_id}/{version}"
+                )
+
+            current_state = target.state
+            valid_targets = VALID_TRANSITIONS.get(current_state, set())
+            if BaselineState.ACTIVE not in valid_targets:
+                raise BaselineLifecycleError(
+                    f"Invalid transition: {current_state} -> {BaselineState.ACTIVE} "
+                    f"(allowed: {valid_targets or 'none'})"
+                )
+
+            previous_actives = list(
+                session.scalars(
+                    select(BaselineVersionRecord)
+                    .where(BaselineVersionRecord.camera_id == camera_id)
+                    .where(BaselineVersionRecord.zone_id == zone_id)
+                    .where(BaselineVersionRecord.state == BaselineState.ACTIVE)
+                    .where(BaselineVersionRecord.version != version)
+                ).all()
+            )
+            for prev in previous_actives:
+                prev.state = BaselineState.RETIRED
+                prev.retired_at = now
+                prev.retirement_reason = f"Replaced by {version}"
+                retired_versions.append(prev.version)
+
+            target.state = BaselineState.ACTIVE
+            target.activated_at = now
+            session.commit()
+            session.refresh(target)
+
+        for prev_version in retired_versions:
+            logger.info(
+                "baseline.state_transition",
+                camera_id=camera_id,
+                zone_id=zone_id,
+                version=prev_version,
+                from_state=BaselineState.ACTIVE,
+                to_state=BaselineState.RETIRED,
+                user=user,
+            )
+            if self._audit:
+                self._audit.log(
+                    user=user,
+                    action=f"baseline_{BaselineState.RETIRED.value}",
+                    target_type="baseline_version",
+                    target_id=f"{camera_id}/{zone_id}/{prev_version}",
+                    detail=f"Auto-retired: replaced by {version}",
+                    ip_address=ip_address,
+                )
+
+        logger.info(
+            "baseline.state_transition",
+            camera_id=camera_id,
+            zone_id=zone_id,
+            version=version,
+            from_state=current_state,
+            to_state=BaselineState.ACTIVE,
+            user=user,
+        )
+        if self._audit:
+            self._audit.log(
+                user=user,
+                action=f"baseline_{BaselineState.ACTIVE.value}",
+                target_type="baseline_version",
+                target_id=f"{camera_id}/{zone_id}/{version}",
+                detail=f"{current_state} -> {BaselineState.ACTIVE}",
+                ip_address=ip_address,
             )
 
-        return self._transition(
-            camera_id, zone_id, version,
-            BaselineState.ACTIVE, user=user, ip_address=ip_address,
-            extra_updates={"activated_at": datetime.now(timezone.utc)},
-        )
+        return target
 
     def retire(
         self,

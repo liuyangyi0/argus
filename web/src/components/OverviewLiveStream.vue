@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, watch } from 'vue'
 import { streamFallbackReasonLabel, useGo2RTC } from '../composables/useGo2RTC'
+import SurfaceOverlay from './cameras/SurfaceOverlay.vue'
 
 const props = defineProps<{
   cameraId: string
@@ -9,14 +10,13 @@ const props = defineProps<{
 
 const cameraIdRef = computed(() => props.cameraId)
 const go2rtc = useGo2RTC(cameraIdRef)
-// @ts-expect-error TS6133 — used as template ref="videoRef"
 const videoRef = go2rtc.videoRef
-// @ts-expect-error TS6133 — used as template ref="mjpegRef"
 const mjpegRef = go2rtc.mjpegRef
 const streamStatus = go2rtc.status
+const activeMedia = computed(() => streamStatus.value === 'fallback' ? mjpegRef.value : videoRef.value)
 const fallbackReason = go2rtc.fallbackReason
 const fallbackDetail = computed(() => streamFallbackReasonLabel(fallbackReason.value))
-const mjpegUrl = computed(() => `/api/cameras/${props.cameraId}/stream`)
+const mjpegUrl = computed(() => `/api/cameras/${encodeURIComponent(props.cameraId)}/stream`)
 
 function syncStream() {
   if (props.online) {
@@ -51,6 +51,12 @@ watch([cameraIdRef, () => props.online], syncStream)
       class="stream-media"
       :alt="cameraId"
     />
+    <SurfaceOverlay
+      v-if="online && (streamStatus === 'playing' || streamStatus === 'fallback')"
+      :camera-id="cameraId"
+      :media="activeMedia"
+      fit="cover"
+    />
     <div v-if="online && streamStatus === 'connecting'" class="stream-status">
       连接中...
     </div>
@@ -70,6 +76,8 @@ watch([cameraIdRef, () => props.online], syncStream)
 
 <style scoped>
 .feed-video {
+  --surface-top: 50px;
+  --surface-left: 14px;
   position: absolute;
   inset: 0;
   width: 100%;

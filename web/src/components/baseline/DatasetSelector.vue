@@ -15,19 +15,44 @@ const emit = defineEmits<{
 
 const all = ref<BaselineCollection[]>([])
 const loading = ref(false)
+const loaded = ref(false)
 // selection key = `${camera_id}::${zone_id}::${version}`
 const selectedKeys = ref<Set<string>>(new Set())
+
+function selectionKey(item: { camera_id: string; zone_id: string; version: string }): string {
+  return `${item.camera_id}::${item.zone_id}::${item.version}`
+}
+
+function hydrateFromModelValue(val: DatasetSelection | null | undefined) {
+  const items = val?.items ?? []
+  const next = new Set(items.map(selectionKey))
+  if (
+    next.size === selectedKeys.value.size
+    && [...next].every((k) => selectedKeys.value.has(k))
+  ) {
+    return
+  }
+  selectedKeys.value = next
+}
+
+watch(
+  () => props.modelValue,
+  (val) => hydrateFromModelValue(val),
+  { immediate: true, deep: true },
+)
 
 async function load() {
   loading.value = true
   try {
     const res = await getBaselineCollections()
     all.value = res?.collections ?? []
+    hydrateFromModelValue(props.modelValue)
   } catch (e: any) {
     message.error(`加载采集集合失败: ${e?.message || e}`)
     all.value = []
   } finally {
     loading.value = false
+    loaded.value = true
   }
 }
 
@@ -48,7 +73,7 @@ const totalFrames = computed(() => {
 })
 
 function itemKey(c: BaselineCollection): string {
-  return `${c.camera_id}::${c.zone_id}::${c.version}`
+  return selectionKey(c)
 }
 
 function toggle(c: BaselineCollection) {
@@ -63,9 +88,10 @@ function isSelected(c: BaselineCollection) {
   return selectedKeys.value.has(itemKey(c))
 }
 
-watch([selectedKeys, filtered], () => {
+watch([selectedKeys, filtered, loaded], () => {
+  if (!loaded.value) return
   if (selectedKeys.value.size === 0) {
-    emit('update:modelValue', null)
+    if (props.modelValue !== null) emit('update:modelValue', null)
     return
   }
   const items = filtered.value
@@ -76,6 +102,10 @@ watch([selectedKeys, filtered], () => {
       version: c.version,
       session_label: c.session_label || undefined,
     }))
+  if (items.length === 0) {
+    if (props.modelValue !== null) emit('update:modelValue', null)
+    return
+  }
   emit('update:modelValue', { items, total_frames: totalFrames.value })
 }, { deep: true })
 

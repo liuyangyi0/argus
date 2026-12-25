@@ -35,7 +35,11 @@ logger = structlog.get_logger()
 
 
 def setup_file_logging(config, log_level: int) -> None:
-    """Configure rotating file log output alongside console.
+    """Configure structlog + stdlib logging with console and rotating file output.
+
+    Routes all ``structlog.get_logger()`` events through Python's stdlib
+    ``logging`` pipeline so both console and ``argus.log`` receive every
+    structured event while honouring ``config.logging.log_format``.
 
     APScheduler is muted to WARNING because it emits two INFO lines per
     fire ("Running job" + "executed successfully"); on a 30s cadence
@@ -46,6 +50,27 @@ def setup_file_logging(config, log_level: int) -> None:
     log_dir = Path(log_cfg.log_dir)
     log_dir.mkdir(parents=True, exist_ok=True)
 
+    shared_processors = [
+        structlog.stdlib.add_log_level,
+        structlog.processors.TimeStamper(fmt="iso"),
+    ]
+
+    if log_cfg.log_format == "json":
+        file_renderer = structlog.processors.JSONRenderer()
+        console_renderer = structlog.processors.JSONRenderer()
+    else:
+        file_renderer = structlog.dev.ConsoleRenderer(colors=False)
+        console_renderer = structlog.dev.ConsoleRenderer(colors=True)
+
+    file_formatter = structlog.stdlib.ProcessorFormatter(
+        processor=file_renderer,
+        foreign_pre_chain=shared_processors,
+    )
+    console_formatter = structlog.stdlib.ProcessorFormatter(
+        processor=console_renderer,
+        foreign_pre_chain=shared_processors,
+    )
+
     file_handler = RotatingFileHandler(
         filename=str(log_dir / "argus.log"),
         maxBytes=log_cfg.max_file_size_mb * 1024 * 1024,
@@ -53,28 +78,42 @@ def setup_file_logging(config, log_level: int) -> None:
         encoding="utf-8",
     )
     file_handler.setLevel(log_level)
+    file_handler.setFormatter(file_formatter)
+    file_handler._argus_managed = True  # type: ignore[attr-defined]
 
-    if log_cfg.log_format == "json":
-        formatter = structlog.stdlib.ProcessorFormatter(
-            processor=structlog.processors.JSONRenderer(),
-            foreign_pre_chain=[
-                structlog.stdlib.add_log_level,
-                structlog.processors.TimeStamper(fmt="iso"),
-            ],
-        )
-    else:
-        formatter = structlog.stdlib.ProcessorFormatter(
-            processor=structlog.dev.ConsoleRenderer(colors=False),
-            foreign_pre_chain=[
-                structlog.stdlib.add_log_level,
-            ],
-        )
-
-    file_handler.setFormatter(formatter)
+    console_handler = logging.StreamHandler()
+    console_handler.setLevel(log_level)
+    console_handler.setFormatter(console_formatter)
+    console_handler._argus_managed = True  # type: ignore[attr-defined]
 
     root_logger = logging.getLogger()
+    for existing in list(root_logger.handlers):
+        if getattr(existing, "_argus_managed", False):
+            root_logger.removeHandler(existing)
+            try:
+                existing.close()
+            except Exception:
+                pass
+    root_logger.addHandler(console_handler)
     root_logger.addHandler(file_handler)
     root_logger.setLevel(log_level)
+
+    processors = [
+        structlog.stdlib.filter_by_level,
+        *shared_processors,
+        structlog.stdlib.PositionalArgumentsFormatter(),
+        structlog.processors.StackInfoRenderer(),
+    ]
+    if log_cfg.log_format == "json":
+        processors.append(structlog.processors.format_exc_info)
+    processors.append(structlog.stdlib.ProcessorFormatter.wrap_for_formatter)
+
+    structlog.configure(
+        processors=processors,
+        logger_factory=structlog.stdlib.LoggerFactory(),
+        wrapper_class=structlog.stdlib.BoundLogger,
+        cache_logger_on_first_use=False,
+    )
 
     logging.getLogger("apscheduler.executors.default").setLevel(logging.WARNING)
     logging.getLogger("apscheduler.scheduler").setLevel(logging.WARNING)

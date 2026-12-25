@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed, watch } from 'vue'
+import { ref, computed, watch, onUnmounted } from 'vue'
 import { Card, Slider, Statistic, Row, Col, Spin, Typography, Alert, Button, Empty } from 'ant-design-vue'
 import { ReloadOutlined, ThunderboltOutlined, InfoCircleOutlined } from '@ant-design/icons-vue'
 import { use } from 'echarts/core'
@@ -28,25 +28,38 @@ const data = ref<TrainingMetricsResponse | null>(null)
 const threshold = ref(0.7)
 const errorMsg = ref<string | null>(null)
 
+let requestSeq = 0
+
 async function load() {
-  if (props.recordId == null) return
+  const seq = ++requestSeq
+  if (props.recordId == null) {
+    data.value = null
+    errorMsg.value = null
+    loading.value = false
+    return
+  }
   loading.value = true
   errorMsg.value = null
   try {
     const res = await getTrainingMetrics(props.recordId)
+    if (seq !== requestSeq) return
     data.value = res
     if (res.threshold_used != null) {
       threshold.value = res.threshold_used
     }
   } catch (e) {
+    if (seq !== requestSeq) return
     errorMsg.value = extractErrorMessage(e, '加载指标失败')
     data.value = null
   } finally {
-    loading.value = false
+    if (seq === requestSeq) {
+      loading.value = false
+    }
   }
 }
 
 watch(() => props.recordId, load, { immediate: true })
+onUnmounted(() => { requestSeq++ })
 
 // Client-side re-computation at the slider threshold
 const liveMetrics = computed(() => {

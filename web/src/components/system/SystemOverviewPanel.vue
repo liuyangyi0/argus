@@ -1,43 +1,62 @@
 <script setup lang="ts">
-import { ref, onMounted } from 'vue'
-import { Card, Descriptions, Table, Badge, Tag, Popconfirm, Button, message, Skeleton, Tooltip } from 'ant-design-vue'
+import { computed, ref, onMounted } from 'vue'
+import { Alert, Card, Descriptions, Table, Badge, Tag, Popconfirm, Button, message, Skeleton, Tooltip } from 'ant-design-vue'
 import { WarningOutlined } from '@ant-design/icons-vue'
 import { getHealth, getStorageInfo, cleanupAlerts, getDriftStatus, getCameraHealth } from '../../api'
 import { useWebSocket } from '../../composables/useWebSocket'
+import { useAuthStore } from '../../stores/useAuthStore'
+import { extractErrorMessage } from '../../utils/error'
+
+const auth = useAuthStore()
+const canCleanup = computed(() => auth.hasRole(['admin']))
 
 const health = ref<any>(null)
+const healthLoading = ref(true)
+const healthError = ref<string | null>(null)
 const storageInfo = ref<any>(null)
 const cleanupLoading = ref(false)
 const driftData = ref<any[]>([])
 const healthCheckData = ref<any[]>([])
 
 async function loadStorageInfo() {
-  try { storageInfo.value = await getStorageInfo() } catch { /* silent */ }
+  try { storageInfo.value = await getStorageInfo() } catch { /* optional */ }
 }
 
 async function handleCleanup() {
+  if (!canCleanup.value) return
   cleanupLoading.value = true
   try {
     const res = await cleanupAlerts()
     message.success(`已清理 ${res.deleted} 条旧告警`)
-    loadStorageInfo()
-  } catch { message.error('清理失败') }
+    void loadStorageInfo()
+  } catch (e) { message.error(extractErrorMessage(e, '清理失败')) }
   finally { cleanupLoading.value = false }
 }
 
 async function fetchHealth() {
+  healthLoading.value = true
+  healthError.value = null
   try {
     const res = await getHealth()
     health.value = res
   } catch (e) {
-    message.error('操作失败')
+    healthError.value = extractErrorMessage(e, '加载系统运行状态失败')
+  } finally {
+    healthLoading.value = false
   }
+}
+
+async function reloadAll() {
+  await Promise.all([fetchHealth(), loadStorageInfo(), loadDrift(), loadCameraHealth()])
 }
 
 useWebSocket({
   topics: ['health'],
   onMessage(topic, data) {
-    if (topic === 'health') health.value = data
+    if (topic === 'health') {
+      health.value = data
+      healthError.value = null
+    }
   },
   fallbackPoll: fetchHealth,
   fallbackInterval: 15000,
@@ -47,24 +66,42 @@ async function loadDrift() {
   try {
     const res = await getDriftStatus()
     driftData.value = res?.cameras ?? []
-  } catch { /* silent */ }
+  } catch { /* optional */ }
 }
 
 async function loadCameraHealth() {
   try {
     const res = await getCameraHealth()
     healthCheckData.value = res?.cameras ?? []
-  } catch { /* silent */ }
+  } catch { /* optional */ }
 }
 
-onMounted(() => { Promise.all([fetchHealth(), loadStorageInfo(), loadDrift(), loadCameraHealth()]) })
+onMounted(() => { void reloadAll() })
 </script>
 
 <template>
   <div>
-    <Card v-if="!health">
+    <Card v-if="healthLoading && !health">
       <Skeleton active :paragraph="{ rows: 4 }" />
     </Card>
+    <Card v-else-if="healthError && !health">
+      <Alert type="error" :message="healthError" show-icon>
+        <template #action>
+          <Button size="small" type="primary" :loading="healthLoading" @click="reloadAll">重试</Button>
+        </template>
+      </Alert>
+    </Card>
+    <Alert
+      v-if="healthError && health"
+      type="warning"
+      :message="`系统状态刷新失败：${healthError}`"
+      show-icon
+      style="margin-bottom: 12px"
+    >
+      <template #action>
+        <Button size="small" :loading="healthLoading" @click="fetchHealth">重试</Button>
+      </template>
+    </Alert>
     <Card v-if="health">
       <Descriptions :column="2" bordered size="small" title="运行状态">
         <Descriptions.Item label="系统状态">
@@ -169,7 +206,7 @@ onMounted(() => { Promise.all([fetchHealth(), loadStorageInfo(), loadDrift(), lo
           {{ storageInfo.disk.free_gb }} GB
         </Descriptions.Item>
       </Descriptions>
-      <div style="margin-top: 12px">
+      <div v-if="canCleanup" style="margin-top: 12px">
         <Popconfirm
           :title="`确定清理超过 ${storageInfo.retention_days} 天的旧告警数据？`"
           ok-text="确定"

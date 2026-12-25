@@ -4,19 +4,32 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import re
+import sys
+from pathlib import Path
+from urllib.parse import urlsplit
 
 import cv2
 import structlog
 from fastapi import APIRouter, Request
+from pydantic import ValidationError
 
 from argus.core.pipeline import PipelineMode
+from argus.dashboard._security import (
+    get_config_lock,
+    has_redacted_url_credentials,
+    redact_credentials_recursive,
+    redact_url_credentials,
+    restore_redacted_url_credentials,
+)
 from argus.dashboard.api_contracts import (
     CameraDetailResponse,
     CameraLifecycleResponse,
-    CameraSourceResponse,
     CameraListResponse,
     CameraModeRequest,
     CameraModeResponse,
+    CameraSourceResponse,
+    CameraSurfacesResponse,
 )
 from argus.dashboard.api_response import (
     ApiEnvelope,
@@ -442,6 +455,82 @@ def _get_lifecycle_stages(request: Request, camera_id: str, *, cam_status=None) 
     ]
 
 
+_FORBIDDEN_DRAFT_SOURCE_PREFIXES = (
+    "exec:",
+    "ffmpeg:",
+    "file://",
+    "http://",
+    "https://",
+    "ftp://",
+    "gopher://",
+    "data:",
+    "pipe:",
+)
+_ALLOWED_DRAFT_PROTOCOLS = frozenset({"rtsp", "usb", "file", "gige", "event"})
+
+
+def _validate_draft_probe_source(
+    source: object,
+    protocol: object,
+) -> tuple[str | int | None, str | None]:
+    """Validate draft probe source/protocol against command-injection & SSRF schemes."""
+    if isinstance(source, bool) or not isinstance(source, (str, int)):
+        return None, "source 参数无效"
+    if protocol is not None and (
+        not isinstance(protocol, str) or protocol not in _ALLOWED_DRAFT_PROTOCOLS
+    ):
+        return None, "protocol 参数无效"
+
+    raw = str(source).strip()
+    if not raw or any(ch in raw for ch in ("\r", "\n", "\x00")):
+        return None, "source 不能为空或包含非法字符"
+
+    lowered = raw.lower()
+    if lowered.startswith(_FORBIDDEN_DRAFT_SOURCE_PREFIXES):
+        return None, "不允许探测该协议来源"
+
+    if protocol == "rtsp":
+        if not lowered.startswith(("rtsp://", "rtsps://")):
+            return None, "RTSP 来源必须以 rtsp:// 或 rtsps:// 开头"
+        parsed = urlsplit(raw)
+        if not parsed.hostname:
+            return None, "RTSP 来源缺少有效主机名"
+        if parsed.fragment or "#" in raw:
+            return None, "RTSP 来源不允许包含 # 片段参数"
+        return raw, None
+
+    if protocol == "usb":
+        if re.fullmatch(r"\d+", raw) and 0 <= int(raw) <= 64:
+            return int(raw) if isinstance(source, int) else raw, None
+        if re.fullmatch(r"/dev/video\d+", raw):
+            return raw, None
+        return None, "USB 来源必须为设备序号 (0-64) 或 /dev/videoN"
+
+    if protocol == "file":
+        if "://" in raw or ".." in Path(raw).parts:
+            return None, "本地文件来源无效"
+        return raw, None
+
+    if protocol in {"gige", "event"}:
+        if "://" in raw:
+            return None, "来源格式无效"
+        return raw, None
+
+    # protocol omitted: allow only rtsp(s):// with host, USB index, or /dev/videoN
+    if lowered.startswith(("rtsp://", "rtsps://")):
+        parsed = urlsplit(raw)
+        if not parsed.hostname:
+            return None, "RTSP 来源缺少有效主机名"
+        if parsed.fragment or "#" in raw:
+            return None, "RTSP 来源不允许包含 # 片段参数"
+        return raw, None
+    if re.fullmatch(r"\d+", raw) and 0 <= int(raw) <= 64:
+        return int(raw) if isinstance(source, int) else raw, None
+    if re.fullmatch(r"/dev/video\d+", raw):
+        return raw, None
+    return None, "不支持的探测来源格式"
+
+
 @router.post("")
 async def add_camera(request: Request):
     """Add a new camera configuration."""
@@ -454,12 +543,22 @@ async def add_camera(request: Request):
         return api_unavailable("不可用")
 
     form = await parse_request_form(request)
+
+    # Startup-only execution hooks cannot be set via HTTP.
+    if str(form.get("gige_capture_script") or "").strip():
+        return api_forbidden("gige_capture_script 仅允许在启动 YAML 中配置，禁止通过 HTTP 设置")
+    if str(form.get("go2rtc_source") or "").strip() or str(form.get("usb_go2rtc_source") or "").strip():
+        return api_forbidden("go2rtc_source 仅允许在启动 YAML 中配置，禁止通过 HTTP 设置")
+
     camera_id = form.get("camera_id", "").strip()
     name = form.get("name", "").strip()
     region_id_raw = form.get("region_id", "").strip()
     source = form.get("source", "").strip()
     protocol = form.get("protocol", "rtsp")
-    fps_target = int(form.get("fps_target", 5))
+    try:
+        fps_target = int(form.get("fps_target", 5))
+    except (TypeError, ValueError):
+        return api_validation_error("fps_target 无效")
     resolution_str = form.get("resolution", "1920,1080")
 
     region_id = None
@@ -472,15 +571,10 @@ async def add_camera(request: Request):
     if not camera_id or not name or not source:
         return api_validation_error("请填写所有必填字段")
 
-    manager_cameras = getattr(camera_manager, "_cameras", None)
-
-    # Check for duplicate across config and running manager state
-    existing_ids = {c.camera_id for c in config.cameras}
-    if isinstance(manager_cameras, list):
-        existing_ids.update(c.camera_id for c in manager_cameras)
-
-    if camera_id in existing_ids:
-        return api_conflict(f"摄像头 {camera_id} 已存在")
+    validated_source, source_err = _validate_draft_probe_source(source, protocol)
+    if source_err is not None or validated_source is None:
+        return api_validation_error(source_err or "source 参数无效")
+    source = str(validated_source)
 
     # Parse resolution
     try:
@@ -489,50 +583,71 @@ async def add_camera(request: Request):
     except (ValueError, IndexError):
         resolution = (1920, 1080)
 
-    # Build GigE config if applicable
+    # Build and validate CameraConfig before touching shared state
     from argus.config.schema import CameraConfig, GigEConfig
-    gige_kwargs = {}
-    if protocol == "gige":
-        gige_kwargs["gige"] = GigEConfig(
-            exposure=float(form.get("gige_exposure", 0)),
-            gain=float(form.get("gige_gain", 0)),
-            pixel_format=form.get("gige_pixel_format", "Mono8"),
-            capture_script=form.get("gige_capture_script") or None,
+    try:
+        gige_kwargs = {}
+        if protocol == "gige":
+            gige_kwargs["gige"] = GigEConfig(
+                exposure=float(form.get("gige_exposure", 0)),
+                gain=float(form.get("gige_gain", 0)),
+                pixel_format=form.get("gige_pixel_format", "Mono8"),
+                capture_script=None,
+            )
+
+        cam_config = CameraConfig(
+            camera_id=camera_id,
+            name=name,
+            region_id=region_id,
+            source=source,
+            protocol=protocol,
+            fps_target=fps_target,
+            resolution=resolution,
+            **gige_kwargs,
         )
+    except (ValidationError, ValueError) as exc:
+        return api_validation_error(f"摄像头配置无效: {exc}")
 
-    cam_config = CameraConfig(
-        camera_id=camera_id,
-        name=name,
-        region_id=region_id,
-        source=source,
-        protocol=protocol,
-        fps_target=fps_target,
-        resolution=resolution,
-        **gige_kwargs,
-    )
+    config_lock = get_config_lock(request)
+    config_path = getattr(request.app.state, "config_path", None)
 
-    config.cameras.append(cam_config)
+    def _add_and_save() -> str | None:
+        with config_lock:
+            manager_cameras = getattr(camera_manager, "_cameras", None)
+            existing_ids = {c.camera_id for c in config.cameras}
+            if isinstance(manager_cameras, list):
+                existing_ids.update(c.camera_id for c in manager_cameras)
+            if camera_id in existing_ids:
+                return "conflict"
+
+            config.cameras.append(cam_config)
+            try:
+                if camera_manager is not None and hasattr(camera_manager, "add_camera_config"):
+                    if camera_manager.get_camera_config(camera_id) is None:
+                        camera_manager.add_camera_config(cam_config)
+
+                if config_path:
+                    from argus.config.loader import save_config as _save_config
+
+                    _save_config(config, config_path)
+            except Exception:
+                config.cameras = [camera for camera in config.cameras if camera is not cam_config]
+                if camera_manager is not None and hasattr(camera_manager, "remove_camera_config"):
+                    camera_manager.remove_camera_config(camera_id)
+                raise
+            return None
 
     try:
-        # Thread-safe addition to the running manager's camera list
-        if camera_manager is not None and hasattr(camera_manager, "add_camera_config"):
-            if camera_manager.get_camera_config(camera_id) is None:
-                camera_manager.add_camera_config(cam_config)
-
-        config_path = getattr(request.app.state, "config_path", None)
-        if config_path:
-            from argus.config.loader import save_config as _save_config
-
-            _save_config(config, config_path)
+        outcome = await asyncio.to_thread(_add_and_save)
     except Exception:
-        config.cameras = [camera for camera in config.cameras if camera is not cam_config]
-        if camera_manager is not None and hasattr(camera_manager, "remove_camera_config"):
-            camera_manager.remove_camera_config(camera_id)
         logger.exception("camera.add_failed", camera_id=camera_id)
         return api_internal_error("摄像头配置保存失败")
 
+    if outcome == "conflict":
+        return api_conflict(f"摄像头 {camera_id} 已存在")
+
     # Note: camera is added to config but not started. User must click "start".
-    logger.info("camera.added", camera_id=camera_id, source=source)
+    logger.info("camera.added", camera_id=camera_id, source=redact_url_credentials(source))
 
     return api_success({"camera_id": camera_id})
 
@@ -548,8 +663,9 @@ async def delete_camera(request: Request, camera_id: str):
     if not camera_manager or not config:
         return api_unavailable("不可用")
 
-    # Verify camera exists
-    cam_config = next((c for c in config.cameras if c.camera_id == camera_id), None)
+    config_lock = get_config_lock(request)
+    with config_lock:
+        cam_config = next((c for c in config.cameras if c.camera_id == camera_id), None)
     if cam_config is None:
         return api_not_found(f"摄像头 {camera_id} 不存在")
 
@@ -563,37 +679,40 @@ async def delete_camera(request: Request, camera_id: str):
     except Exception:
         logger.debug("camera.stop_on_delete_failed", camera_id=camera_id, exc_info=True)
 
-    # Remove from config list
-    config.cameras = [c for c in config.cameras if c.camera_id != camera_id]
-
-    # Remove from camera manager's runtime list
-    if hasattr(camera_manager, "remove_camera_config"):
-        camera_manager.remove_camera_config(camera_id)
-
-    # Remove go2rtc stream declaration/registration
-    stream_registry = getattr(request.app.state, "stream_registry", None)
-    stream_removed = False
-    if stream_registry is not None and hasattr(stream_registry, "undeclare_camera"):
-        try:
-            stream_removed = bool(stream_registry.undeclare_camera(cam_config))
-        except Exception:
-            logger.debug("camera.stream_undeclare_failed", camera_id=camera_id, exc_info=True)
-    if not stream_removed:
-        go2rtc = getattr(request.app.state, "go2rtc", None)
-        if go2rtc and hasattr(go2rtc, "remove_stream"):
-            try:
-                go2rtc.remove_stream(camera_id)
-            except Exception:
-                logger.debug("camera.go2rtc_stream_remove_failed", camera_id=camera_id, exc_info=True)
-
-    # Persist to config file
     config_path = getattr(request.app.state, "config_path", None)
-    if config_path:
-        try:
-            from argus.config.loader import save_config as _save_config
-            _save_config(config, config_path)
-        except Exception:
-            logger.exception("camera.delete_save_failed", camera_id=camera_id)
+
+    def _remove_and_save() -> None:
+        with config_lock:
+            config.cameras = [c for c in config.cameras if c.camera_id != camera_id]
+            if hasattr(camera_manager, "remove_camera_config"):
+                camera_manager.remove_camera_config(camera_id)
+            if config_path:
+                try:
+                    from argus.config.loader import save_config as _save_config
+                    _save_config(config, config_path)
+                except Exception:
+                    logger.exception("camera.delete_save_failed", camera_id=camera_id)
+
+    await asyncio.to_thread(_remove_and_save)
+
+    # Remove go2rtc stream declaration/registration off the event loop
+    def _cleanup_stream() -> None:
+        stream_registry = getattr(request.app.state, "stream_registry", None)
+        stream_removed = False
+        if stream_registry is not None and hasattr(stream_registry, "undeclare_camera"):
+            try:
+                stream_removed = bool(stream_registry.undeclare_camera(cam_config))
+            except Exception:
+                logger.debug("camera.stream_undeclare_failed", camera_id=camera_id, exc_info=True)
+        if not stream_removed:
+            go2rtc = getattr(request.app.state, "go2rtc", None)
+            if go2rtc and hasattr(go2rtc, "remove_stream"):
+                try:
+                    go2rtc.remove_stream(camera_id)
+                except Exception:
+                    logger.debug("camera.go2rtc_stream_remove_failed", camera_id=camera_id, exc_info=True)
+
+    await asyncio.to_thread(_cleanup_stream)
 
     logger.info("camera.deleted", camera_id=camera_id)
     return api_success({"camera_id": camera_id, "message": "已删除"})
@@ -601,7 +720,10 @@ async def delete_camera(request: Request, camera_id: str):
 
 @router.get("/{camera_id}/config")
 async def get_camera_config(request: Request, camera_id: str):
-    """Return the full configuration for a single camera (for edit form)."""
+    """Return the configuration for a single camera (redacted credentials, engineer/admin only)."""
+    if not require_role(request, "admin", "engineer"):
+        return api_forbidden("权限不足")
+
     cam_config = _find_camera_config(request, camera_id)
     if cam_config is None:
         return api_not_found(f"摄像头 {camera_id} 不存在")
@@ -612,7 +734,7 @@ async def get_camera_config(request: Request, camera_id: str):
         "camera_id": cam_config.camera_id,
         "name": cam_config.name,
         **region_info,
-        "source": cam_config.source,
+        "source": redact_url_credentials(cam_config.source),
         "protocol": cam_config.protocol,
         "fps_target": cam_config.fps_target,
         "resolution": list(cam_config.resolution),
@@ -625,7 +747,7 @@ async def get_camera_config(request: Request, camera_id: str):
 
 @router.put("/{camera_id}")
 async def update_camera(request: Request, camera_id: str):
-    """Update an existing camera's configuration."""
+    """Update an existing camera's configuration atomically with validation."""
     if not require_role(request, "admin", "engineer"):
         return api_forbidden("权限不足")
 
@@ -634,73 +756,155 @@ async def update_camera(request: Request, camera_id: str):
     if not camera_manager or not config:
         return api_unavailable("不可用")
 
-    cam_config = next((c for c in config.cameras if c.camera_id == camera_id), None)
-    if cam_config is None:
-        return api_not_found(f"摄像头 {camera_id} 不存在")
-
     form = await parse_request_form(request)
-
-    # Update fields (only if provided)
-    if form.get("name"):
-        cam_config.name = form["name"].strip()
-    if "region_id" in form:
-        region_id_raw = form.get("region_id", "").strip()
-        if region_id_raw:
-            try:
-                cam_config.region_id = int(region_id_raw)
-            except ValueError:
-                return api_validation_error("区域 ID 无效")
-        else:
-            cam_config.region_id = None
-    if form.get("source"):
-        cam_config.source = form["source"].strip()
-    if form.get("protocol"):
-        cam_config.protocol = form["protocol"]
-    if form.get("fps_target"):
-        cam_config.fps_target = int(form["fps_target"])
-    if form.get("resolution"):
-        try:
-            parts = form["resolution"].split(",")
-            cam_config.resolution = (int(parts[0]), int(parts[1]))
-        except (ValueError, IndexError):
-            pass
-
-    # GigE parameters (protocol already updated above if changed)
-    from argus.config.schema import GigEConfig
-    if cam_config.protocol == "gige":
-        cam_config.gige = GigEConfig(
-            exposure=float(form.get("gige_exposure", cam_config.gige.exposure)),
-            gain=float(form.get("gige_gain", cam_config.gige.gain)),
-            pixel_format=form.get("gige_pixel_format", cam_config.gige.pixel_format),
-            capture_script=form.get("gige_capture_script") or cam_config.gige.capture_script,
-        )
-
-    # Sync the manager's runtime copy under its lock
-    lock = getattr(camera_manager, "_lock", None)
-    if lock:
-        with lock:
-            manager_cam = next(
-                (c for c in getattr(camera_manager, "_cameras", []) if c.camera_id == camera_id),
-                None,
-            )
-            if manager_cam is not None and manager_cam is not cam_config:
-                manager_cam.name = cam_config.name
-                manager_cam.region_id = getattr(cam_config, "region_id", None)
-                manager_cam.source = cam_config.source
-                manager_cam.protocol = cam_config.protocol
-                manager_cam.fps_target = cam_config.fps_target
-                manager_cam.resolution = cam_config.resolution
-                manager_cam.gige = cam_config.gige
-
-    # Persist
+    config_lock = get_config_lock(request)
     config_path = getattr(request.app.state, "config_path", None)
-    if config_path:
-        try:
-            from argus.config.loader import save_config as _save_config
-            _save_config(config, config_path)
-        except Exception:
-            logger.exception("camera.update_save_failed", camera_id=camera_id)
-            return api_internal_error("保存失败")
+
+    from argus.config.schema import CameraConfig, GigEConfig
+
+    def _validate_and_apply() -> tuple[str | None, str | None]:
+        with config_lock:
+            cam_config = next((c for c in config.cameras if c.camera_id == camera_id), None)
+            if cam_config is None:
+                return "not_found", f"摄像头 {camera_id} 不存在"
+
+            # Startup-only execution hooks: block setting or modifying via HTTP.
+            existing_script = (cam_config.gige.capture_script or "").strip()
+            if "gige_capture_script" in form:
+                requested_script = str(form.get("gige_capture_script") or "").strip()
+                if requested_script != existing_script:
+                    return "forbidden", "gige_capture_script 仅允许在启动 YAML 中配置，禁止通过 HTTP 修改"
+
+            existing_go2rtc = (getattr(cam_config.usb, "go2rtc_source", None) or "").strip()
+            for hook_key in ("go2rtc_source", "usb_go2rtc_source"):
+                if hook_key in form:
+                    requested_go2rtc = str(form.get(hook_key) or "").strip()
+                    if requested_go2rtc != existing_go2rtc:
+                        return "forbidden", "go2rtc_source 仅允许在启动 YAML 中配置，禁止通过 HTTP 修改"
+
+            candidate = cam_config.model_dump()
+            if form.get("name"):
+                candidate["name"] = form["name"].strip()
+            if "region_id" in form:
+                region_id_raw = form.get("region_id", "").strip()
+                if region_id_raw:
+                    try:
+                        candidate["region_id"] = int(region_id_raw)
+                    except ValueError:
+                        return "validation", "区域 ID 无效"
+                else:
+                    candidate["region_id"] = None
+            if form.get("source"):
+                new_source = form["source"].strip()
+                # Preserve existing secret credentials if caller kept masked ***:***@
+                # (either unchanged or with host/port/path edited).
+                resolved_source = restore_redacted_url_credentials(
+                    new_source, cam_config.source,
+                )
+                if has_redacted_url_credentials(resolved_source):
+                    return "validation", "无法还原已脱敏的源地址凭证，请重新输入完整凭证"
+                candidate["source"] = resolved_source
+            if form.get("protocol"):
+                candidate["protocol"] = form["protocol"]
+            if form.get("source") or form.get("protocol"):
+                validated_source, source_err = _validate_draft_probe_source(
+                    candidate.get("source"),
+                    candidate.get("protocol"),
+                )
+                if source_err is not None or validated_source is None:
+                    return "validation", source_err or "source 参数无效"
+                candidate["source"] = str(validated_source)
+            if form.get("fps_target"):
+                try:
+                    candidate["fps_target"] = int(form["fps_target"])
+                except ValueError:
+                    return "validation", "fps_target 无效"
+            if form.get("resolution"):
+                try:
+                    parts = form["resolution"].split(",")
+                    candidate["resolution"] = (int(parts[0]), int(parts[1]))
+                except (ValueError, IndexError):
+                    return "validation", "resolution 格式无效"
+
+            if candidate["protocol"] == "gige":
+                try:
+                    candidate["gige"] = GigEConfig(
+                        exposure=float(form.get("gige_exposure", cam_config.gige.exposure)),
+                        gain=float(form.get("gige_gain", cam_config.gige.gain)),
+                        pixel_format=form.get("gige_pixel_format", cam_config.gige.pixel_format),
+                        capture_script=cam_config.gige.capture_script,
+                    ).model_dump()
+                except (ValidationError, ValueError) as exc:
+                    return "validation", f"GigE 参数无效: {exc}"
+
+            try:
+                validated = CameraConfig.model_validate(candidate)
+            except (ValidationError, ValueError) as exc:
+                return "validation", f"摄像头配置无效: {exc}"
+
+            # Snapshot previous fields so a failed save leaves memory intact.
+            prev_fields = (
+                cam_config.name,
+                cam_config.region_id,
+                cam_config.source,
+                cam_config.protocol,
+                cam_config.fps_target,
+                cam_config.resolution,
+                cam_config.gige,
+            )
+            cam_config.name = validated.name
+            cam_config.region_id = validated.region_id
+            cam_config.source = validated.source
+            cam_config.protocol = validated.protocol
+            cam_config.fps_target = validated.fps_target
+            cam_config.resolution = validated.resolution
+            cam_config.gige = validated.gige
+
+            if config_path:
+                try:
+                    from argus.config.loader import save_config as _save_config
+                    _save_config(config, config_path)
+                except Exception:
+                    (
+                        cam_config.name,
+                        cam_config.region_id,
+                        cam_config.source,
+                        cam_config.protocol,
+                        cam_config.fps_target,
+                        cam_config.resolution,
+                        cam_config.gige,
+                    ) = prev_fields
+                    logger.exception("camera.update_save_failed", camera_id=camera_id)
+                    return "internal", "保存失败"
+
+            # Sync the manager's runtime copy under its lock
+            lock = getattr(camera_manager, "_lock", None)
+            if lock:
+                with lock:
+                    manager_cam = next(
+                        (c for c in getattr(camera_manager, "_cameras", []) if c.camera_id == camera_id),
+                        None,
+                    )
+                    if manager_cam is not None and manager_cam is not cam_config:
+                        manager_cam.name = cam_config.name
+                        manager_cam.region_id = getattr(cam_config, "region_id", None)
+                        manager_cam.source = cam_config.source
+                        manager_cam.protocol = cam_config.protocol
+                        manager_cam.fps_target = cam_config.fps_target
+                        manager_cam.resolution = cam_config.resolution
+                        manager_cam.gige = cam_config.gige
+
+            return None, None
+
+    err_kind, err_msg = await asyncio.to_thread(_validate_and_apply)
+    if err_kind == "not_found":
+        return api_not_found(err_msg or f"摄像头 {camera_id} 不存在")
+    if err_kind == "forbidden":
+        return api_forbidden(err_msg or "权限不足")
+    if err_kind == "validation":
+        return api_validation_error(err_msg or "配置无效")
+    if err_kind == "internal":
+        return api_internal_error(err_msg or "保存失败")
 
     # Check if camera is running — changes take effect after restart
     statuses = camera_manager.get_status() if hasattr(camera_manager, "get_status") else []
@@ -778,7 +982,7 @@ async def start_camera(request: Request, camera_id: str):
             # Register with go2rtc before the pipeline opens exclusive USB devices.
             cam_config = camera_manager.get_camera_config(camera_id)
             if cam_config:
-                _ensure_go2rtc_stream(request, cam_config)
+                await asyncio.to_thread(_ensure_go2rtc_stream, request, cam_config)
             success = await asyncio.to_thread(camera_manager.start_camera, camera_id)
     except RuntimeError:
         return api_unavailable("服务正在关闭")
@@ -862,7 +1066,9 @@ async def camera_source_command(request: Request, camera_id: str, action: str):
         return api_not_found("摄像头不存在")
     try:
         if action == "start":
-            _ensure_go2rtc_stream(request, manager.get_camera_config(camera_id))
+            cam_cfg = manager.get_camera_config(camera_id)
+            if cam_cfg is not None:
+                await asyncio.to_thread(_ensure_go2rtc_stream, request, cam_cfg)
             succeeded = await asyncio.to_thread(manager.start_source, camera_id)
         else:
             succeeded = await asyncio.to_thread(manager.stop_source, camera_id)
@@ -904,7 +1110,7 @@ async def test_camera_connection(request: Request, camera_id: str):
 async def test_camera_connection_draft(request: Request):
     """痛点 8: probe arbitrary source/url before the camera is saved.
 
-    Body: { "source": str | int, "protocol"?: str }
+    Body: { "source": str | int, "protocol"?: str, "camera_id"?: str }
     """
     if not require_role(request, "admin", "engineer"):
         return api_forbidden("权限不足")
@@ -912,21 +1118,39 @@ async def test_camera_connection_draft(request: Request):
         body = await request.json()
     except Exception:
         return api_validation_error("无效的JSON请求")
+    if not isinstance(body, dict):
+        return api_validation_error("JSON请求必须是对象")
     source = body.get("source")
     if source is None or source == "":
         return api_validation_error("source 不能为空")
     protocol = body.get("protocol")
+    camera_id_raw = body.get("camera_id") or request.query_params.get("camera_id")
+    if isinstance(source, str) and camera_id_raw is not None:
+        camera_id = str(camera_id_raw).strip()
+        if camera_id and has_redacted_url_credentials(source):
+            existing_cam = _find_camera_config(request, camera_id)
+            if existing_cam is None:
+                return api_not_found(f"摄像头 {camera_id} 不存在")
+            source = restore_redacted_url_credentials(source, existing_cam.source)
+            if has_redacted_url_credentials(source):
+                return api_validation_error("无法还原已脱敏的源地址凭证，请重新输入完整凭证")
+            if protocol is None:
+                protocol = getattr(existing_cam, "protocol", None)
+    validated_source, err = _validate_draft_probe_source(source, protocol)
+    if err is not None:
+        return api_validation_error(err)
     try:
-        result = await _preview_gateway(request).probe_source(source, 5.0, protocol)
+        result = await _preview_gateway(request).probe_source(validated_source, 5.0, protocol)
     except RuntimeError:
         return api_unavailable("服务正在关闭")
-    return api_success(result)
+    return api_success(redact_credentials_recursive(result))
 
 
 @router.get("/usb-devices")
 async def usb_devices(request: Request):
     """Probe USB camera indices 0-9 and return available devices."""
-    import asyncio
+    if not require_role(request, "admin", "engineer"):
+        return api_forbidden("权限不足")
 
     camera_manager = getattr(request.app.state, "camera_manager", None)
     app_config = getattr(request.app.state, "config", None)
@@ -960,7 +1184,12 @@ async def usb_devices(request: Request):
         for idx in range(10):
             if idx in in_use:
                 continue
-            cap = cv2.VideoCapture(idx, cv2.CAP_DSHOW)
+            if sys.platform == "win32":
+                cap = cv2.VideoCapture(idx, cv2.CAP_DSHOW)
+            elif sys.platform.startswith("linux"):
+                cap = cv2.VideoCapture(idx, cv2.CAP_V4L2)
+            else:
+                cap = cv2.VideoCapture(idx)
             try:
                 if cap.isOpened():
                     w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
@@ -1043,6 +1272,8 @@ def cameras_json(request: Request):
 )
 def camera_detail_json(request: Request, camera_id: str):
     """Return a detailed camera payload for the detail page."""
+    if not require_permission(request, "read_cameras"):
+        return api_forbidden("权限不足")
     camera_manager = request.app.state.camera_manager
     camera_config = _find_camera_config(request, camera_id)
     if camera_config is None:
@@ -1105,16 +1336,18 @@ def camera_detail_json(request: Request, camera_id: str):
                 exc_info=True,
             )
     stream_resolution = _stream_resolution_for(request, camera_id)
-    declared_source = str(
+    declared_source_raw = str(
         (identity_status or {}).get("declared_source")
         or getattr(stream_resolution, "original_source", None)
         or camera_config.source
     )
-    runtime_source = str(
+    runtime_source_raw = str(
         (identity_status or {}).get("runtime_source")
         or getattr(stream_resolution, "runtime_source", None)
         or camera_config.source
     )
+    declared_source = redact_url_credentials(declared_source_raw)
+    runtime_source = redact_url_credentials(runtime_source_raw)
     go2rtc_stream = (
         (identity_status or {}).get("go2rtc_stream")
         or getattr(stream_resolution, "stream_name", None)
@@ -1152,8 +1385,8 @@ def camera_detail_json(request: Request, camera_id: str):
             dropped_frames = 0
 
     source_status = _source_consistency_status(
-        declared_source=declared_source,
-        runtime_source=runtime_source,
+        declared_source=declared_source_raw,
+        runtime_source=runtime_source_raw,
         go2rtc_stream=str(go2rtc_stream) if go2rtc_stream else None,
     )
     latest_identity = (identity_status or {}).get("latest")
@@ -1186,6 +1419,13 @@ def camera_detail_json(request: Request, camera_id: str):
     # Lifecycle stages for pipeline stepper
     stages = _get_lifecycle_stages(request, camera_id, cam_status=status)
 
+    redacted_config = camera_config.model_dump(mode="json")
+    if isinstance(redacted_config.get("source"), str):
+        redacted_config["source"] = redact_url_credentials(redacted_config["source"])
+    usb_section = redacted_config.get("usb")
+    if isinstance(usb_section, dict) and isinstance(usb_section.get("go2rtc_source"), str):
+        usb_section["go2rtc_source"] = redact_url_credentials(usb_section["go2rtc_source"])
+
     return api_typed_success({
         "camera_id": camera_id,
         "declared_source": declared_source,
@@ -1213,7 +1453,7 @@ def camera_detail_json(request: Request, camera_id: str):
         "scene_guard": scene_guard,
         "stats": stats,
         "stages": stages,
-        "config": camera_config.model_dump(mode="json"),
+        "config": redacted_config,
         "runtime": {
             "pipeline_mode": pipeline_mode,
             "anomaly_locked": anomaly_locked,
@@ -1256,6 +1496,34 @@ def camera_diagnostics(request: Request, camera_id: str, limit: int = 50):
             limit=limit,
         ),
     })
+
+
+@router.get(
+    "/{camera_id}/surfaces",
+    response_model=ApiEnvelope[CameraSurfacesResponse],
+)
+def camera_surfaces(request: Request, camera_id: str):
+    """Current-view material outlines for the preview, with no frame data."""
+    if not require_permission(request, "read_cameras"):
+        return api_forbidden("权限不足")
+    manager = getattr(request.app.state, "camera_manager", None)
+    if manager is None:
+        return api_unavailable("摄像头管理器未运行")
+    if _find_camera_config(request, camera_id) is None:
+        return api_not_found(f"摄像头 {camera_id} 不存在")
+    get_surface_status = getattr(manager, "get_surface_status", None)
+    status = get_surface_status(camera_id) if callable(get_surface_status) else None
+    if status is None:
+        return api_typed_success(
+            {
+                "camera_id": camera_id,
+                "state": "unavailable",
+                "reference_size": None,
+                "regions": [],
+            },
+            CameraSurfacesResponse,
+        )
+    return api_typed_success(status, CameraSurfacesResponse)
 
 
 @router.get("/{camera_id}/runner")

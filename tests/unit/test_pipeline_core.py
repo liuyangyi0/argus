@@ -84,6 +84,26 @@ def _make_frame(height=480, width=640, channels=3):
     return np.random.randint(0, 255, (height, width, channels), dtype=np.uint8)
 
 
+def _localized_anomaly_map():
+    """Single region centered at (100, 100) in the tracker coordinate system."""
+    values = np.zeros((160, 160), dtype=np.float32)
+    values[88:113, 88:113] = 0.9
+    return values
+
+
+def _set_shadow_classifier(pipeline):
+    """Match the localized region in the 640×480 frame."""
+    pipeline._classifier = MagicMock()
+    pipeline._classifier.vocabulary = ["shadow"]
+    pipeline._classifier.classify_with_evidence.return_value = {
+        "label": "shadow", "confidence": 0.99, "bbox": [352, 264, 452, 339],
+    }
+    pipeline._classifier_min_score = 0.0
+    pipeline._classifier_suppress = {"shadow"}
+    pipeline._classifier_high_risk = set()
+    pipeline._classifier_low_risk = set()
+
+
 def _make_frame_data(frame=None, camera_id="test_cam", frame_number=1):
     """Build a FrameData with sensible defaults."""
     if frame is None:
@@ -905,6 +925,24 @@ class TestFastMotion:
             DetectionType.PROJECTILE.value,
         }
 
+    def test_weak_replay_proposal_stays_out_of_fast_alerts(self):
+        from argus.alerts.grader import AlertGrader
+
+        pipeline = self._fast_pipeline()
+        pipeline._alert_grader = AlertGrader(_make_configs()[1])
+        pipeline._fast_motion.enable_candidate_review(0.50)
+        blank = np.full((480, 640, 3), 96, dtype=np.uint8)
+        pipeline.process_frame(_make_frame_data(blank, frame_number=1))
+        frame = blank.copy()
+        frame[160:200, 300:340] = 130
+        assert pipeline.process_frame(_make_frame_data(frame, frame_number=2)) is None
+        diagnostic = pipeline.get_diagnostics_buffer().get_recent(1)[0]
+        fast = next(s for s in diagnostic.stages if s.stage_name == "fast_motion")
+        assert fast.metadata["candidates"] == 0
+        assert fast.metadata["review_candidates"][0]["selected"] is False
+        assert not any(c.candidate_type == "fast_motion" for c in diagnostic.candidate_records)
+        assert pipeline.stats.alerts_emitted == 0
+
     def test_fast_motion_status_exposes_fragmented_streak_gap(self):
         pipeline = self._fast_pipeline()
         pipeline._camera.runtime_status.return_value = {
@@ -1476,12 +1514,7 @@ class TestPersonFilter:
         })
         pipeline = _build_pipeline(cam, alert_config)
         pipeline._alert_grader = AlertGrader(alert_config)
-        pipeline._classifier = MagicMock()
-        pipeline._classifier.classify.return_value = ("shadow", 0.99)
-        pipeline._classifier_min_score = 0.0
-        pipeline._classifier_suppress = {"shadow"}
-        pipeline._classifier_high_risk = set()
-        pipeline._classifier_low_risk = set()
+        _set_shadow_classifier(pipeline)
         pipeline._last_heartbeat_time = 0.0
         pipeline._prefilter.process.return_value = PreFilterResult(
             has_change=True,
@@ -1498,7 +1531,7 @@ class TestPersonFilter:
         )
         anomaly_result = AnomalyResult(
             anomaly_score=0.99,
-            anomaly_map=np.ones((32, 32), dtype=np.float32),
+            anomaly_map=_localized_anomaly_map(),
             is_anomalous=True,
             threshold=0.7,
         )
@@ -1541,12 +1574,7 @@ class TestPersonFilter:
         })
         pipeline = _build_pipeline(cam, alert_config)
         pipeline._alert_grader = AlertGrader(alert_config)
-        pipeline._classifier = MagicMock()
-        pipeline._classifier.classify.return_value = ("shadow", 0.99)
-        pipeline._classifier_min_score = 0.0
-        pipeline._classifier_suppress = {"shadow"}
-        pipeline._classifier_high_risk = set()
-        pipeline._classifier_low_risk = set()
+        _set_shadow_classifier(pipeline)
         pipeline._simplex = MagicMock()
         pipeline._simplex_reference_set = True
         pipeline._simplex.detect.return_value = SimplexResult(
@@ -1567,7 +1595,7 @@ class TestPersonFilter:
         )
         anomaly_result = AnomalyResult(
             anomaly_score=0.99,
-            anomaly_map=np.ones((32, 32), dtype=np.float32),
+            anomaly_map=_localized_anomaly_map(),
             is_anomalous=True,
             threshold=0.7,
         )
@@ -1613,11 +1641,12 @@ class TestPersonFilter:
         })
         pipeline = _build_pipeline(cam, alert_config)
         pipeline._alert_grader = AlertGrader(alert_config)
-        pipeline._physics_postproc = MagicMock()
-        pipeline._physics_postproc.extract_regions.return_value = [MagicMock()]
         pipeline._physics_tracker = MagicMock()
         pipeline._physics_tracker.update.return_value = SimpleNamespace(
-            active_tracks=[SimpleNamespace(suppressed=True, track_id=7)],
+            active_tracks=[SimpleNamespace(
+                suppressed=True, track_id=7, last_seen_frame=1,
+                centroid_x=100.0, centroid_y=100.0,
+            )],
         )
         pipeline._physics_tracker.get_trajectory_histories.return_value = []
         pipeline._last_heartbeat_time = 0.0
@@ -1636,7 +1665,7 @@ class TestPersonFilter:
         )
         anomaly_result = AnomalyResult(
             anomaly_score=0.99,
-            anomaly_map=np.ones((32, 32), dtype=np.float32),
+            anomaly_map=_localized_anomaly_map(),
             is_anomalous=True,
             threshold=0.7,
         )
@@ -3625,10 +3654,6 @@ class TestStationarySuppressionIntegrationF5:
 
         pipeline = _build_pipeline()
 
-        # Wire fake physics plumbing so the pre-pass runs.
-        pipeline._physics_postproc = MagicMock()
-        pipeline._physics_postproc.extract_regions.return_value = [MagicMock()]
-
         suppressed_only = TemporalAnalysis(
             active_tracks=[self._make_tracked(1, suppressed=True)],
             new_tracks=0,
@@ -3642,7 +3667,7 @@ class TestStationarySuppressionIntegrationF5:
             pipeline,
             anomaly_score=0.95,
             is_anomalous=True,
-            anomaly_map=np.zeros((32, 32), dtype=np.float32),
+            anomaly_map=_localized_anomaly_map(),
         )
 
         assert result is None
@@ -3945,3 +3970,136 @@ class TestAnomalyDegradation:
         # check the fallback logic is reachable).
         fallback = max(res.anomaly_score + 0.05, 0.6)
         assert fallback >= 0.6, "simplex fallback floor should be at least 0.6"
+
+
+class TestDetectionShadowIntegration:
+    """Run the real lightweight detectors through both exits of process_frame."""
+
+    @staticmethod
+    def _pipeline(*, shadow, fast):
+        from argus.alerts.grader import Alert, AlertSeverity
+        from argus.config.schema import DetectionShadowConfig, FastMotionConfig
+
+        cam, cfg = _make_configs()
+        cam.fps_target = 30
+        cam.detection_shadow = DetectionShadowConfig(trajectory=shadow, reflection=shadow)
+        cam.fast_motion = FastMotionConfig(
+            enabled=fast, process_width=320, required_resolution=(640, 480),
+        )
+        cam.persistent_change.enabled = True
+        if not fast:
+            cam.persistent_change.min_persistence_seconds = 0
+            cam.persistent_change.min_persistence_frames = 1
+        pipeline = _build_pipeline(cam, cfg)
+        pipeline._last_heartbeat_time = time.monotonic()
+        pipeline._prefilter.process.return_value = PreFilterResult(
+            has_change=False, change_ratio=0.0,
+        )
+
+        # Fixed IDs let the two runs compare every candidate field, including
+        # the incident-local evidence that would be written to alert replay.
+        def emit(**kwargs):
+            return Alert(
+                alert_id=f"ALT-{kwargs['frame_number']}",
+                camera_id=cam.camera_id,
+                zone_id="default",
+                severity=AlertSeverity.HIGH,
+                anomaly_score=kwargs["anomaly_score"],
+                timestamp=time.time(),
+                frame_number=kwargs["frame_number"],
+                detection_type=kwargs["detection_type"],
+                detected_objects=kwargs["detected_objects"],
+            )
+
+        pipeline._alert_grader.evaluate.side_effect = emit
+        pipeline._alert_grader.get_cusum_state.return_value = None
+        return pipeline
+
+    @staticmethod
+    def _decision(diag):
+        return (
+            diag.anomaly_score, diag.is_anomalous, diag.final_decision,
+            diag.alert_emitted, diag.suppression_reason,
+            [record.to_dict() for record in diag.candidate_records],
+        )
+
+    def test_three_points_on_fast_exit_leave_alerts_and_candidate_records_unchanged(self):
+        def run(shadow):
+            pipeline = self._pipeline(shadow=shadow, fast=True)
+            decisions = []
+            # The first observation is below the alert threshold. Only the
+            # review pool can link it to the next two fast-path observations.
+            for i, level in enumerate((96, 130, 255, 255), start=1):
+                frame = np.full((480, 640, 3), 96, np.uint8)
+                x = 80 * i
+                frame[120:132, x:x + 12] = level
+                data = _make_frame_data(frame, frame_number=i)
+                data.timestamp = 100 + i / 30
+                with patch("argus.core.pipeline.time.time", return_value=1_700_000_000 + i):
+                    alert = pipeline.process_frame(data)
+                if i <= 2:
+                    assert alert is None
+                else:
+                    assert alert.detection_type == DetectionType.PROJECTILE
+                diag = pipeline.get_diagnostics_buffer().get_recent(1)[0]
+                decisions.append(self._decision(diag))
+            pipeline._anomaly_detector.predict.assert_not_called()
+            assert pipeline.stats.alerts_emitted == 2
+            return decisions, {s.stage_name: s.metadata for s in diag.stages}
+
+        baseline, original = run(False)
+        observed, stages = run(True)
+        assert observed == baseline
+        assert "trajectory_shadow" not in original
+        assert stages["reflection_shadow"]["state"] == "fast_path"
+        paths = stages["trajectory_shadow"]["proposals"]
+        assert any(p["kind"] == "triple_single" and p["frame_ids"] == [2, 3, 4] for p in paths)
+
+    def test_reflection_match_uses_aligned_unmasked_image_without_suppressing_alert(self):
+        from concurrent.futures import Future
+
+        primary = np.full((480, 640, 3), 80, dtype=np.uint8)
+        alternate = primary.copy()
+        alternate[90:150, 140:220] = 210
+
+        def mask(frame):
+            masked = frame.copy()
+            masked[105:135, 165:195] = 0
+            return masked
+
+        def run(shadow):
+            pipeline = self._pipeline(shadow=shadow, fast=False)
+            pipeline._detection_shadow.bind(
+                primary, "a" * 64, replay_image=alternate, replay_image_sha256="b" * 64,
+            )
+            pipeline._persistent_change.set_reference(mask(primary))
+            pipeline._zone_mask.apply.side_effect = mask
+            pipeline._aligner = MagicMock()
+            pipeline._aligner.align.side_effect = lambda f: (np.roll(f, -4, axis=1), (4, 0))
+            objects, anomaly = Future(), Future()
+            objects.set_result(ObjectDetectionResult(has_persons=False))
+            anomaly.set_result(AnomalyResult(
+                anomaly_score=0.1, anomaly_map=None, is_anomalous=False, threshold=0.7,
+            ))
+            data = _make_frame_data(np.roll(alternate, 4, axis=1))
+            data.timestamp = 100.0
+            with (
+                patch.object(pipeline, "_inference_executor") as executor,
+                patch("argus.core.pipeline.time.time", return_value=1_700_000_000),
+            ):
+                executor.submit.side_effect = [objects, anomaly]
+                alert = pipeline.process_frame(data)
+            assert alert.detection_type == DetectionType.PERSISTENT_CHANGE
+            assert pipeline.stats.alerts_emitted == 1
+            diag = pipeline.get_diagnostics_buffer().get_recent(1)[0]
+            return self._decision(diag), {s.stage_name: s.metadata for s in diag.stages}
+
+        baseline, original = run(False)
+        observed, stages = run(True)
+        assert observed == baseline
+        assert "reflection_shadow" not in original
+        review = stages["reflection_shadow"]
+        assert review["state"] == "reviewed"
+        candidate, = review["candidates"]
+        assert candidate["matches_background"] is True
+        assert candidate["outside_range_mean"] == 0.0

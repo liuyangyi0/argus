@@ -55,6 +55,7 @@ const refreshError = computed(() => (
 const modalVisible = ref(false)
 const editingId = ref<string | null>(null)
 const modalLoading = ref(false)
+let editModalSeq = 0
 
 const defaultForm = () => ({
   camera_id: '',
@@ -228,17 +229,24 @@ async function handleDelete(id: string) {
 }
 
 function openAddModal() {
+  editModalSeq++
   editingId.value = null
   cameraForm.value = defaultForm()
+  probeState.value = 'idle'
+  probeResult.value = null
   modalVisible.value = true
 }
 
 async function openEditModal(cameraId: string) {
+  const seq = ++editModalSeq
   editingId.value = cameraId
+  probeState.value = 'idle'
+  probeResult.value = null
   modalLoading.value = true
   modalVisible.value = true
   try {
     const cfg = await getCameraConfig(cameraId)
+    if (disposed || seq !== editModalSeq) return
     cameraForm.value = {
       camera_id: cfg.camera_id,
       name: cfg.name,
@@ -253,10 +261,13 @@ async function openEditModal(cameraId: string) {
       gige_capture_script: cfg.gige_capture_script || '',
     }
   } catch (e) {
+    if (disposed || seq !== editModalSeq) return
     message.error(extractErrorMessage(e, '获取配置失败'))
     modalVisible.value = false
   } finally {
-    modalLoading.value = false
+    if (!disposed && seq === editModalSeq) {
+      modalLoading.value = false
+    }
   }
 }
 
@@ -276,6 +287,11 @@ async function runProbe(cameraId: string) {
   }
 }
 
+const hasRedactedRtspCredentials = computed(() =>
+  cameraForm.value.protocol === 'rtsp'
+  && /\/\/[^/\s]*\*\*\*:\*\*\*@/.test(cameraForm.value.source),
+)
+
 async function runDraftProbe() {
   if (!cameraForm.value.source) {
     message.warning('请先填写视频源')
@@ -284,10 +300,14 @@ async function runDraftProbe() {
   probeState.value = 'testing'
   probeResult.value = null
   try {
-    probeResult.value = await testCameraConnectionDraft({
+    const payload: { source: string | number; protocol?: string; camera_id?: string } = {
       source: cameraForm.value.source,
       protocol: cameraForm.value.protocol,
-    })
+    }
+    if (editingId.value) {
+      payload.camera_id = editingId.value
+    }
+    probeResult.value = await testCameraConnectionDraft(payload)
   } catch {
     probeResult.value = { ok: false, error: 'probe_request_failed' }
   } finally {
@@ -296,9 +316,12 @@ async function runDraftProbe() {
 }
 
 async function handleSubmit() {
+  if (modalLoading.value) return
+  modalLoading.value = true
   try {
     const form = new FormData()
     Object.entries(cameraForm.value).forEach(([key, value]) => {
+      if (key === 'gige_capture_script') return
       if (key === 'region_id') {
         form.append(key, value == null ? '' : String(value))
         return
@@ -314,6 +337,9 @@ async function handleSubmit() {
       message.success(res.message || '配置已更新')
     } else {
       await addCamera(form)
+      // Immediately switch to edit mode so a failed post-save probe doesn't
+      // cause a 409 conflict when the user fixes the source and resubmits.
+      if (cameraId) editingId.value = cameraId
       message.success('摄像头已添加')
     }
 
@@ -338,6 +364,8 @@ async function handleSubmit() {
     }
   } catch (e) {
     message.error(extractErrorMessage(e, editingId.value ? '更新失败' : '添加失败'))
+  } finally {
+    modalLoading.value = false
   }
 }
 
@@ -369,7 +397,7 @@ const columns = [
 ]
 
 function openCameraDetail(cameraId: string) {
-  router.push(`/cameras/${cameraId}`)
+  router.push(`/cameras/${encodeURIComponent(cameraId)}`)
 }
 
 function cameraRowProps(record: CameraSummary) {
@@ -466,6 +494,9 @@ function cameraRowProps(record: CameraSummary) {
             <p v-if="usbError" role="status">{{ usbError }}</p>
           </template>
           <p v-else-if="cameraForm.protocol === 'rtsp'" class="source-help">填写摄像头的完整 RTSP 流地址，不是摄像头管理网页地址。</p>
+          <p v-if="hasRedactedRtspCredentials" class="source-help" data-test="rtsp-redacted-hint">
+            已隐藏保存的 RTSP 凭据（***:***）；保留占位符将沿用原凭据测试或保存，如需更换请直接填写新凭据。
+          </p>
           <Button
             size="small"
             style="margin-top: 6px"
@@ -510,7 +541,14 @@ function cameraRowProps(record: CameraSummary) {
               </Select>
             </Form.Item>
             <Form.Item label="采集脚本路径">
-              <Input v-model:value="cameraForm.gige_capture_script" placeholder="/home/user/scripts/gst_camera.sh" style="width: 300px" />
+              <Input
+                :value="cameraForm.gige_capture_script"
+                disabled
+                data-test="gige-capture-script"
+                placeholder="仅支持在启动 YAML 中配置"
+                style="width: 300px"
+              />
+              <p class="source-help">采集脚本路径为启动 YAML 只读项，不可通过 HTTP 界面创建或修改。</p>
             </Form.Item>
           </Space>
         </template>

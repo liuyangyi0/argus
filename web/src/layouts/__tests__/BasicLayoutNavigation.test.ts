@@ -180,6 +180,14 @@ describe('BasicLayout core-loop navigation', () => {
     const links = wrapper.findAll('[data-to]').map(link => link.attributes('data-to'))
     expect(links).not.toContain('/models/registry')
     expect(links).not.toContain('/system/config')
+    expect(links).toContain('/models/labeling')
+  })
+
+  it('hides /models/labeling from viewer role', () => {
+    const wrapper = mountLayout('viewer')
+    const links = wrapper.findAll('[data-to]').map(link => link.attributes('data-to'))
+    expect(links).not.toContain('/models/labeling')
+    expect(links).toContain('/models/collections')
   })
 
   it('routes keyboard shortcuts to stable core-loop entry points', async () => {
@@ -306,7 +314,7 @@ describe('BasicLayout core-loop navigation', () => {
 
   it('does not restore old trigger focus when a close animation finishes after reopening', async () => {
     vi.stubGlobal('innerWidth', 1024)
-    const wrapper = mountLayout()
+    const wrapper = mountLayout('admin')
     await wrapper.get('button[aria-label="模型管理"]').trigger('click')
     const drawer = wrapper.findComponent(Drawer)
     await wrapper.get('[role="dialog"] button[aria-label="关闭导航"]').trigger('click')
@@ -317,6 +325,18 @@ describe('BasicLayout core-loop navigation', () => {
     await nextTick()
     expect(document.activeElement).toBe(last.element)
     expect(wrapper.get('[role="dialog"]').attributes('aria-label')).toBe('系统设置导航')
+  })
+
+  it('hides /system/regions from non-admin roles and ignores modified global shortcuts', async () => {
+    const wrapper = mountLayout('engineer')
+    const links = wrapper.findAll('[data-to]').map(link => link.attributes('data-to'))
+    expect(links).not.toContain('/system/regions')
+
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: '2', ctrlKey: true }))
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: '3', metaKey: true }))
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: '4', altKey: true }))
+    await nextTick()
+    expect(routerPush).not.toHaveBeenCalled()
   })
 
   it('reports realtime connection changes instead of a static Online label', async () => {

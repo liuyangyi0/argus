@@ -11,10 +11,14 @@ import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import numpy as np
+import pytest
 
 from argus.camera import CameraRuntimePlanner
+from argus.capture.camera import CameraState, FrameData
 from argus.capture.factory import CaptureFactory
 from argus.capture.manager import CameraManager
+from argus.capture.source_runtime import CameraSourceRuntime
 from argus.config.schema import (
     AlertConfig,
     AnomalyConfig,
@@ -33,6 +37,54 @@ from argus.core.pipeline import DetectionPipeline, PipelineMode
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+
+class _SyntheticCapture:
+    """Keep the real runtime, hub and observer threads, replacing only device I/O."""
+
+    def __init__(self, config):
+        self.camera_id = config.camera_id
+        self.source = config.source
+        self.protocol = config.protocol
+        self.state = CameraState()
+        self.image = None
+        self.stopped = threading.Event()
+
+    def connect(self):
+        self.state.connected = True
+        return True
+
+    def read(self):
+        if self.stopped.wait(0.05) or self.image is None:
+            return None
+        self.state.total_frames += 1
+        self.state.last_frame_time = time.monotonic()
+        return FrameData(
+            self.image, self.camera_id, self.state.last_frame_time,
+            self.state.total_frames, self.image.shape[1::-1],
+        )
+
+    def request_stop(self):
+        self.stopped.set()
+
+    def stop(self):
+        self.request_stop()
+        self.state.connected = False
+
+
+@pytest.fixture(autouse=True)
+def synthetic_captures(monkeypatch):
+    captures = {}
+
+    def create(config, *, source_declared, stream_id=None):
+        capture = _SyntheticCapture(config)
+        captures[config.camera_id] = capture
+        return capture
+
+    monkeypatch.setattr("argus.capture.manager.create_source_capture", create)
+    yield captures
+    assert all(not capture.state.connected for capture in captures.values())
+
 
 def _cam_config(camera_id: str, name: str = "Test") -> CameraConfig:
     return CameraConfig(
@@ -72,6 +124,42 @@ def _alert_config() -> AlertConfig:
 
 class TestCameraManagerIntegration:
     """Integration tests for the CameraManager multi-camera orchestrator."""
+
+    def test_preview_source_frames_reach_surface_tracker(self, synthetic_captures):
+        """Two textured panes traverse capture, frame hub, observer and real detector."""
+        manager = CameraManager([_cam_config("cam_a")], _alert_config())
+        try:
+            assert manager.start_source("cam_a")
+            source = manager.get_camera_source("cam_a")
+            assert isinstance(source, CameraSourceRuntime)
+            assert manager.get_surface_status("cam_a")["state"] == "collecting"
+
+            image = np.full((480, 640, 3), 222, np.uint8)
+            stripes = np.where(np.arange(340)[:, None, None] // 10 % 2, 90, 50)
+            for left in (80, 350):
+                image[65:405, left:left + 200] = stripes
+            synthetic_captures["cam_a"].image = image
+
+            deadline = time.monotonic() + 8
+            while True:
+                status = manager.get_surface_status("cam_a")
+                if status["state"] != "collecting" or time.monotonic() >= deadline:
+                    break
+                time.sleep(0.05)
+
+            assert status["state"] == "candidate", status
+            assert status["reference_size"] == [640, 480]
+            assert [r["material"] for r in status["regions"]] == ["glass", "glass"]
+            frame = source.latest_frame
+            assert frame.identity.camera_id == "cam_a"
+            identity = frame.identity
+            assert (identity.source_session_id, identity.source_epoch) == source.source_token
+            assert not frame.frame.flags.writeable
+            assert manager.alert_count == 0
+        finally:
+            manager.stop_all()
+        assert manager.get_surface_status("cam_a") is None
+        assert not synthetic_captures["cam_a"].state.connected
 
     @patch("argus.capture.manager.DetectionPipeline")
     @patch("argus.person.detector.get_shared_yolo", return_value=MagicMock())
@@ -258,17 +346,20 @@ class TestCameraManagerIntegration:
         runner.run_once = run_once
         manager._pipelines["cam_a"] = pipeline
         manager._runners["cam_a"] = runner
-        manager._threads["cam_a"] = threading.current_thread()
+        camera_thread = threading.Thread(target=manager._camera_loop, args=("cam_a", runner))
+        manager._threads["cam_a"] = camera_thread
+        try:
+            camera_thread.start()
+            camera_thread.join(timeout=5)
+            assert not camera_thread.is_alive()
 
-        manager._camera_loop("cam_a", runner)
-
-        camera_events = [payload for topic, payload in events if topic == "cameras"]
-        wall_events = [payload for topic, payload in events if topic == "wall"]
-        assert [payload["connected"] for payload in camera_events] == [False, True]
-        assert len(wall_events) == 2
-        assert iterations == 3
-
-        manager.stop_all()
+            camera_events = [payload for topic, payload in events if topic == "cameras"]
+            wall_events = [payload for topic, payload in events if topic == "wall"]
+            assert [payload["connected"] for payload in camera_events] == [False, True]
+            assert len(wall_events) == 2
+            assert iterations == 3
+        finally:
+            manager.stop_all()
 
     @patch("argus.capture.manager.DetectionPipeline")
     @patch("argus.person.detector.get_shared_yolo", return_value=MagicMock())
@@ -421,7 +512,7 @@ class TestCameraManagerIntegration:
     @patch("argus.capture.manager.DetectionPipeline")
     @patch("argus.person.detector.get_shared_yolo", return_value=MagicMock())
     def test_init_failure_handled(self, mock_yolo, MockPipeline):
-        """If pipeline.initialize() fails, camera is not started."""
+        """A failed pipeline must not be reported as a running detection task."""
         mock_instance = MagicMock()
         mock_instance.initialize.return_value = False  # Simulate failure
         MockPipeline.return_value = mock_instance
@@ -429,8 +520,13 @@ class TestCameraManagerIntegration:
         cams = [_cam_config("cam_a")]
         manager = CameraManager(cams, _alert_config())
 
-        started = manager.start_all()
-        assert len(started) == 0
+        try:
+            started = manager.start_all()
+            mock_instance.initialize.assert_called_once_with()
+            assert len(started) == 0
+        finally:
+            # Preview acquisition is independent of inference initialization.
+            manager.stop_all()
 
     def test_get_status_empty(self):
         """Get status with no cameras configured returns empty list."""

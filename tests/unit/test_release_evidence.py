@@ -515,6 +515,34 @@ def test_source_builder_rejects_v2_baseline_decoder_as_release_evidence(
         )
 
 
+@pytest.mark.parametrize(("kind", "recall"), [
+    ("static_foreign", 1.01), ("projectile", 1.01), ("projectile", 0.94),
+])
+def test_source_builder_rejects_invalid_recall_by_kind(
+    tmp_path, release_baseline_factory, release_evidence_sources_factory, kind, recall,
+):
+    from argus.preprocessing.scene_profile import runtime_artifact_sha256
+
+    model = tmp_path / "model.pt"
+    model.write_bytes(b"runtime")
+    baseline = release_baseline_factory(root=tmp_path / "baseline")
+    sources = release_evidence_sources_factory(
+        root=tmp_path / "sources", model_path=model, model_version_id="model-v1",
+        registry_model_hash="registry-hash", baseline_path=baseline,
+    )
+    report_path = Path(sources["regression_report_path"])
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    report["suite"]["positive_event_recall_by_kind"][kind] = recall
+    report_path.write_text(json.dumps(report), encoding="utf-8")
+    with pytest.raises(ValueError, match=f"canonical {kind} event evidence"):
+        build_release_evidence_from_sources(
+            sources, model_version_id="model-v1", camera_id="cam_01",
+            registry_model_hash="registry-hash", registry_data_hash=registry_training_data_hash(baseline),
+            runtime_artifact_digest=runtime_artifact_sha256(model), operator_id="operator",
+            operator_approved=True, approved_at="2026-07-14T00:00:00+00:00",
+        )
+
+
 def test_source_builder_accepts_complete_hash_bound_v3_decoder_evidence(
     tmp_path,
     monkeypatch,

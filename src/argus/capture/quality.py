@@ -64,8 +64,17 @@ class CaptureStats:
             return (0.0, 0.0)
         return (min(self.brightness_values), max(self.brightness_values))
 
+    _REJECTION_ATTR_MAP = {
+        "blur": "rejected_blur",
+        "exposure": "rejected_exposure",
+        "duplicate": "rejected_duplicate",
+        "person": "rejected_person",
+        "encoder": "rejected_encoder",
+        "encoder_error": "rejected_encoder",
+    }
+
     def record_rejection(self, reason: str) -> None:
-        attr = f"rejected_{reason}"
+        attr = self._REJECTION_ATTR_MAP.get(reason, f"rejected_{reason}")
         if hasattr(self, attr):
             setattr(self, attr, getattr(self, attr) + 1)
 

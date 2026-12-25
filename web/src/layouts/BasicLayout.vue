@@ -51,7 +51,7 @@ const modelsChildren: NavChild[] = [
   { path: '/models/training', label: '训练与评估', roles: ['admin', 'engineer'] },
   { path: '/models/registry', label: '模型与发布', roles: ['admin', 'engineer'] },
   { path: '/models/comparison', label: 'A/B 对比' },
-  { path: '/models/labeling', label: '标注队列' },
+  { path: '/models/labeling', label: '标注队列', roles: ['admin', 'engineer', 'operator'] },
   { path: '/models/threshold', label: '阈值预览' },
 ]
 
@@ -67,7 +67,7 @@ const systemChildren: NavChild[] = [
   { path: '/system/imaging', label: '多模态成像' },
   { path: '/system/cross-camera', label: '跨相机' },
   { path: '/system/users', label: '用户管理', roles: ['admin'] },
-  { path: '/system/regions', label: '区域管理' },
+  { path: '/system/regions', label: '区域管理', roles: ['admin'] },
 ]
 
 // Visibility helpers: when the user isn't loaded yet we keep entries hidden
@@ -253,8 +253,10 @@ function handleKeyDown(e: KeyboardEvent) {
     handleCompactNavigationKeydown(e)
     return
   }
-  const tag = (e.target as HTMLElement)?.tagName
-  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return
+  if (e.ctrlKey || e.metaKey || e.altKey) return
+  const target = e.target as HTMLElement | null
+  const tag = target?.tagName
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target?.isContentEditable) return
 
   if (e.key === '?') {
     shortcutHelpVisible.value = !shortcutHelpVisible.value

@@ -146,10 +146,13 @@ def test_manifest_required_calibration_never_degrades_to_loaded_uncalibrated(tmp
 
 
 @pytest.mark.parametrize("with_warmup", [False, True])
-def test_reload_rejects_bad_candidate_calibration_without_touching_old_runtime(tmp_path, monkeypatch, with_warmup):
+@pytest.mark.parametrize("contents", ["{}", '{"sorted_scores":[1,1]}', '{"sorted_scores":[0.2,1]}'])
+def test_reload_rejects_bad_candidate_calibration_without_touching_old_runtime(
+    tmp_path, monkeypatch, with_warmup, contents,
+):
     _packager, package, _run = _portable_package(tmp_path)
     candidate_path = package / "runtime/weights/torch/model.pt"
-    (candidate_path.parent / "calibration.json").write_text("{}", encoding="utf-8")
+    (candidate_path.parent / "calibration.json").write_text(contents, encoding="utf-8")
     detector = AnomalibDetector(model_path=tmp_path / "old-model.pt")
     old_engine = object()
     detector._engine = old_engine

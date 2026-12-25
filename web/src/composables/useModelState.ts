@@ -2,6 +2,7 @@ import { ref, computed } from 'vue'
 import { message } from 'ant-design-vue'
 import { getCameras, getTasks, dismissTask } from '../api'
 import { useWebSocket } from './useWebSocket'
+import { useOptionalAuthStore } from '../stores/useAuthStore'
 import type { CameraSummary, TaskInfo } from '../types/api'
 import { extractErrorMessage } from '../utils/error'
 
@@ -101,9 +102,15 @@ export const TRIGGER_LABELS: Record<string, string> = {
 
 type TaskWsPayload = TaskInfo | { tasks: TaskInfo[] }
 
+export interface UseModelStateOptions {
+  trackTasks?: boolean
+}
+
 // ── Shared state composable ──
 
-export function useModelState() {
+export function useModelState(options: UseModelStateOptions = {}) {
+  const auth = useOptionalAuthStore()
+  const canManageTasks = computed(() => Boolean(auth?.hasRole(['admin', 'engineer'])))
   const cameras = ref<CameraSummary[]>([])
   const tasks = ref<TaskInfo[]>([])
   const camerasLoading = ref(true)
@@ -123,20 +130,23 @@ export function useModelState() {
     tasks.value = [task, ...tasks.value]
   }
 
-  useWebSocket<TaskWsPayload>({
-    topics: ['tasks'],
-    onMessage: (_topic, data) => {
-      if ('tasks' in data && Array.isArray(data.tasks)) {
-        tasks.value = data.tasks
-        return
-      }
-      if ('task_id' in data && data.task_id) {
-        upsertTaskUpdate(data)
-      }
-    },
-    fallbackPoll: loadTasks,
-    fallbackInterval: 5000,
-  })
+  if (options.trackTasks && canManageTasks.value) {
+    useWebSocket<TaskWsPayload>({
+      topics: ['tasks'],
+      onMessage: (_topic, data) => {
+        if (!canManageTasks.value) return
+        if ('tasks' in data && Array.isArray(data.tasks)) {
+          tasks.value = data.tasks
+          return
+        }
+        if ('task_id' in data && data.task_id) {
+          upsertTaskUpdate(data)
+        }
+      },
+      fallbackPoll: loadTasks,
+      fallbackInterval: 5000,
+    })
+  }
 
   async function loadCameras() {
     camerasLoading.value = true
@@ -156,6 +166,13 @@ export function useModelState() {
   }
 
   async function loadTasks() {
+    if (!canManageTasks.value) {
+      tasks.value = []
+      tasksError.value = ''
+      tasksLoaded.value = true
+      tasksLoading.value = false
+      return false
+    }
     tasksLoading.value = true
     tasksError.value = ''
     try {
@@ -173,6 +190,7 @@ export function useModelState() {
   }
 
   async function handleDismissTask(taskId: string) {
+    if (!canManageTasks.value) return
     try {
       await dismissTask(taskId)
       loadTasks()

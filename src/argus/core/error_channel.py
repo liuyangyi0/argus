@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import threading
 from datetime import datetime, timezone
 from typing import Any, Callable
 
@@ -33,24 +34,30 @@ class ErrorChannel:
         - publisher 失败永不上抛(用 try/except 兜)
         - 缓冲上限 200 条,溢出丢最旧
         - 不做去重 / 不做节流(由前端 store 决定如何展示)
+        - 线程安全: 通过内部锁保护 _publisher 与 _buffer,避免 flush 期间丢失并发事件
     """
 
     _BUFFER_LIMIT = 200
 
     def __init__(self) -> None:
+        self._lock = threading.Lock()
         self._publisher: Callable[[str, dict], None] | None = None
         self._buffer: list[dict[str, Any]] = []
 
-    def set_publisher(self, publisher: Callable[[str, dict], None]) -> None:
+    def set_publisher(self, publisher: Callable[[str, dict], None] | None) -> None:
         """注入 ws_manager.broadcast(topic, payload) 类似的可调用对象。
 
         注入后立即 flush 启动期累积的事件。重复注入会替换旧 publisher。
         """
-        self._publisher = publisher
-        if self._buffer:
-            for evt in self._buffer:
-                self._safe_publish(evt)
-            self._buffer.clear()
+        with self._lock:
+            self._publisher = publisher
+            if publisher is not None and self._buffer:
+                pending = list(self._buffer)
+                self._buffer.clear()
+            else:
+                pending = []
+        for evt in pending:
+            self._safe_publish(evt, publisher)
 
     def emit(
         self,
@@ -78,17 +85,26 @@ class ErrorChannel:
             "context": context or {},
             "timestamp": datetime.now(timezone.utc).isoformat(),
         }
-        if self._publisher is None:
-            if len(self._buffer) >= self._BUFFER_LIMIT:
-                # 溢出丢最旧:保留最新的事件,因为运维更关心当下发生了什么。
-                self._buffer.pop(0)
-            self._buffer.append(evt)
-            return
-        self._safe_publish(evt)
+        with self._lock:
+            publisher = self._publisher
+            if publisher is None:
+                if len(self._buffer) >= self._BUFFER_LIMIT:
+                    # 溢出丢最旧:保留最新的事件,因为运维更关心当下发生了什么。
+                    self._buffer.pop(0)
+                self._buffer.append(evt)
+                return
+        self._safe_publish(evt, publisher)
 
-    def _safe_publish(self, evt: dict[str, Any]) -> None:
+    def _safe_publish(
+        self,
+        evt: dict[str, Any],
+        publisher: Callable[[str, dict], None] | None = None,
+    ) -> None:
+        target = publisher if publisher is not None else self._publisher
+        if target is None:
+            return
         try:
-            self._publisher("system_errors", evt)
+            target("system_errors", evt)
         except Exception as e:
             # 不能再调 logger.error(可能形成"广播错误失败"的死循环),用 debug 即可
             logger.debug(

@@ -51,7 +51,9 @@ baseline v3 严格解码、独立 source/session、精确模型/profile/artifact
 - 有效告警必须满足 category / detection_type 与目标类型一致，并带有可追溯证据：时间、camera_id、bbox 或区域、score、evidence_summary、Replay 片段或关键帧。
 - 现场人工确认与离线评估冲突时，以保存的原始视频、标注文件和告警记录复核，不以口头判断覆盖数据。
 
-`scripts/evaluate_video.py` 输出帧级 FP/FN；正式汇总使用 `scripts/run_regression_suite.py` 把连续 FP 帧按上述 60 秒规则聚合为误报事件，再换算 FP/小时。
+`scripts/evaluate_video.py` 输出帧级 FP/FN。完整回放的 `scripts/run_regression_suite.py` 依次按摄像头、区域、告警类型和事件标识分组，在组内应用 60 秒规则。优先使用 `incident_key`，同一外观事件的 anomaly 与 hybrid 可共享事件标识。缺少该标识时用明确的单一轨迹 ID，再缺失时将不同告警 ID 分开。只有候选、没有告警的帧不增加告警数。
+
+同时检查原始误报告警数、误判采样帧占比和最长事件跨度。旧检测器的 `legacy_gap` 分组只作时间估计。新增[位置与快速位移复核](runbooks/detection-review.md)单独列出位置错误、标注缺失和不可比较的帧，不改变已有的正式时间窗计分。
 
 ## 4. 物理边界
 

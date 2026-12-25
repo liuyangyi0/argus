@@ -144,7 +144,7 @@ class TestAlertGrader:
         )
         grader = AlertGrader(config)
 
-        # First alert
+        # First alert (LOW severity: 0.8 in [0.7, 0.85))
         alert1 = grader.evaluate(
             camera_id="cam1",
             zone_id="z1",
@@ -154,15 +154,27 @@ class TestAlertGrader:
         )
         assert alert1 is not None
 
-        # Second alert for same zone — should be suppressed
+        # Second alert for same zone at same severity — should be suppressed
         alert2 = grader.evaluate(
             camera_id="cam1",
             zone_id="z1",
             zone_priority=ZonePriority.STANDARD,
-            anomaly_score=0.9,
+            anomaly_score=0.82,
             frame_number=2,
         )
         assert alert2 is None
+
+        # Severity escalation (LOW -> MEDIUM) bypasses cooldown and reuses event_group_id
+        alert3 = grader.evaluate(
+            camera_id="cam1",
+            zone_id="z1",
+            zone_priority=ZonePriority.STANDARD,
+            anomaly_score=0.9,
+            frame_number=3,
+        )
+        assert alert3 is not None
+        assert alert3.severity == AlertSeverity.MEDIUM
+        assert alert3.event_group_id == alert1.event_group_id
 
     def test_same_zone_detection_types_do_not_share_temporal_evidence(self):
         config = make_config(
@@ -314,15 +326,25 @@ class TestAlertGrader:
                 anomaly_score=0.9,
                 frame_number=2,
                 detection_type="projectile",
-                detected_objects=[{"bbox": [100, 100, 200, 200]}],
+                detected_objects=[{"bbox": [260, 100, 360, 200]}],
                 incident_key="track-b",
+            )
+            flickering_duplicate = grader.evaluate(
+                camera_id="cam1",
+                zone_id="z1",
+                zone_priority=ZonePriority.STANDARD,
+                anomaly_score=0.9,
+                frame_number=3,
+                detection_type="projectile",
+                detected_objects=[{"bbox": [100, 100, 200, 200]}],
+                incident_key="track-flicker",
             )
             repeated_first = grader.evaluate(
                 camera_id="cam1",
                 zone_id="z1",
                 zone_priority=ZonePriority.STANDARD,
                 anomaly_score=0.9,
-                frame_number=3,
+                frame_number=4,
                 detection_type="projectile",
                 detected_objects=[{"bbox": [500, 500, 600, 600]}],
                 incident_key="track-a",
@@ -330,6 +352,7 @@ class TestAlertGrader:
 
         assert first is not None
         assert second is not None
+        assert flickering_duplicate is None
         assert repeated_first is None
 
     def test_water_only_frame_decays_unobserved_plume_and_anomaly(self):
@@ -736,7 +759,7 @@ class TestAlertGrader:
                     anomaly_score=0.9,
                     frame_number=1,
                     detection_type=detection_type,
-                    detected_objects=[{"bbox": [100, 100, 200, 200]}],
+                    detected_objects=[{"bbox": [350, 350, 450, 450]}],
                 )
 
             assert first is not None, detection_type

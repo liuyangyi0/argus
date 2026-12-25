@@ -10,6 +10,7 @@ micro-vibration common in industrial facility environments (pumps, turbines).
 
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass
 
 import cv2
@@ -45,11 +46,13 @@ class MOG2PreFilter:
         learning_rate: float = -1,  # -1 = auto
         denoise: bool = True,
         enable_stabilization: bool = True,
+        ref_update_interval_s: float = 60.0,
     ):
         self.change_pct_threshold = change_pct_threshold
         self.learning_rate = learning_rate
         self.denoise = denoise
         self.enable_stabilization = enable_stabilization
+        self._ref_update_interval_s = max(float(ref_update_interval_s), 1e-6)
 
         # Use CUDA MOG2 when available (requires OpenCV compiled with CUDA)
         self._use_cuda_mog2 = False
@@ -81,6 +84,8 @@ class MOG2PreFilter:
             self._cuda_stream = cv2.cuda.Stream()
 
         # Phase correlation stabilization state
+        self._ref_gray: np.ndarray | None = None
+        self._ref_timestamp: float = 0.0
         self._prev_gray: np.ndarray | None = None
         self._hanning: np.ndarray | None = None
 
@@ -90,14 +95,21 @@ class MOG2PreFilter:
     _ALIGN_WIDTH = 320
 
     def _align_frame(
-        self, frame: np.ndarray, gray_frame: np.ndarray | None = None,
+        self,
+        frame: np.ndarray,
+        gray_frame: np.ndarray | None = None,
+        *,
+        now: float | None = None,
     ) -> np.ndarray:
         """Compensate camera micro-vibration using phase correlation.
 
-        Computes sub-pixel translation between consecutive frames in the
-        frequency domain (FFT).  The correlation is performed on a
-        downscaled copy to keep latency under 3ms even at high resolution;
-        the resulting shift is scaled back to original coordinates.
+        Computes sub-pixel translation against a periodically refreshed
+        reference frame in the frequency domain (FFT). Measuring against a
+        fixed reference (rather than unaligned ``t-1``) prevents vibration
+        return-to-rest frames from being warped in the opposite direction.
+        The correlation is performed on a downscaled copy to keep latency
+        under 3ms even at high resolution; the resulting shift is scaled
+        back to original coordinates with odd-DFT-size bias correction.
 
         Only compensates small shifts (<5px) that indicate vibration,
         not genuine scene motion.
@@ -111,7 +123,7 @@ class MOG2PreFilter:
         # Resize BEFORE cvtColor — processes 16x fewer pixels for gray conversion
         if w > self._ALIGN_WIDTH:
             scale = self._ALIGN_WIDTH / w
-            small_h = int(h * scale)
+            small_h = max(1, int(h * scale))
             if gray_frame is not None:
                 small_gray = cv2.resize(gray_frame, (self._ALIGN_WIDTH, small_h),
                                         interpolation=cv2.INTER_AREA)
@@ -121,7 +133,6 @@ class MOG2PreFilter:
                                    interpolation=cv2.INTER_AREA)
                 gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY).astype(np.float32)
         else:
-            scale = 1.0
             if gray_frame is not None:
                 gray = gray_frame.astype(np.float32)
             else:
@@ -132,23 +143,34 @@ class MOG2PreFilter:
                 (gray.shape[1], gray.shape[0]), cv2.CV_32F,
             )
 
-        if self._prev_gray is None:
+        t = time.monotonic() if now is None else float(now)
+        ref_stale = (
+            self._ref_gray is not None
+            and (t - self._ref_timestamp) >= self._ref_update_interval_s
+        )
+        if self._ref_gray is None or self._ref_gray.shape != gray.shape or ref_stale:
+            self._ref_gray = gray
+            self._ref_timestamp = t
             self._prev_gray = gray
             return frame
 
-        (dx, dy), _response = cv2.phaseCorrelate(
-            self._prev_gray, gray, self._hanning,
+        # OpenCV can apply the window in place. Pass copies so both the
+        # retained reference and the cached unwindowed gray stay untouched.
+        (dx_small, dy_small), _response = cv2.phaseCorrelate(
+            self._ref_gray.copy(), gray.copy(), self._hanning,
         )
 
         self._prev_gray = gray
 
-        if not (np.isfinite(dx) and np.isfinite(dy)):
-            self._prev_gray = None
+        if not (np.isfinite(dx_small) and np.isfinite(dy_small)):
             return frame
 
-        # Scale shift back to original resolution
-        dx /= scale
-        dy /= scale
+        # phaseCorrelate measures from N/2, but fftShift puts zero lag at
+        # floor(N/2). Compensate for odd optimal DFT dimensions before scaling
+        # back to original resolution (matches preprocessing/alignment.py).
+        sh, sw = gray.shape
+        dx = (float(dx_small) - 0.5 * (cv2.getOptimalDFTSize(sw) % 2)) * (w / sw)
+        dy = (float(dy_small) - 0.5 * (cv2.getOptimalDFTSize(sh) % 2)) * (h / sh)
 
         if abs(dx) < 5.0 and abs(dy) < 5.0 and (abs(dx) > 0.3 or abs(dy) > 0.3):
             M = np.float64([[1, 0, -dx], [0, 1, -dy]])
@@ -264,3 +286,7 @@ class MOG2PreFilter:
             self._subtractor = cv2.createBackgroundSubtractorMOG2(
                 history=h, varThreshold=vt, detectShadows=ds,
             )
+        self._ref_gray = None
+        self._ref_timestamp = 0.0
+        self._prev_gray = None
+        self._hanning = None

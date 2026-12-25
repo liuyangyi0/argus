@@ -329,6 +329,7 @@ export interface CandidateEvidenceEvent {
 export interface AlertSummary {
   alert_id: string
   timestamp: string
+  created_at?: string | null
   camera_id: string
   zone_id: string
   severity: 'low' | 'medium' | 'high' | 'info'
@@ -342,6 +343,7 @@ export interface AlertSummary {
   false_positive: boolean
   has_recording: boolean
   replay_ready?: boolean
+  replay_frame_count?: number | null
   recording_status: string | null
   recording_unavailable_reason?: string | null
   workflow_status: string

@@ -518,14 +518,24 @@ export function useCanvasCompositor(options: CompositorOptions) {
     typeof HTMLVideoElement !== 'undefined' &&
     'requestVideoFrameCallback' in HTMLVideoElement.prototype
 
+  function cancelRVFC(): void {
+    const currentVideo = videoEl.value
+    if (vfcId && currentVideo && supportsVideoFrameCallbacks(currentVideo)) {
+      currentVideo.cancelVideoFrameCallback(vfcId)
+    }
+    vfcId = 0
+  }
+
   function startRVFC(): void {
     const vid = videoEl.value
     if (!vid || !hasRVFC || !supportsVideoFrameCallbacks(vid)) return
+    cancelRVFC()
 
     function onVideoFrame(
       _now: DOMHighResTimeStamp,
       meta: { mediaTime: number },
     ): void {
+      vfcId = 0
       if (!running) return
       const frameIndex = Math.min(
         Math.floor(meta.mediaTime * fps.value),
@@ -542,6 +552,10 @@ export function useCanvasCompositor(options: CompositorOptions) {
   }
 
   function startRAF(): void {
+    if (rafId) {
+      cancelAnimationFrame(rafId)
+      rafId = 0
+    }
     function onAnimationFrame(): void {
       if (!running) return
       const vid = videoEl.value
@@ -578,11 +592,7 @@ export function useCanvasCompositor(options: CompositorOptions) {
       cancelAnimationFrame(rafId)
       rafId = 0
     }
-    const currentVideo = videoEl.value
-    if (vfcId && currentVideo && supportsVideoFrameCallbacks(currentVideo)) {
-      currentVideo.cancelVideoFrameCallback(vfcId)
-      vfcId = 0
-    }
+    cancelRVFC()
   }
 
   function renderOnce(): void {

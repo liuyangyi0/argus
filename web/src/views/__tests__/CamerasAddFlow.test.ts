@@ -6,9 +6,11 @@ import Cameras from '../Cameras.vue'
 import { useAuthStore } from '../../stores/useAuthStore'
 import {
   addCamera,
+  getCameraConfig,
   getCameras,
   getRegions,
   getUsbDevices,
+  updateCamera,
 } from '../../api'
 import {
   testCameraConnection,
@@ -183,6 +185,8 @@ describe('Cameras page add camera flow', () => {
     useAuthStore().currentUser = { username: 'engineer', role: 'engineer' }
     routerPush.mockReset()
     vi.mocked(addCamera).mockReset()
+    vi.mocked(updateCamera).mockReset()
+    vi.mocked(getCameraConfig).mockReset()
     vi.mocked(getCameras).mockReset()
     vi.mocked(getRegions).mockReset()
     vi.mocked(getUsbDevices).mockReset()
@@ -502,5 +506,130 @@ describe('Cameras page add camera flow', () => {
     expect(wrapper.text()).not.toContain('数据加载失败')
     expect(wrapper.text()).not.toContain('刷新失败，当前显示上次成功获取的数据')
     expect(wrapper.text()).not.toContain('尚未配置摄像头')
+  })
+
+  it('switches to edit mode after addCamera succeeds so a post-probe retry updates instead of causing 409', async () => {
+    vi.mocked(addCamera).mockResolvedValue({ camera_id: 'retry_cam' } as any)
+    vi.mocked(updateCamera).mockResolvedValue({ message: 'updated' } as any)
+    vi.mocked(testCameraConnection)
+      .mockResolvedValueOnce({ ok: false, error: 'unreachable' } as any)
+      .mockResolvedValueOnce({ ok: true } as any)
+
+    const wrapper = mount(Cameras, {
+      global: {
+        plugins: [pinia],
+        stubs: {
+          ConnectionTestResult: true,
+          HealthBadge: true,
+          ModeBadge: true,
+        },
+      },
+    })
+    await flushPromises()
+
+    await wrapper.findAll('button').find(b => b.text().includes('新增摄像头'))!.trigger('click')
+    await flushPromises()
+    const inputs = wrapper.findAll('input.ant-input')
+    await inputs[0]!.setValue('retry_cam')
+    await inputs[1]!.setValue('Retry camera')
+    await inputs[2]!.setValue('rtsp://bad-url')
+
+    // First submit adds camera, probe fails -> modal stays open in edit mode
+    await wrapper.get('[data-test="modal-ok"]').trigger('click')
+    await flushPromises()
+    expect(addCamera).toHaveBeenCalledTimes(1)
+    expect(wrapper.find('.ant-modal').exists()).toBe(true)
+
+    // User fixes source and clicks OK -> calls updateCamera instead of duplicate addCamera
+    await wrapper.findAll('input.ant-input')[2]!.setValue('rtsp://good-url')
+    await wrapper.get('[data-test="modal-ok"]').trigger('click')
+    await flushPromises()
+    expect(addCamera).toHaveBeenCalledTimes(1)
+    expect(updateCamera).toHaveBeenCalledTimes(1)
+    expect(updateCamera).toHaveBeenCalledWith('retry_cam', expect.any(FormData))
+    expect(wrapper.find('.ant-modal').exists()).toBe(false)
+  })
+
+  it('passes camera_id on edit draft probe for redacted RTSP URLs and shows masked credential hint', async () => {
+    vi.mocked(getCameras).mockResolvedValue({
+      cameras: [{ camera_id: 'rtsp_cam', name: 'Gate', connected: true, health: {}, stats: {} }],
+    } as any)
+    vi.mocked(getCameraConfig).mockResolvedValue({
+      camera_id: 'rtsp_cam',
+      name: 'Gate',
+      region_id: null,
+      source: 'rtsp://***:***@192.0.2.10:554/stream',
+      protocol: 'rtsp',
+      fps_target: 15,
+      resolution: [1920, 1080],
+    })
+    vi.mocked(testCameraConnectionDraft).mockResolvedValue({ ok: true } as any)
+
+    const wrapper = mount(Cameras, {
+      global: {
+        plugins: [pinia],
+        stubs: { ConnectionTestResult: true, HealthBadge: true, ModeBadge: true },
+      },
+    })
+    await flushPromises()
+
+    await wrapper.get('button[aria-label="编辑摄像头 Gate"]').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.find('[data-test="rtsp-redacted-hint"]').exists()).toBe(true)
+    await wrapper.findAll('button').find(b => b.text().includes('测试连接'))!.trigger('click')
+    await flushPromises()
+
+    expect(testCameraConnectionDraft).toHaveBeenCalledWith({
+      source: 'rtsp://***:***@192.0.2.10:554/stream',
+      protocol: 'rtsp',
+      camera_id: 'rtsp_cam',
+    })
+    wrapper.unmount()
+  })
+
+  it('renders gige_capture_script read-only and omits it from HTTP create/update payloads', async () => {
+    vi.mocked(getCameras).mockResolvedValue({
+      cameras: [{ camera_id: 'gige_cam', name: 'GigE', connected: false, health: {}, stats: {} }],
+    } as any)
+    vi.mocked(getCameraConfig).mockResolvedValue({
+      camera_id: 'gige_cam',
+      name: 'GigE',
+      region_id: null,
+      source: '192.0.2.50',
+      protocol: 'gige',
+      fps_target: 30,
+      resolution: [1920, 1080],
+      gige_exposure: 1000,
+      gige_gain: 2,
+      gige_pixel_format: 'Mono8',
+      gige_capture_script: '/opt/argus/gige.sh',
+    })
+    vi.mocked(updateCamera).mockResolvedValue({ message: 'updated' } as any)
+    vi.mocked(testCameraConnection).mockResolvedValue({ ok: true } as any)
+
+    const wrapper = mount(Cameras, {
+      global: {
+        plugins: [pinia],
+        stubs: { ConnectionTestResult: true, HealthBadge: true, ModeBadge: true },
+      },
+    })
+    await flushPromises()
+
+    await wrapper.get('button[aria-label="编辑摄像头 GigE"]').trigger('click')
+    await flushPromises()
+
+    const scriptInput = wrapper.get('[data-test="gige-capture-script"]')
+    expect(scriptInput.attributes('disabled')).toBeDefined()
+    expect((scriptInput.element as HTMLInputElement).value).toBe('/opt/argus/gige.sh')
+
+    await wrapper.get('[data-test="modal-ok"]').trigger('click')
+    await flushPromises()
+
+    expect(updateCamera).toHaveBeenCalledTimes(1)
+    const submitted = formEntries(vi.mocked(updateCamera).mock.calls[0][1] as FormData)
+    expect(submitted).not.toHaveProperty('gige_capture_script')
+    expect(submitted.protocol).toBe('gige')
+    wrapper.unmount()
   })
 })

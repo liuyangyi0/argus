@@ -9,11 +9,17 @@ that could cause outages in a industrial environment.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 import structlog
 
 logger = structlog.get_logger()
+
+
+def _is_real_number(value: object) -> bool:
+    """Return True for int/float values, explicitly rejecting booleans."""
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
 @dataclass
@@ -37,14 +43,18 @@ def validate_anomaly_result(result: object) -> list[ContractViolation]:
     score = getattr(result, "anomaly_score", None)
     if score is None:
         violations.append(ContractViolation("anomaly_score", "missing"))
-    elif not isinstance(score, (int, float)):
+    elif not _is_real_number(score):
         violations.append(ContractViolation("anomaly_score", f"not numeric: {type(score)}", score))
     else:
-        import math
-        if math.isnan(score) or math.isinf(score):
-            violations.append(ContractViolation("anomaly_score", "NaN or Inf", score))
-        elif score < 0.0 or score > 1.0:
-            violations.append(ContractViolation("anomaly_score", "out of range [0, 1]", score))
+        try:
+            score_f = float(score)
+        except (TypeError, ValueError, OverflowError):
+            violations.append(ContractViolation("anomaly_score", f"not numeric: {type(score)}", score))
+        else:
+            if not math.isfinite(score_f):
+                violations.append(ContractViolation("anomaly_score", "NaN or Inf", score))
+            elif score_f < 0.0 or score_f > 1.0:
+                violations.append(ContractViolation("anomaly_score", "out of range [0, 1]", score))
 
     anomaly_map = getattr(result, "anomaly_map", None)
     if anomaly_map is not None:
@@ -81,8 +91,19 @@ def validate_alert(alert: object) -> list[ContractViolation]:
             violations.append(ContractViolation(field_name, "missing or empty"))
 
     score = getattr(alert, "anomaly_score", None)
-    if score is not None and score <= 0:
-        violations.append(ContractViolation("anomaly_score", "must be > 0", score))
+    if score is not None:
+        if not _is_real_number(score):
+            violations.append(ContractViolation("anomaly_score", f"not numeric: {type(score)}", score))
+        else:
+            try:
+                score_f = float(score)
+            except (TypeError, ValueError, OverflowError):
+                violations.append(ContractViolation("anomaly_score", f"not numeric: {type(score)}", score))
+            else:
+                if not math.isfinite(score_f):
+                    violations.append(ContractViolation("anomaly_score", "NaN or Inf", score))
+                elif score_f <= 0:
+                    violations.append(ContractViolation("anomaly_score", "must be > 0", score))
 
     severity = getattr(alert, "severity", None)
     if severity is not None:
@@ -148,12 +169,33 @@ def validate_inference_record(record: object) -> list[ContractViolation]:
 
     score = getattr(record, "anomaly_score", None)
     if score is not None:
-        if not isinstance(score, (int, float)) or score < 0.0 or score > 1.0:
-            violations.append(ContractViolation("anomaly_score", "out of [0, 1]", score))
+        if not _is_real_number(score):
+            violations.append(ContractViolation("anomaly_score", f"not numeric: {type(score)}", score))
+        else:
+            try:
+                score_f = float(score)
+            except (TypeError, ValueError, OverflowError):
+                violations.append(ContractViolation("anomaly_score", f"not numeric: {type(score)}", score))
+            else:
+                if not math.isfinite(score_f):
+                    violations.append(ContractViolation("anomaly_score", "NaN or Inf", score))
+                elif score_f < 0.0 or score_f > 1.0:
+                    violations.append(ContractViolation("anomaly_score", "out of [0, 1]", score))
 
     ts = getattr(record, "timestamp", None)
-    if ts is not None and ts <= 0:
-        violations.append(ContractViolation("timestamp", "must be > 0", ts))
+    if ts is not None:
+        if not _is_real_number(ts):
+            violations.append(ContractViolation("timestamp", f"not numeric: {type(ts)}", ts))
+        else:
+            try:
+                ts_f = float(ts)
+            except (TypeError, ValueError, OverflowError):
+                violations.append(ContractViolation("timestamp", f"not numeric: {type(ts)}", ts))
+            else:
+                if not math.isfinite(ts_f):
+                    violations.append(ContractViolation("timestamp", "NaN or Inf", ts))
+                elif ts_f <= 0:
+                    violations.append(ContractViolation("timestamp", "must be > 0", ts))
 
     _log_violations("inference_record", violations)
     return violations

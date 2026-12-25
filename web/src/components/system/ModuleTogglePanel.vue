@@ -1,9 +1,13 @@
 <script setup lang="ts">
-import { ref, onMounted } from 'vue'
+import { computed, ref, onMounted } from 'vue'
 import { message } from 'ant-design-vue'
 import { getModuleStates, toggleModule as updateModuleToggle } from '../../api'
+import { useAuthStore } from '../../stores/useAuthStore'
 import { extractErrorMessage } from '../../utils/error'
 import { notifyModuleToggleResult, type ModuleToggleFeedback } from '../../utils/moduleToggleFeedback'
+
+const auth = useAuthStore()
+const canManage = computed(() => auth.hasRole(['admin', 'engineer']))
 
 interface ModuleToggle {
   key: string
@@ -90,7 +94,7 @@ async function loadConfig() {
 }
 
 async function toggleModule(mod: ModuleToggle, checked: boolean) {
-  if (loading.value || loadingConfig.value || !mod.available) return
+  if (!canManage.value || loading.value || loadingConfig.value || !mod.available) return
   loading.value = true
   try {
     const result = await updateModuleToggle(mod.key, checked)
@@ -126,7 +130,7 @@ onMounted(loadConfig)
         <a-switch
           :checked="mod.enabled"
           :loading="loading"
-          :disabled="loadingConfig || !mod.available"
+          :disabled="!canManage || loadingConfig || !mod.available"
           :aria-label="`${mod.label}配置开关`"
           @change="(checked: boolean) => toggleModule(mod, checked)"
         />

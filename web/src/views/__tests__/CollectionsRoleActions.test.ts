@@ -142,6 +142,24 @@ describe('CollectionsView role-gated actions', () => {
     })
   })
 
+  it('encodes Chinese session labels safely with UTF-8 base64 when deep-linking to training', async () => {
+    vi.mocked(getBaselineCollections).mockResolvedValue({
+      collections: [collection({ session_label: '白班基线采集' })],
+    } as any)
+    const wrapper = mountCollections('engineer')
+    await flushPromises()
+
+    const trainButton = wrapper.findAll('button').find(button => button.text().includes('用这批训练'))
+    expect(trainButton).toBeTruthy()
+    await trainButton!.trigger('click')
+
+    expect(routerPush).toHaveBeenCalledOnce()
+    const encoded = routerPush.mock.calls[0]![0].query.preselect as string
+    const bytes = Uint8Array.from(atob(encoded), c => c.charCodeAt(0))
+    const decoded = JSON.parse(new TextDecoder().decode(bytes))
+    expect(decoded.items[0].session_label).toBe('白班基线采集')
+  })
+
   it('hides baseline mutation and training actions from operators', async () => {
     const wrapper = mountCollections('operator')
     await flushPromises()

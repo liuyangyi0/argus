@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import inspect
 import ipaddress
 import logging
 import signal
@@ -131,6 +132,147 @@ def _should_continue_main_loop(
     return running and (manager.is_running or _dashboard_thread_alive(dashboard_thread))
 
 
+def _wire_dashboard_publishers(app: object | None, manager: CameraManager) -> None:
+    """Wire degradation and error-channel WS publishers before cameras start.
+
+    Because ``CameraManager.set_degradation_publisher()`` persists the
+    publisher, wiring it before ``start_all()`` ensures startup model-load
+    degradations and future camera restarts all emit to the dashboard banner.
+    """
+    if app is None:
+        return
+    ws_mgr = getattr(app.state, "ws_manager", None)
+    if ws_mgr is None:
+        return
+
+    from argus.dashboard.degradation_bridge import publish_pipeline_degradation
+
+    degradation_manager = getattr(app.state, "degradation_manager", None)
+
+    def _publish_pipeline_degradation(topic: str, payload: dict) -> None:
+        publish_pipeline_degradation(
+            ws_mgr,
+            degradation_manager,
+            topic,
+            payload,
+        )
+
+    failures = manager.set_degradation_publisher(_publish_pipeline_degradation)
+    for cam_id, error in failures.items():
+        logger.warning(
+            "main.degradation_publisher_wire_failed",
+            camera_id=cam_id,
+            error=error,
+        )
+
+    try:
+        from argus.core.error_channel import get_error_channel
+
+        get_error_channel().set_publisher(ws_mgr.broadcast)
+    except Exception as exc:
+        logger.warning(
+            "main.error_channel_wire_failed",
+            error=str(exc),
+        )
+
+
+def _shutdown_subsystems(
+    *,
+    app=None,
+    dashboard_server=None,
+    dashboard_thread=None,
+    scheduler=None,
+    manager=None,
+    go2rtc=None,
+    recording_manager=None,
+    retention_manager=None,
+    record_store=None,
+    inference_buffer=None,
+    dispatcher=None,
+    db=None,
+    compute_ownership=None,
+    startup_compute_owner=None,
+) -> bool:
+    """Clean up runtime subsystems in dependency-safe order.
+
+    Stops ``manager.stop_all()`` BEFORE closing ``go2rtc`` so live pipelines do
+    not storm reconnects while tearing down, closes ``go2rtc`` even under
+    ``--no-dashboard`` (when ``app`` is ``None``), and flushes/stops all
+    background workers before closing the database.
+    """
+    dashboard_clean = _stop_dashboard_training(app, dashboard_server, dashboard_thread)
+    if not dashboard_clean:
+        logger.error("shutdown.dashboard_cleanup_unconfirmed")
+
+    if scheduler is not None:
+        try:
+            scheduler.stop()
+        except Exception:
+            logger.debug("shutdown.scheduler_stop_failed", exc_info=True)
+
+    if manager is not None:
+        try:
+            manager.stop_all()
+        except Exception:
+            logger.error("shutdown.manager_stop_failed", exc_info=True)
+
+    # Stop go2rtc AFTER cameras stop reading from it, including --no-dashboard.
+    go2rtc_target = (
+        getattr(app.state, "go2rtc", None) if app is not None else None
+    ) or go2rtc
+    if go2rtc_target is not None:
+        try:
+            go2rtc_target.close()
+        except Exception:
+            logger.debug("shutdown.go2rtc_close_failed", exc_info=True)
+
+    if manager is not None:
+        if dashboard_clean and not manager.close_compute_ownership():
+            logger.info("shutdown.compute_ownership_retained")
+    if (
+        compute_ownership is not None
+        and startup_compute_owner is not None
+        and (manager is None or getattr(manager, "_compute_ownership", None) is None)
+    ):
+        try:
+            compute_ownership.release(startup_compute_owner)
+        except Exception:
+            logger.debug("shutdown.compute_ownership_release_failed", exc_info=True)
+
+    # Stop continuous recording AFTER cameras (no more frames to push)
+    if recording_manager is not None:
+        try:
+            recording_manager.stop_all()
+        except Exception:
+            logger.debug("shutdown.recording_manager_stop_failed", exc_info=True)
+    if retention_manager is not None:
+        try:
+            retention_manager.stop()
+        except Exception:
+            logger.debug("shutdown.retention_manager_stop_failed", exc_info=True)
+    if record_store is not None:
+        try:
+            record_store.stop()
+        except Exception:
+            logger.debug("shutdown.record_store_stop_failed", exc_info=True)
+    if inference_buffer is not None:
+        try:
+            inference_buffer.stop()  # flush remaining records before DB close
+        except Exception:
+            logger.debug("shutdown.inference_buffer_stop_failed", exc_info=True)
+    if dispatcher is not None:
+        try:
+            dispatcher.close()
+        except Exception:
+            logger.debug("shutdown.dispatcher_close_failed", exc_info=True)
+    if db is not None and dashboard_clean:
+        try:
+            db.close()
+        except Exception:
+            logger.debug("shutdown.db_close_failed", exc_info=True)
+    return dashboard_clean
+
+
 def _apply_dev_video_source(config, cameras, video_path: Path, motion: str = "settle"):
     """Switch selected cameras to a deterministic local file source."""
 
@@ -237,13 +379,16 @@ def main():
     # Configure structured logging with file rotation
     log_level = logging.DEBUG if args.verbose else logging.INFO
 
-    # Console output always enabled
+    # Console output always enabled (cache_logger_on_first_use=False so
+    # module-level loggers switch cleanly to stdlib+file routing once
+    # _setup_file_logging() runs after config load).
     structlog.configure(
         processors=[
             structlog.stdlib.add_log_level,
             structlog.dev.ConsoleRenderer(colors=True),
         ],
         wrapper_class=structlog.make_filtering_bound_logger(log_level),
+        cache_logger_on_first_use=False,
     )
 
     # Load config
@@ -289,8 +434,36 @@ def main():
         print("Error: another Argus instance owns local compute resources", file=sys.stderr)
         sys.exit(2)
     if config.task_training.enabled and args.no_dashboard:
+        compute_ownership.release(startup_compute_owner)
         print("Error: validation task training requires the Dashboard-owned scheduler", file=sys.stderr)
         sys.exit(2)
+
+    resources: dict[str, object] = {
+        "compute_ownership": compute_ownership,
+        "startup_compute_owner": startup_compute_owner,
+    }
+    health_ref: list[HealthMonitor] = []
+    entered_main_loop = False
+    try:
+        entered_main_loop = _run_runtime(args, config, cameras, resources, health_ref)
+    finally:
+        _shutdown_subsystems(**resources)
+        if entered_main_loop and health_ref:
+            h = health_ref[0].get_health()
+            print("\nSession summary:")
+            print(f"  Uptime:    {h.uptime_seconds:.0f}s")
+            print(f"  Cameras:   {len(h.cameras)}")
+            print(f"  Alerts:    {h.total_alerts}")
+            for cam in h.cameras:
+                print(
+                    f"  {cam.camera_id}: {cam.frames_captured} frames, "
+                    f"{cam.avg_latency_ms:.1f}ms avg"
+                )
+
+
+def _run_runtime(args, config, cameras, resources: dict[str, object], health_ref: list[HealthMonitor]) -> bool:
+    compute_ownership = resources["compute_ownership"]
+    startup_compute_owner = resources["startup_compute_owner"]
 
     METRICS.ensure_initialized()
     METRICS.app_info.info({"version": "0.2.0", "node_id": config.node_id})
@@ -300,10 +473,10 @@ def main():
     # Initialize subsystems
     db = Database(database_url=config.storage.database_url)
     db.initialize()
+    resources["db"] = db
     from argus.runtime.task_training_resources import training_compute_exclusion_required
     training_maintenance = training_compute_exclusion_required(config, db)
     if training_maintenance and args.no_dashboard:
-        db.close()
         print("Error: unresolved training ownership requires Dashboard reconciliation", file=sys.stderr)
         sys.exit(2)
 
@@ -316,32 +489,40 @@ def main():
     # Write-behind buffer for batched inference record DB persistence
     inference_buffer = InferenceBuffer(database=db, flush_seconds=60, max_size=1000)
     inference_buffer.start()
+    resources["inference_buffer"] = inference_buffer
 
     # Training/baseline singletons — shared by TrainingJobExecutor (queued
-    # jobs triggered via the dashboard) and create_retraining_task
-    # (scheduled retraining loop).  Keeping a single instance avoids
-    # silent state drift should either class grow an in-memory index.
+    # jobs triggered via the dashboard), FeedbackManager, Dashboard routes,
+    # and create_retraining_task (scheduled retraining loop).  Wiring one
+    # shared BaselineLifecycle unconditionally (including --no-dashboard)
+    # enforces Active-baseline immutability and audit trails everywhere.
     from argus.anomaly.baseline import BaselineManager
+    from argus.anomaly.baseline_lifecycle import BaselineLifecycle
     from argus.anomaly.trainer import ModelTrainer
 
-    baseline_manager = BaselineManager(baselines_dir=config.storage.baselines_dir)
+    audit_log = AuditLogger(database=db)
+    baseline_lifecycle = BaselineLifecycle(db, audit=audit_log)
+    baseline_manager = BaselineManager(
+        baselines_dir=config.storage.baselines_dir,
+        lifecycle=baseline_lifecycle,
+    )
+    trainer_cls = ModelTrainer
     if args.dev_fast_training:
         from argus.runtime.dev_training import DevFastModelTrainer
 
-        model_trainer = DevFastModelTrainer(
-            baseline_manager=baseline_manager,
-            models_dir=config.storage.models_dir,
-            exports_dir=config.storage.exports_dir,
-        )
+        trainer_cls = DevFastModelTrainer
         logger.info("dev_fast_training.enabled")
-    else:
-        model_trainer = ModelTrainer(
-            baseline_manager=baseline_manager,
-            models_dir=config.storage.models_dir,
-            exports_dir=config.storage.exports_dir,
-        )
+    trainer_kwargs: dict[str, object] = {
+        "baseline_manager": baseline_manager,
+        "models_dir": config.storage.models_dir,
+        "exports_dir": config.storage.exports_dir,
+    }
+    if "lifecycle" in inspect.signature(trainer_cls.__init__).parameters:
+        trainer_kwargs["lifecycle"] = baseline_lifecycle
+    model_trainer = trainer_cls(**trainer_kwargs)
 
     health = HealthMonitor()
+    health_ref.append(health)
 
     dispatcher = AlertDispatcher(
         config=config.alerts,
@@ -349,16 +530,20 @@ def main():
         alerts_dir=config.storage.alerts_dir,
         audio_config=getattr(config.dashboard, "audio_alerts", None),
     )
+    resources["dispatcher"] = dispatcher
     from argus.alerts.feedback import FeedbackManager
     from argus.config.schema import FeedbackConfig
 
     feedback_cfg = getattr(config, "feedback", None) or FeedbackConfig()
-    feedback_manager = FeedbackManager(
-        database=db,
-        baselines_dir=str(config.storage.baselines_dir),
-        alerts_dir=str(config.storage.alerts_dir),
-        config=feedback_cfg,
-    )
+    feedback_kwargs: dict[str, object] = {
+        "database": db,
+        "baselines_dir": str(config.storage.baselines_dir),
+        "alerts_dir": str(config.storage.alerts_dir),
+        "config": feedback_cfg,
+    }
+    if "lifecycle" in inspect.signature(FeedbackManager.__init__).parameters:
+        feedback_kwargs["lifecycle"] = baseline_lifecycle
+    feedback_manager = FeedbackManager(**feedback_kwargs)
 
     def on_alert(alert: Alert):
         # Console output
@@ -376,11 +561,11 @@ def main():
         health.record_alert()
 
     # 5.2: InferenceRecord persistence for audit trail
-    audit_log = AuditLogger(database=db)
     record_store = InferenceRecordStore(
         base_dir=config.storage.inference_records_dir,
     )
     record_store.start()
+    resources["record_store"] = record_store
 
     recordings_dir = str(Path(config.storage.alerts_dir).parent / "recordings")
     # Get video encoding config from first camera's ring_buffer config
@@ -428,6 +613,7 @@ def main():
         setattr(_go2rtc, "_stream_registry", _stream_registry)
         try:
             _stream_registry.reconcile(cameras)
+            resources["go2rtc"] = _go2rtc
         except Exception as exc:
             logger.warning("go2rtc.start_failed", error=str(exc))
             try:
@@ -522,7 +708,12 @@ def main():
         baselines_dir=config.storage.baselines_dir,
     )
     if not compute_ownership.transfer(startup_compute_owner, manager):
+        try:
+            compute_ownership.release(startup_compute_owner)
+        except Exception:
+            logger.debug("startup.compute_ownership_release_failed", exc_info=True)
         raise RuntimeError("compute startup ownership could not be transferred")
+    resources["manager"] = manager
     manager.enable_compute_ownership(compute_ownership, retain_until_exit=True)
     if not training_maintenance:
         # Only the compute owner may initialize CUDA for diagnostics. The
@@ -544,12 +735,45 @@ def main():
     signal.signal(signal.SIGINT, signal_handler)
     signal.signal(signal.SIGTERM, signal_handler)
 
+    # M6: Continuous recording + retention (runs regardless of --no-dashboard
+    # and honors the filtered `cameras` list from --camera).
+    recording_manager = None
+    retention_manager = None
+    if config.continuous_recording.enabled:
+        from argus.storage.continuous_recorder import ContinuousRecordingManager
+        from argus.storage.retention import RetentionManager
+
+        recording_manager = ContinuousRecordingManager(
+            output_dir=config.continuous_recording.output_dir,
+            segment_duration_hours=config.continuous_recording.segment_duration_hours,
+            encoding_crf=config.continuous_recording.encoding_crf,
+            encoding_preset=config.continuous_recording.encoding_preset,
+            encoding_fps=config.continuous_recording.encoding_fps,
+        )
+        for cam_cfg in cameras:
+            recording_manager.start_camera(cam_cfg.camera_id, cam_cfg.resolution)
+        resources["recording_manager"] = recording_manager
+        manager._continuous_recording_mgr = recording_manager
+        logger.info("main.continuous_recording_started", cameras=len(cameras))
+
+        retention_manager = RetentionManager(
+            continuous_recording_dir=config.continuous_recording.output_dir,
+            alert_recording_dir=Path(recordings_dir),
+            local_retention_days=config.continuous_recording.local_retention_days,
+            archive_enabled=config.continuous_recording.archive_enabled,
+            archive_path=config.continuous_recording.archive_path,
+            archive_retention_days=config.continuous_recording.archive_retention_days,
+            cleanup_interval_hours=config.continuous_recording.cleanup_interval_hours,
+            database=db,
+        )
+        retention_manager.start()
+        resources["retention_manager"] = retention_manager
+        logger.info("main.retention_manager_started")
+
     # Start dashboard in a background thread
     dashboard_thread = None
     dashboard_server = None
     app = None
-    recording_manager = None
-    retention_manager = None
     if not args.no_dashboard:
         task_mgr = TaskManager(max_concurrent=2)
         audit_logger = AuditLogger(database=db)
@@ -573,11 +797,14 @@ def main():
             baseline_manager=baseline_manager,
             model_trainer=model_trainer,
         )
+        resources["app"] = app
         app.state.audit_logger = audit_logger
         app.state.recording_store = alert_recording_store  # FR-033: shared with pipelines
         app.state.active_learning_sampler = active_learning_sampler
         app.state.inference_buffer = inference_buffer
         app.state.feedback_manager = feedback_manager
+        baseline_lifecycle._audit = audit_logger
+        app.state.baseline_lifecycle = baseline_lifecycle
 
         # Wire camera status changes → WebSocket broadcast so dashboard
         # updates immediately when cameras start/stop (not just on poll).
@@ -587,57 +814,23 @@ def main():
             # P1 fix: same hookup for alert dispatch — without this the
             # dashboard never receives real-time alert pushes (only poll).
             dispatcher.set_websocket_broadcaster(ws_mgr.broadcast)
-        if app.state.baseline_lifecycle is not None:
-            app.state.baseline_lifecycle._audit = audit_logger
         app.state.backup_manager = backup_mgr
-
-        # M6: Continuous recording + retention (if enabled)
-        if config.continuous_recording.enabled:
-            from argus.storage.continuous_recorder import ContinuousRecordingManager
-            from argus.storage.retention import RetentionManager
-
-            recording_manager = ContinuousRecordingManager(
-                output_dir=config.continuous_recording.output_dir,
-                segment_duration_hours=config.continuous_recording.segment_duration_hours,
-                encoding_crf=config.continuous_recording.encoding_crf,
-                encoding_preset=config.continuous_recording.encoding_preset,
-                encoding_fps=config.continuous_recording.encoding_fps,
-            )
-            for cam_cfg in config.cameras:
-                recording_manager.start_camera(cam_cfg.camera_id, cam_cfg.resolution)
-            logger.info("main.continuous_recording_started", cameras=len(config.cameras))
-
-            retention_manager = RetentionManager(
-                continuous_recording_dir=config.continuous_recording.output_dir,
-                alert_recording_dir=Path("data/recordings"),
-                local_retention_days=config.continuous_recording.local_retention_days,
-                archive_enabled=config.continuous_recording.archive_enabled,
-                archive_path=config.continuous_recording.archive_path,
-                archive_retention_days=config.continuous_recording.archive_retention_days,
-                cleanup_interval_hours=config.continuous_recording.cleanup_interval_hours,
-                database=db,
-            )
-            retention_manager.start()
-            logger.info("main.retention_manager_started")
-
         app.state.recording_manager = recording_manager
         app.state.retention_manager = retention_manager
-
-        # Wire continuous recorder into camera manager for frame feeding
-        if recording_manager is not None:
-            manager._continuous_recording_mgr = recording_manager
 
         import uvicorn
         dashboard_server = uvicorn.Server(uvicorn.Config(
             app, host=config.dashboard.host, port=config.dashboard.port,
             log_level="warning",
         ))
+        resources["dashboard_server"] = dashboard_server
 
         def run_dashboard():
             dashboard_server.run()
 
         dashboard_thread = threading.Thread(target=run_dashboard, name="argus-dashboard", daemon=True)
         dashboard_thread.start()
+        resources["dashboard_thread"] = dashboard_thread
         logger.info(
             "dashboard.started",
             url=f"http://localhost:{config.dashboard.port}",
@@ -646,6 +839,7 @@ def main():
     # Start scheduler for maintenance tasks
     scheduler = TaskScheduler()
     scheduler.start()
+    resources["scheduler"] = scheduler
     create_maintenance_tasks(
         scheduler,
         database=db,
@@ -668,10 +862,6 @@ def main():
         from argus.storage.model_registry import ModelRegistry
 
         model_reg = ModelRegistry(session_factory=db.get_session)
-        baseline_lifecycle = (
-            getattr(app.state, "baseline_lifecycle", None)
-            if app is not None else None
-        )
         create_retraining_task(
             scheduler=scheduler,
             config=config,
@@ -700,6 +890,10 @@ def main():
 
         scheduler.add_interval_task("auto_backup", _scheduled_backup, hours=6)
 
+    # Wire degradation and error-channel WS publishers BEFORE start_all() so
+    # startup model-load fallbacks and future restarts are captured.
+    _wire_dashboard_publishers(app, manager)
+
     # Start cameras
     logger.info("argus.starting", cameras=len(cameras))
     if training_maintenance:
@@ -716,7 +910,6 @@ def main():
     if not started:
         if args.no_dashboard:
             print("Error: No cameras could be started", file=sys.stderr)
-            db.close()
             sys.exit(1)
         logger.error(
             "argus.no_cameras_started",
@@ -728,155 +921,74 @@ def main():
             file=sys.stderr,
         )
 
-    # Wire ws_manager.broadcast into each pipeline's degradation publisher
-    # so anomaly head fallback events surface to the dashboard banner.
-    # Pipelines are created during start_all(); ws_manager is created during
-    # create_app() above — both must exist before this is safe to call. Each
-    # pipeline's setter is a no-op when the publisher is None, and broadcast
-    # failures are swallowed by the pipeline (best-effort).
-    if app is not None:
-        ws_mgr_for_pipeline = getattr(app.state, "ws_manager", None)
-        if ws_mgr_for_pipeline is not None:
-            from argus.dashboard.degradation_bridge import publish_pipeline_degradation
-
-            degradation_manager = getattr(app.state, "degradation_manager", None)
-
-            def _publish_pipeline_degradation(topic: str, payload: dict) -> None:
-                publish_pipeline_degradation(
-                    ws_mgr_for_pipeline,
-                    degradation_manager,
-                    topic,
-                    payload,
-                )
-
-            failures = manager.set_degradation_publisher(
-                _publish_pipeline_degradation
-            )
-            for cam_id, error in failures.items():
-                logger.warning(
-                    "main.degradation_publisher_wire_failed",
-                    camera_id=cam_id,
-                    error=error,
-                )
-
-            # Wire the unified error channel publisher: any logger.error site
-            # that also calls ErrorChannel.emit() will surface to the
-            # `system_errors` WS topic. Events emitted before this line were
-            # buffered in memory and are flushed atomically here.
-            try:
-                from argus.core.error_channel import get_error_channel
-                get_error_channel().set_publisher(ws_mgr_for_pipeline.broadcast)
-            except Exception as exc:
-                logger.warning(
-                    "main.error_channel_wire_failed",
-                    error=str(exc),
-                )
-
     logger.info("argus.running", cameras=len(started), msg="Press Ctrl+C to stop")
 
     _go2rtc_check_counter = 0
 
-    try:
-        while _should_continue_main_loop(running, manager, dashboard_thread):
-            time.sleep(1.0)
+    while _should_continue_main_loop(running, manager, dashboard_thread):
+        time.sleep(1.0)
 
-            # Update health and Prometheus metrics for each camera
-            camera_statuses = manager.get_status()
-            health.retain_cameras(status.camera_id for status in camera_statuses)
-            for status in camera_statuses:
-                try:
-                    runtime_health = runtime_detection_health(
-                        manager.get_scene_guard_status(status.camera_id),
-                        manager.get_model_statuses_snapshot(status.camera_id),
-                        pipeline_mode=manager.get_pipeline_mode(status.camera_id),
-                    )
-                except Exception:
-                    logger.debug(
-                        "health.runtime_snapshot_failed",
-                        camera_id=status.camera_id,
-                        exc_info=True,
-                    )
-                    runtime_health = runtime_detection_health(None, [])
-                health.update_camera(
+        # Update health and Prometheus metrics for each camera
+        camera_statuses = manager.get_status()
+        health.retain_cameras(status.camera_id for status in camera_statuses)
+        for status in camera_statuses:
+            try:
+                runtime_health = runtime_detection_health(
+                    manager.get_scene_guard_status(status.camera_id),
+                    manager.get_model_statuses_snapshot(status.camera_id),
+                    pipeline_mode=manager.get_pipeline_mode(status.camera_id),
+                )
+            except Exception:
+                logger.debug(
+                    "health.runtime_snapshot_failed",
                     camera_id=status.camera_id,
-                    connected=status.connected,
-                    frames_captured=status.stats.frames_captured if status.stats else 0,
-                    avg_latency_ms=status.stats.avg_latency_ms if status.stats else 0,
-                    **runtime_health,
+                    exc_info=True,
                 )
-                METRICS.camera_status.labels(camera_id=status.camera_id).set(
-                    1.0 if status.connected else 0.0,
-                )
+                runtime_health = runtime_detection_health(None, [])
+            health.update_camera(
+                camera_id=status.camera_id,
+                connected=status.connected,
+                frames_captured=status.stats.frames_captured if status.stats else 0,
+                avg_latency_ms=status.stats.avg_latency_ms if status.stats else 0,
+                **runtime_health,
+            )
+            METRICS.camera_status.labels(camera_id=status.camera_id).set(
+                1.0 if status.connected else 0.0,
+            )
 
-            # Check go2rtc health every 10 seconds and auto-restart if crashed
-            _go2rtc_check_counter += 1
-            if _go2rtc is not None and _go2rtc_check_counter % 10 == 0:
-                if not _go2rtc.running:
-                    logger.error("go2rtc.crashed", msg="Process died, attempting restart")
-                    try:
-                        if _camera_orchestrator is not None:
-                            resolutions = _camera_orchestrator.reconcile_streams()
-                        elif _stream_registry is not None:
-                            resolutions = _stream_registry.reconcile(cameras)
-                        else:
-                            from argus.streaming.go2rtc_manager import register_go2rtc_streams
-
-                            resolutions = register_go2rtc_streams(_go2rtc, cameras)
-                        logger.info(
-                            "go2rtc.auto_restarted",
-                            streams=len(resolutions),
-                        )
-                    except Exception as e:
-                        logger.error("go2rtc.restart_failed", error=str(e))
-
-            # Periodic status in verbose mode
-            if args.verbose:
-                h = health.get_health()
-                connected = sum(1 for c in h.cameras if c.connected)
-                logger.info(
-                    "health",
-                    status=h.status.value,
-                    cameras=f"{connected}/{len(h.cameras)}",
-                    alerts=h.total_alerts,
-                    uptime=f"{h.uptime_seconds:.0f}s",
-                )
-    finally:
-        # The daemon server otherwise never receives lifespan shutdown before
-        # the shared database is disposed by the CLI's signal handler.
-        dashboard_clean = _stop_dashboard_training(app, dashboard_server, dashboard_thread)
-        if not dashboard_clean:
-            logger.error("shutdown.dashboard_cleanup_unconfirmed")
-        # Stop go2rtc FIRST — daemon thread may not get cleanup time
-        if app is not None:
-            _go2rtc = getattr(app.state, "go2rtc", None)
-            if _go2rtc is not None:
+        # Check go2rtc health every 10 seconds and auto-restart if crashed
+        _go2rtc_check_counter += 1
+        if _go2rtc is not None and _go2rtc_check_counter % 10 == 0:
+            if not _go2rtc.running:
+                logger.error("go2rtc.crashed", msg="Process died, attempting restart")
                 try:
-                    _go2rtc.close()
-                except Exception:
-                    logger.debug("shutdown.go2rtc_close_failed", exc_info=True)
-        scheduler.stop()
-        manager.stop_all()
-        if dashboard_clean and not manager.close_compute_ownership():
-            logger.info("shutdown.compute_ownership_retained")
-        # Stop continuous recording AFTER cameras (no more frames to push)
-        if recording_manager is not None:
-            recording_manager.stop_all()
-        if retention_manager is not None:
-            retention_manager.stop()
-        record_store.stop()
-        inference_buffer.stop()  # flush remaining records before DB close
-        dispatcher.close()
-        if dashboard_clean:
-            db.close()
+                    if _camera_orchestrator is not None:
+                        resolutions = _camera_orchestrator.reconcile_streams()
+                    elif _stream_registry is not None:
+                        resolutions = _stream_registry.reconcile(cameras)
+                    else:
+                        from argus.streaming.go2rtc_manager import register_go2rtc_streams
 
-        # Final summary
-        h = health.get_health()
-        print("\nSession summary:")
-        print(f"  Uptime:    {h.uptime_seconds:.0f}s")
-        print(f"  Cameras:   {len(h.cameras)}")
-        print(f"  Alerts:    {h.total_alerts}")
-        for cam in h.cameras:
-            print(f"  {cam.camera_id}: {cam.frames_captured} frames, {cam.avg_latency_ms:.1f}ms avg")
+                        resolutions = register_go2rtc_streams(_go2rtc, cameras)
+                    logger.info(
+                        "go2rtc.auto_restarted",
+                        streams=len(resolutions),
+                    )
+                except Exception as e:
+                    logger.error("go2rtc.restart_failed", error=str(e))
+
+        # Periodic status in verbose mode
+        if args.verbose:
+            h = health.get_health()
+            connected = sum(1 for c in h.cameras if c.connected)
+            logger.info(
+                "health",
+                status=h.status.value,
+                cameras=f"{connected}/{len(h.cameras)}",
+                alerts=h.total_alerts,
+                uptime=f"{h.uptime_seconds:.0f}s",
+            )
+    return True
 
 
 if __name__ == "__main__":

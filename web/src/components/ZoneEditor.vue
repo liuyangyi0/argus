@@ -1,12 +1,23 @@
 <template>
   <div class="zone-editor">
-    <div class="editor-canvas-wrapper" :style="{ aspectRatio: `${width} / ${height}` }">
+    <div class="editor-canvas-wrapper" :style="{ aspectRatio: `${canvasWidth} / ${canvasHeight}` }">
       <!-- Background image -->
-      <img v-if="imageSrc" :src="imageSrc" class="editor-bg" draggable="false" />
+      <img
+        v-if="imageSrc"
+        ref="preview"
+        :src="imageSrc"
+        class="editor-bg"
+        draggable="false"
+        @load="onImageLoad"
+      />
       <div v-else class="editor-placeholder">摄像头快照加载中...</div>
 
       <!-- SVG overlay for zones -->
-      <svg class="editor-svg" :viewBox="`0 0 ${width} ${height}`">
+      <svg
+        class="editor-svg"
+        :viewBox="`0 0 ${canvasWidth} ${canvasHeight}`"
+        preserveAspectRatio="xMidYMid meet"
+      >
         <!-- Existing zones -->
         <g v-for="(zone, zIdx) in zones" :key="zone.zone_id">
           <polygon
@@ -67,6 +78,15 @@
         </g>
       </svg>
 
+      <!-- Read-only material hints never become include/exclude zones. -->
+      <SurfaceOverlay
+        v-if="cameraId && imageSrc && controls"
+        :camera-id="cameraId"
+        :media="preview"
+        :controls="controls"
+        fit="contain"
+      />
+
       <!-- Click handler for adding vertices -->
       <div
         v-if="isDrawing"
@@ -79,7 +99,7 @@
 
     <!-- Controls -->
     <div class="editor-controls">
-      <div style="display: flex; gap: 16px; align-items: flex-start; flex-wrap: wrap;">
+      <div ref="controls" style="display: flex; gap: 16px; align-items: flex-start; flex-wrap: wrap;">
         <a-space>
           <a-button
             :type="isDrawing ? 'primary' : 'default'"
@@ -124,12 +144,17 @@
 </template>
 
 <script setup lang="ts">
-import { ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import type { CameraZone as Zone, ZoneVertex as Vertex } from '../types/api'
+import SurfaceOverlay from './cameras/SurfaceOverlay.vue'
+
+const preview = ref<HTMLImageElement | null>(null)
+const controls = ref<HTMLElement | null>(null)
 
 const props = withDefaults(defineProps<{
   modelValue: Zone[]
   imageSrc?: string
+  cameraId?: string
   width?: number
   height?: number
 }>(), {
@@ -139,9 +164,49 @@ const props = withDefaults(defineProps<{
 
 const emit = defineEmits<{
   (e: 'update:modelValue', zones: Zone[]): void
+  (e: 'image-load', size: { width: number; height: number }): void
 }>()
 
-const zones = ref<Zone[]>([...props.modelValue])
+const naturalSize = ref<{ width: number; height: number } | null>(null)
+const canvasWidth = computed(() => naturalSize.value?.width || props.width || 640)
+const canvasHeight = computed(() => naturalSize.value?.height || props.height || 480)
+
+function toVertexList(zone: Zone): Vertex[] {
+  if (Array.isArray(zone.vertices)) {
+    return zone.vertices
+      .filter((v): v is Vertex => Boolean(v) && typeof v === 'object')
+      .map(v => ({
+        x: Math.round(Number(v.x ?? 0)),
+        y: Math.round(Number(v.y ?? 0)),
+      }))
+  }
+  const rawPolygon = (zone as Record<string, unknown>).polygon
+  if (Array.isArray(rawPolygon)) {
+    return rawPolygon
+      .map((pt): Vertex | null => {
+        if (Array.isArray(pt) && pt.length >= 2) {
+          return { x: Math.round(Number(pt[0])), y: Math.round(Number(pt[1])) }
+        }
+        if (pt && typeof pt === 'object' && 'x' in pt && 'y' in pt) {
+          const obj = pt as { x: unknown; y: unknown }
+          return { x: Math.round(Number(obj.x)), y: Math.round(Number(obj.y)) }
+        }
+        return null
+      })
+      .filter((v): v is Vertex => v !== null && Number.isFinite(v.x) && Number.isFinite(v.y))
+  }
+  return []
+}
+
+function cloneZone(zone: Zone): Zone {
+  return {
+    ...zone,
+    zone_type: zone.zone_type === 'exclude' ? 'exclude' : 'include',
+    vertices: toVertexList(zone),
+  }
+}
+
+const zones = ref<Zone[]>((props.modelValue ?? []).map(cloneZone))
 const selectedZone = ref<Zone | null>(null)
 const isDrawing = ref(false)
 const drawingVertices = ref<Vertex[]>([])
@@ -152,16 +217,72 @@ let dragZoneIdx = -1
 let dragVertexIdx = -1
 let dragStartX = 0
 let dragStartY = 0
+let dragOriginX = 0
+let dragOriginY = 0
+let dragScaleX = 1
+let dragScaleY = 1
+
+function onImageLoad() {
+  const img = preview.value
+  if (img && img.naturalWidth > 0 && img.naturalHeight > 0) {
+    const size = { width: img.naturalWidth, height: img.naturalHeight }
+    naturalSize.value = size
+    emit('image-load', size)
+  }
+}
+
+watch(() => props.imageSrc, () => {
+  naturalSize.value = null
+})
+
+onMounted(() => {
+  if (preview.value?.complete && preview.value.naturalWidth > 0) {
+    onImageLoad()
+  }
+})
+
+watch(
+  () => props.modelValue,
+  (next) => {
+    if (dragZoneIdx >= 0) return
+    zones.value = (next ?? []).map(cloneZone)
+    if (selectedZone.value) {
+      selectedZone.value = zones.value.find(z => z.zone_id === selectedZone.value?.zone_id) ?? null
+    }
+  },
+  { deep: true },
+)
+
+function getContentRect(rect: DOMRect) {
+  const w = canvasWidth.value
+  const h = canvasHeight.value
+  if (!rect.width || !rect.height || !w || !h) {
+    return { left: rect.left, top: rect.top, width: rect.width || 1, height: rect.height || 1 }
+  }
+  const containerAspect = rect.width / rect.height
+  const contentAspect = w / h
+  if (containerAspect > contentAspect) {
+    const renderedHeight = rect.height
+    const renderedWidth = renderedHeight * contentAspect
+    const offsetX = (rect.width - renderedWidth) / 2
+    return { left: rect.left + offsetX, top: rect.top, width: renderedWidth, height: renderedHeight }
+  }
+  const renderedWidth = rect.width
+  const renderedHeight = renderedWidth / contentAspect
+  const offsetY = (rect.height - renderedHeight) / 2
+  return { left: rect.left, top: rect.top + offsetY, width: renderedWidth, height: renderedHeight }
+}
 
 function polygonPoints(vertices: Vertex[]) {
-  return vertices.map(v => `${v.x},${v.y}`).join(' ')
+  return (vertices ?? []).map(v => `${v.x},${v.y}`).join(' ')
 }
 
 function centroid(vertices: Vertex[]) {
-  const n = vertices.length || 1
+  const list = vertices ?? []
+  const n = list.length || 1
   return {
-    x: vertices.reduce((s, v) => s + v.x, 0) / n,
-    y: vertices.reduce((s, v) => s + v.y, 0) / n,
+    x: list.reduce((s, v) => s + v.x, 0) / n,
+    y: list.reduce((s, v) => s + v.y, 0) / n,
   }
 }
 
@@ -187,25 +308,42 @@ function toggleDrawing() {
 }
 
 function addVertex(e: MouseEvent) {
-  const el = e.target as HTMLElement
-  const rect = el.getBoundingClientRect()
-  const scaleX = props.width / rect.width
-  const scaleY = props.height / rect.height
-  drawingVertices.value.push({
-    x: Math.round((e.clientX - rect.left) * scaleX),
-    y: Math.round((e.clientY - rect.top) * scaleY),
-  })
+  if (e.detail > 1) return
+  const el = e.currentTarget as HTMLElement | null ?? (e.target as HTMLElement)
+  const content = getContentRect(el.getBoundingClientRect())
+  const x = Math.max(0, Math.min(canvasWidth.value, Math.round(((e.clientX - content.left) / content.width) * canvasWidth.value)))
+  const y = Math.max(0, Math.min(canvasHeight.value, Math.round(((e.clientY - content.top) / content.height) * canvasHeight.value)))
+  drawingVertices.value.push({ x, y })
+}
+
+function deduplicateTrailingVertices(vertices: Vertex[]): Vertex[] {
+  const deduped: Vertex[] = []
+  for (const v of vertices) {
+    const prev = deduped[deduped.length - 1]
+    if (!prev || prev.x !== v.x || prev.y !== v.y) {
+      deduped.push({ x: Math.round(v.x), y: Math.round(v.y) })
+    }
+  }
+  while (
+    deduped.length > 1
+    && deduped[0].x === deduped[deduped.length - 1].x
+    && deduped[0].y === deduped[deduped.length - 1].y
+  ) {
+    deduped.pop()
+  }
+  return deduped
 }
 
 function finishDrawing() {
-  if (drawingVertices.value.length >= 3) {
+  const cleaned = deduplicateTrailingVertices(drawingVertices.value)
+  if (cleaned.length >= 3) {
     const newZone: Zone = {
       zone_id: `zone_${Date.now().toString(36)}`,
       zone_type: newZoneType.value,
-      vertices: [...drawingVertices.value],
+      vertices: cleaned,
     }
     zones.value.push(newZone)
-    emit('update:modelValue', zones.value)
+    emit('update:modelValue', zones.value.map(cloneZone))
   }
   drawingVertices.value = []
   isDrawing.value = false
@@ -215,18 +353,19 @@ function deleteSelected() {
   if (!selectedZone.value) return
   zones.value = zones.value.filter(z => z !== selectedZone.value)
   selectedZone.value = null
-  emit('update:modelValue', zones.value)
+  emit('update:modelValue', zones.value.map(cloneZone))
 }
 
-let dragScaleX = 1
-let dragScaleY = 1
-
 function startDragVertex(zIdx: number, vIdx: number, e: MouseEvent) {
+  const zone = zones.value[zIdx]
+  const vertex = zone?.vertices?.[vIdx]
+  if (!vertex) return
+
   const svg = (e.target as HTMLElement).closest('svg')
   if (svg) {
-    const rect = svg.getBoundingClientRect()
-    dragScaleX = props.width / rect.width
-    dragScaleY = props.height / rect.height
+    const content = getContentRect(svg.getBoundingClientRect())
+    dragScaleX = canvasWidth.value / content.width
+    dragScaleY = canvasHeight.value / content.height
   } else {
     dragScaleX = 1
     dragScaleY = 1
@@ -236,28 +375,35 @@ function startDragVertex(zIdx: number, vIdx: number, e: MouseEvent) {
   dragVertexIdx = vIdx
   dragStartX = e.clientX
   dragStartY = e.clientY
+  dragOriginX = vertex.x
+  dragOriginY = vertex.y
   document.addEventListener('mousemove', onDragVertex)
   document.addEventListener('mouseup', stopDragVertex)
 }
 
 function onDragVertex(e: MouseEvent) {
   if (dragZoneIdx < 0) return
+  const v = zones.value[dragZoneIdx]?.vertices?.[dragVertexIdx]
+  if (!v) return
   const dx = (e.clientX - dragStartX) * dragScaleX
   const dy = (e.clientY - dragStartY) * dragScaleY
-  dragStartX = e.clientX
-  dragStartY = e.clientY
-  const v = zones.value[dragZoneIdx].vertices[dragVertexIdx]
-  v.x = Math.max(0, Math.min(props.width, v.x + dx))
-  v.y = Math.max(0, Math.min(props.height, v.y + dy))
+  v.x = Math.max(0, Math.min(canvasWidth.value, Math.round(dragOriginX + dx)))
+  v.y = Math.max(0, Math.min(canvasHeight.value, Math.round(dragOriginY + dy)))
 }
 
 function stopDragVertex() {
+  if (dragZoneIdx < 0) return
   dragZoneIdx = -1
   dragVertexIdx = -1
   document.removeEventListener('mousemove', onDragVertex)
   document.removeEventListener('mouseup', stopDragVertex)
-  emit('update:modelValue', zones.value)
+  emit('update:modelValue', zones.value.map(cloneZone))
 }
+
+onUnmounted(() => {
+  document.removeEventListener('mousemove', onDragVertex)
+  document.removeEventListener('mouseup', stopDragVertex)
+})
 </script>
 
 <style scoped>
@@ -285,7 +431,7 @@ function stopDragVertex() {
 .editor-bg {
   width: 100%;
   height: 100%;
-  object-fit: cover;
+  object-fit: contain;
   pointer-events: none;
 }
 .editor-placeholder {

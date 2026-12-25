@@ -10,8 +10,10 @@ Periodically scans recording directories and enforces:
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import threading
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -22,6 +24,8 @@ if TYPE_CHECKING:
     from argus.storage.database import Database
 
 logger = structlog.get_logger()
+
+_ARCHIVE_COMPLETE_MARKER = ".archived_complete"
 
 
 class RetentionManager:
@@ -122,10 +126,14 @@ class RetentionManager:
         emergency = self._emergency_cleanup_if_needed()
         stats["emergency_deleted"] = emergency
 
-        stats["local_deleted"] = self._cleanup_local()
+        # Archive BEFORE local cleanup so expired local partitions are moved
+        # and explicitly marked complete before any local deletion occurs.
         if self._archive_enabled:
             stats["archived"] = self._archive_recordings()
+            stats["local_deleted"] = self._cleanup_local()
             stats["archive_deleted"] = self._cleanup_archive()
+        else:
+            stats["local_deleted"] = self._cleanup_local()
         stats["alert_deleted"] = self._cleanup_alert_evidence()
         logger.info("retention.cleanup_complete", **stats)
         return stats
@@ -173,13 +181,14 @@ class RetentionManager:
         """Delete local recordings older than retention period.
 
         When archiving is enabled, only delete directories that have been
-        successfully archived (exist in archive_path) to prevent data loss.
+        explicitly marked complete (``.archived_complete``) in ``archive_path``
+        to prevent data loss on partial or failed archive runs.
         """
         cutoff = datetime.now(tz=timezone.utc) - timedelta(days=self._local_days)
         if not self._archive_enabled:
             return self._delete_old_date_dirs(self._cont_dir, cutoff)
 
-        # Archive-safe mode: only delete local dirs that exist in archive
+        # Archive-safe mode: only delete local dirs with explicit archive completion marker
         deleted = 0
         if not self._cont_dir.exists():
             return 0
@@ -189,8 +198,12 @@ class RetentionManager:
             dir_date = self._parse_date_dir(date_dir.name)
             if dir_date is None or dir_date >= cutoff:
                 continue
-            # Check that archive copy exists before deleting local
-            if self._archive_path and (self._archive_path / date_dir.name).exists():
+            marker = (
+                self._archive_path / date_dir.name / _ARCHIVE_COMPLETE_MARKER
+                if self._archive_path
+                else None
+            )
+            if marker is not None and marker.is_file():
                 try:
                     shutil.rmtree(date_dir)
                     deleted += 1
@@ -200,12 +213,48 @@ class RetentionManager:
                 logger.warning(
                     "retention.skip_delete_no_archive",
                     path=str(date_dir),
-                    msg="Local recording past retention but archive copy missing — keeping",
+                    msg="Local recording past retention but archive completion marker missing — keeping",
                 )
         return deleted
 
+    @staticmethod
+    def _move_file_atomic(src_file: Path, dst_file: Path) -> None:
+        """Move one file to dst_file, safely replacing existing files across filesystems."""
+        dst_file.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            os.replace(src_file, dst_file)
+            return
+        except OSError:
+            pass
+        tmp_dst = dst_file.with_name(f".{dst_file.name}.tmp-{os.getpid()}-{time.time_ns()}")
+        try:
+            shutil.copy2(src_file, tmp_dst)
+            os.replace(tmp_dst, dst_file)
+            src_file.unlink()
+        finally:
+            tmp_dst.unlink(missing_ok=True)
+
+    @classmethod
+    def _move_tree_merge(cls, src_dir: Path, dst_dir: Path) -> int:
+        """Recursively merge-move files from src_dir into dst_dir. Returns moved file count."""
+        dst_dir.mkdir(parents=True, exist_ok=True)
+        moved = 0
+        for item in sorted(src_dir.iterdir()):
+            target = dst_dir / item.name
+            if item.is_dir():
+                moved += cls._move_tree_merge(item, target)
+                try:
+                    if not any(item.iterdir()):
+                        item.rmdir()
+                except OSError:
+                    pass
+            elif item.is_file():
+                cls._move_file_atomic(item, target)
+                moved += 1
+        return moved
+
     def _archive_recordings(self) -> int:
-        """Move recordings past local retention to archive."""
+        """Move recordings past local retention to archive, merging safely on retry."""
         if self._archive_path is None:
             return 0
 
@@ -223,14 +272,27 @@ class RetentionManager:
                 continue
 
             dest = self._archive_path / date_dir.name
+            marker = dest / _ARCHIVE_COMPLETE_MARKER
             try:
-                dest.mkdir(parents=True, exist_ok=True)
-                for item in date_dir.iterdir():
-                    shutil.move(str(item), str(dest / item.name))
-                    moved += 1
-                # Remove empty source dir
-                if not any(date_dir.iterdir()):
-                    date_dir.rmdir()
+                has_files = any(p.is_file() for p in date_dir.rglob("*"))
+                if has_files:
+                    # Clear any prior marker while new/retried files are in flight
+                    marker.unlink(missing_ok=True)
+                    moved += self._move_tree_merge(date_dir, dest)
+                else:
+                    dest.mkdir(parents=True, exist_ok=True)
+
+                # Write completion marker ONLY after verifying zero remaining files
+                if not any(p.is_file() for p in date_dir.rglob("*")):
+                    tmp_marker = dest / f".{_ARCHIVE_COMPLETE_MARKER}.tmp-{time.time_ns()}"
+                    try:
+                        tmp_marker.write_text(
+                            datetime.now(tz=timezone.utc).isoformat(),
+                            encoding="utf-8",
+                        )
+                        os.replace(tmp_marker, marker)
+                    finally:
+                        tmp_marker.unlink(missing_ok=True)
             except OSError:
                 logger.warning(
                     "retention.archive_error",
@@ -414,7 +476,10 @@ class RetentionManager:
             total = 0
             for f in path.rglob("*"):
                 if f.is_file():
-                    total += f.stat().st_size
+                    try:
+                        total += f.stat().st_size
+                    except FileNotFoundError:
+                        continue
             return total
 
         local_bytes = _dir_size(self._cont_dir)

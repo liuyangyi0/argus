@@ -80,6 +80,7 @@ import cv2
 import numpy as np
 import structlog
 
+from argus.anomaly.metrics import compute_auroc
 from argus.anomaly.trainer import _list_images
 
 if TYPE_CHECKING:
@@ -100,6 +101,7 @@ class StepResult:
     detail: dict = field(default_factory=dict)
     skipped: bool = False
     skip_reason: str = ""
+    error: str = ""
 
 
 @dataclass
@@ -149,10 +151,19 @@ class ValidationReport:
                     "name": s.name,
                     "passed": s.passed,
                     "metric_name": s.metric_name,
-                    "metric_value": round(s.metric_value, 4) if s.metric_value else None,
+                    "metric_value": (
+                        round(s.metric_value, 4)
+                        if (
+                            not s.skipped
+                            and not s.error
+                            and (s.metric_name or s.metric_value != 0.0)
+                        )
+                        else None
+                    ),
                     "threshold": s.threshold,
                     "skipped": s.skipped,
                     "skip_reason": s.skip_reason,
+                    **({"error": s.error} if s.error else {}),
                     "detail": s.detail,
                 }
                 for s in self.steps
@@ -164,32 +175,17 @@ class ValidationReport:
 
 
 def _compute_auroc(normal_scores: np.ndarray, anomaly_scores: np.ndarray) -> float:
-    """Compute AUROC from normal and anomaly score distributions (numpy only).
-
-    Labels: normal=0, anomaly=1. Higher score = more anomalous.
-    Uses the Mann-Whitney U statistic: AUROC = U / (n0 * n1).
-    """
-    n0 = len(normal_scores)
-    n1 = len(anomaly_scores)
-    if n0 == 0 or n1 == 0:
+    """Compute AUROC via shared tie-averaged Mann-Whitney U implementation."""
+    normal_arr = np.asarray(normal_scores, dtype=np.float64)
+    anomaly_arr = np.asarray(anomaly_scores, dtype=np.float64)
+    if len(normal_arr) == 0 or len(anomaly_arr) == 0:
         return 0.0
-
-    # Count how many anomaly scores exceed each normal score
-    all_scores = np.concatenate([normal_scores, anomaly_scores])
-    all_labels = np.concatenate([np.zeros(n0), np.ones(n1)])
-
-    # Sort by score
-    order = np.argsort(all_scores)
-    sorted_labels = all_labels[order]
-
-    # Mann-Whitney U statistic
-    # Sum of ranks of positive class minus the minimum possible sum
-    ranks = np.arange(1, len(sorted_labels) + 1)
-    pos_rank_sum = ranks[sorted_labels == 1].sum()
-    u = pos_rank_sum - n1 * (n1 + 1) / 2
-    auroc = u / (n0 * n1)
-
-    return float(auroc)
+    all_scores = np.concatenate([normal_arr, anomaly_arr])
+    all_labels = np.concatenate([
+        np.zeros(len(normal_arr), dtype=np.int64),
+        np.ones(len(anomaly_arr), dtype=np.int64),
+    ])
+    return compute_auroc(all_labels, all_scores)
 
 
 class TrainingValidator:
@@ -296,7 +292,9 @@ class TrainingValidator:
         steps.append(step3)
 
         # Step 4: Phase 1 — real-labeled P/R/F1/AUROC/PR-AUC
-        step4 = self._validate_real_labeled(detector, camera_id, threshold)
+        step4 = self._validate_real_labeled(
+            detector, camera_id, threshold, zone_id=zone_id,
+        )
         steps.append(step4)
 
         duration = time.monotonic() - start
@@ -312,15 +310,15 @@ class TrainingValidator:
             )
 
         # Hoist step 4's real-labeled metrics onto the report for easy DB persistence
-        real = step4.detail if not step4.skipped else {}
+        real = step4.detail if (not step4.skipped and not step4.error) else {}
 
         report = ValidationReport(
             all_passed=all_passed,
             steps=steps,
             duration_seconds=duration,
-            auroc=step1.metric_value if not step1.skipped else None,
-            recall=step2.metric_value if not step2.skipped else None,
-            replay=step3.detail if not step3.skipped else None,
+            auroc=step1.metric_value if (not step1.skipped and not step1.error) else None,
+            recall=step2.metric_value if (not step2.skipped and not step2.error) else None,
+            replay=step3.detail if (not step3.skipped and not step3.error) else None,
             real_precision=real.get("precision"),
             real_recall=real.get("recall"),
             real_f1=real.get("f1"),
@@ -346,15 +344,23 @@ class TrainingValidator:
 
     @staticmethod
     def _score_images(detector, image_paths: list[Path]) -> list[float]:
-        """Score a list of images through a detector. Returns anomaly scores."""
-        scores = []
+        """Score a list of images through a detector.
+
+        Excludes failed detections (``detection_failed=True``) and non-finite scores.
+        """
+        scores: list[float] = []
         for img_path in image_paths:
             frame = cv2.imread(str(img_path))
             if frame is None:
                 continue
             try:
                 result = detector.predict(frame)
-                scores.append(result.anomaly_score)
+                if result is None or getattr(result, "detection_failed", False) is True:
+                    continue
+                score = float(result.anomaly_score)
+                if not np.isfinite(score):
+                    continue
+                scores.append(score)
             except Exception:
                 continue
         return scores
@@ -448,7 +454,12 @@ class TrainingValidator:
             corrupted[y1:y2, x1:x2] = noise
             try:
                 result = detector.predict(corrupted)
-                scores.append(result.anomaly_score)
+                if result is None or getattr(result, "detection_failed", False) is True:
+                    continue
+                score = float(result.anomaly_score)
+                if not np.isfinite(score):
+                    continue
+                scores.append(score)
             except Exception:
                 continue
         return scores
@@ -513,7 +524,8 @@ class TrainingValidator:
             return StepResult(
                 name="synthetic_recall",
                 passed=False,
-                skipped=True,
+                skipped=False,
+                error=str(e),
                 skip_reason=f"Recall evaluation failed: {e}",
             )
 
@@ -579,7 +591,15 @@ class TrainingValidator:
 
                 try:
                     result = detector.predict(frame)
-                    score = result.anomaly_score
+                    if result is None or getattr(result, "detection_failed", False) is True:
+                        skipped_error += 1
+                        original_detections -= 1
+                        continue
+                    score = float(result.anomaly_score)
+                    if not np.isfinite(score):
+                        skipped_error += 1
+                        original_detections -= 1
+                        continue
                     replay_scores.append(score)
                     if score >= threshold:
                         new_detections += 1
@@ -653,7 +673,8 @@ class TrainingValidator:
             return StepResult(
                 name="historical_replay",
                 passed=False,
-                skipped=True,
+                skipped=False,
+                error=str(e),
                 skip_reason=f"Historical replay failed: {e}",
             )
 
@@ -663,24 +684,30 @@ class TrainingValidator:
         camera_id: str,
         threshold: float,
         min_f1: float = 0.0,
+        zone_id: str | None = None,
+        data_root: Path = Path("data"),
     ) -> StepResult:
         """Step 4 (Phase 1): P/R/F1/AUROC/PR-AUC on real human-labeled data.
 
         Loads positives from data/validation/{camera_id}/confirmed/ and negatives
-        from data/baselines/{camera_id}/false_positives/. Skipped when either
-        directory is missing or has fewer than 10 samples. min_f1=0.0 means this
-        step never fails training (advisory only) — tighten later once a baseline
-        F1 is established.
-
-        When skipped, logs an actionable diagnostic identifying which directory
-        is missing or under-populated so operators know how to unlock the step.
+        from data/baselines/{camera_id}/{zone_id}/false_positives/ (or all zones +
+        legacy data/baselines/{camera_id}/false_positives/ when zone_id is None).
+        Skipped when either side is missing or has fewer than 10 samples.
         """
-        # Pre-flight probe: inspect directories up-front so we can log precise
-        # reasons even when evaluate_real_labeled silently returns None. This is
-        # the observability half of "graceful degradation + clear empty state".
-        data_root = Path("data")
+        from argus.validation.recall_test import (
+            evaluate_real_labeled,
+            resolve_false_positive_dirs,
+        )
+
         positive_dir = data_root / "validation" / camera_id / "confirmed"
-        negative_dir = data_root / "baselines" / camera_id / "false_positives"
+        negative_dirs = resolve_false_positive_dirs(
+            data_root, camera_id, zone_id=zone_id,
+        )
+        expected_negative_dir = (
+            data_root / "baselines" / camera_id / zone_id / "false_positives"
+            if zone_id is not None
+            else data_root / "baselines" / camera_id / "false_positives"
+        )
         min_samples = 10
 
         def _count_images(directory: Path) -> int:
@@ -699,41 +726,43 @@ class TrainingValidator:
             return total
 
         pos_count = _count_images(positive_dir)
-        neg_count = _count_images(negative_dir)
+        neg_count = sum(_count_images(d) for d in negative_dirs)
         pos_exists = positive_dir.is_dir()
-        neg_exists = negative_dir.is_dir()
+        neg_exists = bool(negative_dirs)
+        negative_dir_display = (
+            ", ".join(str(d) for d in negative_dirs)
+            if negative_dirs
+            else str(expected_negative_dir)
+        )
 
         try:
-            from argus.validation.recall_test import evaluate_real_labeled
-
             metrics = evaluate_real_labeled(
                 detector,
                 camera_id=camera_id,
+                data_root=data_root,
                 threshold=threshold,
+                zone_id=zone_id,
             )
         except Exception as e:
             logger.error(
                 "validation.real_labeled_failed",
                 camera_id=camera_id,
+                zone_id=zone_id,
                 positive_dir=str(positive_dir),
-                negative_dir=str(negative_dir),
+                negative_dir=negative_dir_display,
                 n_positive=pos_count,
                 n_negative=neg_count,
                 error=str(e),
             )
             return StepResult(
                 name="real_labeled_metrics",
-                passed=True,
-                skipped=True,
+                passed=False,
+                skipped=False,
+                error=str(e),
                 skip_reason=f"Real-labeled evaluation failed: {e}",
             )
 
         if metrics is None:
-            # Diagnose exactly why the evaluator bailed and tell the operator
-            # where to put samples. Three reasons possible:
-            #   (a) positive_dir missing            → no human-confirmed anomalies yet
-            #   (b) negative_dir missing            → no confirmed false positives yet
-            #   (c) both exist but under-populated  → need to label more
             missing_dirs: list[str] = []
             under_populated: list[str] = []
             if not pos_exists:
@@ -741,9 +770,9 @@ class TrainingValidator:
             elif pos_count < min_samples:
                 under_populated.append(f"{positive_dir} has {pos_count}/{min_samples} positives")
             if not neg_exists:
-                missing_dirs.append(str(negative_dir))
+                missing_dirs.append(str(expected_negative_dir))
             elif neg_count < min_samples:
-                under_populated.append(f"{negative_dir} has {neg_count}/{min_samples} negatives")
+                under_populated.append(f"{negative_dir_display} has {neg_count}/{min_samples} negatives")
 
             if missing_dirs:
                 reason = f"Missing directories: {', '.join(missing_dirs)}"
@@ -758,18 +787,19 @@ class TrainingValidator:
             logger.warning(
                 "validation.real_labeled_skipped",
                 camera_id=camera_id,
+                zone_id=zone_id,
                 reason=reason,
                 positive_dir=str(positive_dir),
                 positive_exists=pos_exists,
                 n_positive=pos_count,
-                negative_dir=str(negative_dir),
+                negative_dir=negative_dir_display,
                 negative_exists=neg_exists,
                 n_negative=neg_count,
                 min_required=min_samples,
                 hint=(
                     "Add human-confirmed anomaly images to "
                     f"data/validation/{camera_id}/confirmed/ and dismissed-FP images to "
-                    f"data/baselines/{camera_id}/false_positives/ to enable "
+                    f"{expected_negative_dir}/ to enable "
                     "P/R/F1/AUROC/PR-AUC metrics. Synthetic anomaly PNG objects "
                     "can also be dropped in data/foe_objects/ to unlock "
                     "holdout AUROC + synthetic recall steps."

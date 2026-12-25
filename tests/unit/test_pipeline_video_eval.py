@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -32,13 +33,15 @@ from argus.validation.pipeline_video_eval import (
 )
 
 
-def _write_video(path: Path, frames: int = 8, fps: float = 2.0) -> None:
+def _write_video(
+    path: Path, frames: int = 8, fps: float = 2.0, *, size: tuple[int, int] = (16, 12),
+) -> None:
     writer = cv2.VideoWriter(
-        str(path), cv2.VideoWriter_fourcc(*"MJPG"), fps, (16, 12),
+        str(path), cv2.VideoWriter_fourcc(*"MJPG"), fps, size,
     )
     assert writer.isOpened()
     for index in range(frames):
-        writer.write(np.full((12, 16, 3), index * 10, dtype=np.uint8))
+        writer.write(np.full((size[1], size[0], 3), index * 10, dtype=np.uint8))
     writer.release()
 
 
@@ -614,6 +617,346 @@ def test_pipeline_video_eval_uses_final_alerts_and_warmup(tmp_path: Path) -> Non
     assert result["scene_guard_summary_all"]["usable_coverage_ratio"] == 0.75
 
 
+def test_replay_keeps_motion_review_and_matching_separate_from_event_scoring(tmp_path):
+    from argus.core.diagnostics import StageResult
+    from argus.prefilter.fast_motion import FastMotionDetector
+
+    class Replay(_FakePipeline):
+        def __init__(self):
+            super().__init__()
+            self._fast_motion = FastMotionDetector()
+            self.camera_config.fast_motion = SimpleNamespace(min_confidence=0.60)
+
+        def process_frame(self, frame_data):
+            alert = super().process_frame(frame_data)
+            index = frame_data.frame_number
+            x = 1 + (index - 4) * 5
+            proposals = [] if index not in (4, 5) else [{
+                "bbox": [x, 1, x + 3, 4], "centroid": [x + 1.5, 2.5],
+                "confidence": 0.52, "selected": False,
+            }]
+            self.diagnostics.get_recent(1)[0].stages.append(StageResult(
+                stage_name="fast_motion", duration_ms=1, skipped=True,
+                metadata={"review_candidates": proposals},
+            ))
+            if alert:
+                alert.detected_objects = [{"bbox": [12, 1, 15, 4]}]
+            return alert
+
+    video = tmp_path / "review.avi"
+    _write_video(video, fps=60.0)
+    labels = tmp_path / "labels.json"
+    labels.write_text(json.dumps({"positive_ranges": [{
+        "label": "item", "start_frame": 4, "end_frame": 5,
+        "boxes_by_frame": {"4": [1, 1, 4, 4], "5": [6, 1, 9, 4]},
+    }]}))
+    result = evaluate_pipeline_video(
+        video, config_path=tmp_path / "unused.yaml", camera_id="cam",
+        annotation_path=labels, expected_detection_types=("persistent_change",),
+        warmup_seconds=0, pipeline_factory=lambda **_: Replay(),
+    )
+    assert result["failed_frames"] == []
+    assert result["spatial_review"]["status_counts"] == {"wrong_location": 1}
+    assert result["spatial_review"]["events"][0]["motion"] == {
+        "observed_labeled_frames": 2, "selected_on_target_frames": 0,
+        "comparable_labeled_pairs": 1, "displaced_on_target_pairs": 1,
+    }
+    assert result["fast_motion_review"]["additional_motion_frames"] == 1
+    assert result["frames"][5]["fast_motion_review"]["proposals"][0]["motion"] == "displaced"
+    assert result["frames"][4]["decision"] == "tp"
+    assert result["frames"][5]["decision"] == "fn"
+    assert len(result["alerts"]) == 1
+    json.dumps(result, allow_nan=False)
+
+
+def test_trajectory_summary_excludes_gap_over_ignored_source_frame():
+    from argus.validation.pipeline_video_eval import _summarize_detection_shadow
+
+    records = [{"frame_index": i, "score_eligible": i != 1} for i in range(5)]
+    records[-1]["trajectory_shadow"] = {
+        "state": "reviewed", "duration_ms": 1.4,
+        "proposals": [
+            {"kind": "triple_gap", "frame_ids": [0, 2, 4]},
+            {"kind": "adjacent", "frame_ids": [3, 4]},
+        ],
+    }
+    result = _summarize_detection_shadow(records)
+    assert result["trajectory_shadow"]["observation_counts"] == {"adjacent": 1}
+
+
+@pytest.mark.parametrize("stride", [1, 2])
+def test_pipeline_shadow_evidence_keeps_alerts_separate(tmp_path: Path, stride: int) -> None:
+    from argus.core.diagnostics import StageResult
+
+    class Replay(_FakePipeline):
+        def process_frame(self, frame_data):
+            alert = super().process_frame(frame_data)
+            i = frame_data.frame_number
+            proposals = [{"kind": "triple_gap", "frame_ids": [0, 2, 4]}] if i == 4 else []
+            diag = self.diagnostics.get_recent(1)[0]
+            diag.stages.append(StageResult(
+                "trajectory_shadow", 0.1,
+                metadata={"mode": "shadow", "state": "reviewed", "proposals": proposals},
+            ))
+            if i == 4:
+                diag.stages.append(StageResult(
+                    "reflection_shadow", 1.5, metadata={
+                        "mode": "shadow", "state": "reviewed",
+                        "candidates": [{"matches_background": True}, {"matches_background": False}],
+                    },
+                ))
+            return alert
+
+    video = tmp_path / "review.avi"
+    _write_video(video, fps=60.0)
+    result = evaluate_pipeline_video(
+        video, config_path=tmp_path / "unused.yaml", camera_id="cam",
+        warmup_seconds=0, sample_every=stride, pipeline_factory=lambda **_: Replay(),
+    )
+    assert len(result["alerts"]) == 1 and result["failed_frames"] == []
+    hit = next(r for r in result["frames"] if r["frame_index"] == 4)
+    assert hit["alert_id"] == "a1" and hit["candidate_records"] == []
+    summary = result["detection_shadow"]
+    assert summary["reflection_shadow"]["observation_counts"] == {
+        "matches_background": 1, "unexplained": 1,
+    }
+    assert summary["reflection_shadow"]["frames_with_evidence"] == 1
+    assert summary["reflection_shadow"]["frames_without_stage"] == 8 // stride - 1
+    if stride == 1:
+        assert summary["trajectory_shadow"]["observation_counts"] == {"triple_gap": 1}
+        assert hit["trajectory_shadow"]["proposals"][0]["frame_ids"] == [0, 2, 4]
+    else:
+        assert hit["trajectory_shadow"]["state"] == "unverified_timing"
+        assert summary["trajectory_shadow"]["observation_counts"] == {}
+    json.dumps(result, allow_nan=False)
+
+
+def test_reflection_review_uses_raw_frame_without_altering_alerts_or_scores(
+    tmp_path: Path,
+) -> None:
+    video = tmp_path / "case.avi"
+    _write_video(video, size=(64, 32))
+    labels = tmp_path / "labels.json"
+    labels.write_text(json.dumps({"positive_ranges": [{"start_frame": 4, "end_frame": 5}]}))
+    primary = np.full((32, 64, 3), 160, dtype=np.uint8)
+    alternate = primary.copy()
+    alternate[:, :32] = 20
+    path = tmp_path / "alternate.png"
+    assert cv2.imwrite(str(path), alternate)
+
+    class Replay(_FakePipeline):
+        def initialize(self):
+            self._scene_guard_reference_frame = primary.copy()
+            return True
+
+        def process_frame(self, frame_data):
+            alert = super().process_frame(frame_data)
+            frame_data.frame.fill(255)  # A downstream stage changed its input buffer.
+            if frame_data.frame_number <= 5:
+                candidates = [{"bbox": [4, 4, 24, 24], "observed_this_frame": True}]
+                if frame_data.frame_number == 5:
+                    candidates.append({"bbox": [36, 4, 24, 24], "observed_this_frame": True})
+                self.diagnostics.get_recent(1)[0].add_candidate(
+                    candidate_type="persistent_change", decision="candidate",
+                    evidence={"candidates": candidates},
+                )
+            return alert
+
+    def run(**kwargs):
+        return evaluate_pipeline_video(
+            video, config_path=tmp_path / "unused.yaml", camera_id="cam",
+            annotation_path=labels, warmup_seconds=1.0,
+            pipeline_factory=lambda **_: Replay(), **kwargs,
+        )
+
+    baseline = run()
+    assert "reflection_review" not in baseline
+    assert all("reflection_review" not in row for row in baseline["frames"])
+    result = run(reflection_reference_path=str(path))
+    assert result["reflection_review"] == {
+        "mode": "diagnostic_only",
+        "reference_path": str(path),
+        "reference_sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+        "frames_with_candidates": 2,
+        "frames_with_unexplained_candidates": 1,
+        "state_counts": {"excluded": 2, "scene_blocked": 2, "reviewed": 2, "not_observed": 2},
+    }
+    mixed = result["frames"][5]["reflection_review"]["candidates"]
+    assert [c["matches_background"] for c in mixed] == [True, False]
+    assert result["scene_reference"]["mode"] == "active_profile"
+    for key in ("alerts", "scene_reference", "release_contract", "spatial_review"):
+        assert result[key] == baseline[key]
+    assert result["frames"][4]["decision"] == "tp"
+    assert result["frames"][5]["decision"] == "fn"
+    for row, original in zip(result["frames"], baseline["frames"], strict=True):
+        assert {k: v for k, v in row.items() if k != "reflection_review"} == original
+    json.dumps(result, allow_nan=False)
+
+
+@pytest.mark.parametrize(("shape", "reason"), [((10, 14, 3), "shape"), ((12, 16, 3), "differ")])
+def test_reflection_image_validated_against_final_profile(tmp_path, shape, reason):
+    video = tmp_path / "case.avi"
+    _write_video(video, frames=1)
+    path = tmp_path / "alternate.png"
+    assert cv2.imwrite(str(path), np.full(shape, 120, np.uint8))
+    pipeline = _FakePipeline()
+    pipeline._scene_guard_reference_frame = np.full((12, 16, 3), 120, np.uint8)
+    with pytest.raises(ValueError, match=f"reflection reference.*{reason}"):
+        evaluate_pipeline_video(
+            video, config_path=tmp_path / "unused.yaml", camera_id="cam",
+            pipeline_factory=lambda **_: pipeline, reflection_reference_path=path,
+        )
+    assert not pipeline.scene_references
+    assert pipeline.stats.frames == 0
+
+
+def test_reflection_reference_rechecked_after_replay(tmp_path: Path) -> None:
+    video = tmp_path / "case.avi"
+    _write_video(video, frames=2)
+    path = tmp_path / "alternate.png"
+    assert cv2.imwrite(str(path), np.full((12, 16, 3), 77, np.uint8))
+
+    class Replay(_FakePipeline):
+        def shutdown(self):
+            path.write_bytes(b"changed")
+
+    with pytest.raises(RuntimeError, match="reflection reference changed"):
+        evaluate_pipeline_video(
+            video, config_path=tmp_path / "unused.yaml", camera_id="cam",
+            pipeline_factory=lambda **_: Replay(), reflection_reference_path=path,
+        )
+
+
+def test_static_proposal_review_requires_explicit_alternate_reference(tmp_path: Path):
+    with pytest.raises(ValueError, match="review_static_proposals requires reflection_reference"):
+        evaluate_pipeline_video(
+            tmp_path / "unused.avi", config_path=tmp_path / "unused.yaml", camera_id="cam",
+            review_static_proposals=True,
+        )
+
+
+def test_static_proposal_review_uses_final_references_and_never_changes_scoring(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    video = tmp_path / "source.avi"
+    video.write_bytes(b"synthetic frames")
+    labels = tmp_path / "labels.json"
+    labels.write_text(json.dumps({"positive_ranges": [{"start_frame": 2, "end_frame": 4}]}))
+    primary = np.full((32, 64, 3), 160, dtype=np.uint8)
+    alternate = np.full_like(primary, 75)
+    path = tmp_path / "alternate.png"
+    assert cv2.imwrite(str(path), alternate)
+    calls = []
+
+    def capture(_path):
+        frames = ((True, np.full_like(primary, index * 10)) for index in range(8))
+        return SimpleNamespace(
+            isOpened=lambda: True,
+            get={cv2.CAP_PROP_FPS: 2.0, cv2.CAP_PROP_FRAME_COUNT: 8}.get,
+            read=lambda: next(frames, (False, None)),
+            release=lambda: None,
+        )
+
+    class Replay(_FakePipeline):
+        def initialize(self):
+            self._scene_guard_reference_frame = primary.copy()
+            return True
+
+        def process_frame(self, frame_data):
+            alert = super().process_frame(frame_data)
+            frame_data.frame.fill(255)
+            return alert
+
+    class Reviewer:
+        def __init__(self, reference, other, *, sample_every):
+            np.testing.assert_array_equal(reference, primary)
+            np.testing.assert_array_equal(other, alternate)
+            assert sample_every == 2
+            calls.append("init")
+
+        def review_frame(self, raw, record):
+            index = record["frame_index"]
+            calls.append(index)
+            assert np.all(raw == index * 10)
+            assert record["reflection_review"]["candidates"] == []
+            assert record["candidate_records"] == []
+            if not record["score_eligible"]:
+                return {"state": "excluded", "proposals": []}
+            if not record["scene_guard"]["usable"]:
+                return {"state": "scene_blocked", "proposals": []}
+            return {"state": "reviewed", "proposals": [
+                {"kind": "small", "bbox": [4, 2, 15, 14]},
+                {"kind": "small", "bbox": [18, 5, 30, 17]},
+                {"kind": "color", "bbox": [32, 8, 44, 25]},
+            ]}
+
+    monkeypatch.setattr(cv2, "VideoCapture", capture)
+    monkeypatch.setitem(
+        sys.modules,
+        "argus.validation.static_review",
+        SimpleNamespace(StaticProposalReviewer=Reviewer),
+    )
+
+    def run(**kwargs):
+        return evaluate_pipeline_video(
+            video, config_path=tmp_path / "unused.yaml", camera_id="cam",
+            annotation_path=labels, warmup_seconds=1.0, sample_every=2,
+            reflection_reference_path=path, pipeline_factory=lambda **_: Replay(), **kwargs,
+        )
+
+    baseline = run()
+    assert calls == []
+    assert "static_proposal_review" not in baseline
+    result = run(review_static_proposals=True)
+    assert calls == ["init", 0, 2, 4, 6]
+    assert result["static_proposal_review"] == {
+        "mode": "diagnostic_only",
+        "state_counts": {"excluded": 1, "reviewed": 1, "scene_blocked": 2},
+        "frames_with_proposals": 1,
+        "proposal_counts_by_kind": {"small": 2, "color": 1},
+    }
+    assert len(result["alerts"]) == 1
+    assert result["frames"][1]["decision"] == "fn"
+    for key in (
+        "alerts", "metrics", "release_contract", "spatial_review", "reflection_review",
+        "scene_reference", "false_positive_frames", "false_negative_frames",
+    ):
+        assert result[key] == baseline[key]
+    for row, original in zip(result["frames"], baseline["frames"], strict=True):
+        assert {k: v for k, v in row.items() if k != "static_proposal_review"} == original
+    json.dumps(result, allow_nan=False)
+
+
+def test_replay_serializes_only_the_current_frame_applied_homography(tmp_path: Path) -> None:
+    from argus.core.diagnostics import StageResult
+
+    matrix = [[1.0, 0.0, 1.75], [0.0, 1.0, -2.0], [0.001, 0.0, 1.0]]
+
+    class Replay(_FakePipeline):
+        def process_frame(self, frame_data):
+            alert = super().process_frame(frame_data)
+            index = frame_data.frame_number
+            metadata = {"geometry_normalization_applied": index != 2}
+            if index != 3:
+                metadata["homography"] = matrix
+            self.diagnostics.get_recent(1)[0].stages.append(StageResult(
+                stage_name="scene_guard", duration_ms=1, metadata=metadata,
+            ))
+            return alert
+
+    video = tmp_path / "warped.avi"
+    _write_video(video, frames=4)
+    result = evaluate_pipeline_video(
+        video, config_path=tmp_path / "unused.yaml", camera_id="cam",
+        warmup_seconds=0, pipeline_factory=lambda **_: Replay(),
+    )
+    assert result["failed_frames"] == []
+    guards = [row["scene_guard"] for row in result["frames"]]
+    assert [g.get("homography") for g in guards] == [matrix, matrix, None, None]
+    assert all("homography" not in g for g in guards[2:])
+    json.dumps(result, allow_nan=False)
+
+
 def test_pipeline_video_eval_serializes_all_zone_alerts(tmp_path: Path) -> None:
     video = tmp_path / "case.avi"
     _write_video(video)
@@ -1178,6 +1521,77 @@ def test_pipeline_video_eval_rejects_stale_diagnostic_after_swallowed_error(
     }]
     assert 3 not in {record["frame_index"] for record in result["frames"]}
     assert result["scene_guard_summary"]["observed_frames"] == 4
+
+
+@pytest.mark.parametrize("glint", [False, True])
+def test_glass_shadow_keeps_peer_alerts_separate_and_preserves_eligibility(tmp_path, glint):
+    video = tmp_path / "case.avi"
+    _write_video(video, frames=6, fps=30)
+    branch = SimpleNamespace(
+        state="graded", alerts=[], failures=0, proposals=[], fast_paths=[], glint_rejections=[],
+    )
+    peer = _FakePipeline()
+    closed = []
+
+    class ShadowReplay(_FakePipeline):
+        def attach_glass_alert_shadow(
+            self, other, *, recover_fast, suppress_glints=False, suppress_stationary=False,
+            multilight=False, short_residue=False, normalize_motion=False, glass_regions=None,
+            recover_partial=False,
+        ):
+            assert other is peer and recover_fast
+            assert normalize_motion == recover_partial == glint
+            assert suppress_glints == glint
+            assert suppress_stationary == glint
+            assert multilight == short_residue == glint
+            return branch
+
+        def process_frame(self, data):
+            alarm = super().process_frame(data)
+            branch.alerts = [alarm] if alarm else []
+            return None
+
+        def shutdown(self):
+            closed.append("main")
+
+    peer.shutdown = lambda: closed.append("peer")
+    primary = ShadowReplay()
+    normalized = []
+    primary._fast_motion = SimpleNamespace(enable_scale_normalization=lambda: normalized.append(True))
+    pair = iter([primary, peer])
+    result = evaluate_pipeline_video(
+        video, config_path=tmp_path / "unused.yaml", camera_id="cam", warmup_seconds=0,
+        pipeline_factory=lambda **kwargs: next(pair),
+        glass_alert_shadow=True, recover_fast_shadow=True,
+        suppress_glints_shadow=glint,
+        suppress_stationary_shadow=glint,
+        multilight_shadow=glint, short_residue_shadow=glint,
+        normalize_motion_shadow=glint, recover_partial_shadow=glint,
+    )
+    assert set(closed) == {"main", "peer"}
+    assert result["alerts"] == []
+    shadow = result["glass_alert_shadow"]
+    assert shadow["failures"] == 0 and shadow["recovered_motion_enabled"]
+    assert shadow["glint_filter_enabled"] == glint
+    assert shadow["stationary_filter_enabled"] == glint
+    assert shadow["multilight_enabled"] == shadow["short_residue_enabled"] == glint
+    assert shadow["motion_normalized"] == shadow["partial_recovery_enabled"] == glint
+    assert len(normalized) == int(glint)
+    assert len(shadow["alerts"]) == 1
+    assert shadow["alerts"][0]["score_eligible"]
+    assert result["frames"][4]["glass_alert_shadow"]["alerts"] == shadow["alerts"]
+    assert not result["frames"][5]["glass_alert_shadow"]["alerts"]
+
+
+@pytest.mark.parametrize(("enabled", "stride"), [(False, 1), (True, 2)])
+def test_fast_shadow_requires_explicit_full_rate_replay(tmp_path, enabled, stride):
+    video = tmp_path / "case.avi"
+    _write_video(video)
+    with pytest.raises(ValueError, match="full-rate"):
+        evaluate_pipeline_video(
+            video, config_path=tmp_path / "unused.yaml", camera_id="cam", sample_every=stride,
+            glass_alert_shadow=enabled, recover_fast_shadow=True,
+        )
 
 
 def test_ignore_ranges_skip_scoring_but_preserve_pipeline_sequence(

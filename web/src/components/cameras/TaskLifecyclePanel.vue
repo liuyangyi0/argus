@@ -1,7 +1,6 @@
 <script setup lang="ts">
 import { computed, onUnmounted, ref, watch } from 'vue'
-import { getActivePinia } from 'pinia'
-import { useAuthStore } from '../../stores/useAuthStore'
+import { useOptionalAuthStore } from '../../stores/useAuthStore'
 import { getTaskWorkflows, importTaskCandidate, type AnalysisTask } from '../../api/analysisTasks'
 import {
   getTaskEvents, reviewTaskEvent, getTaskEventReplay, taskEventEvidenceUrl,
@@ -12,13 +11,13 @@ import {
 } from '../../api/taskLifecycle'
 import type { TaskCandidateImportRequest, TaskReleaseRequest } from '../../types/generated-openapi'
 import { extractErrorMessage } from '../../utils/error'
+import { randomUUID } from '../../utils/uuid'
 import { useWebSocket } from '../../composables/useWebSocket'
 import { useTrainingCandidateLedger, type TrainingCandidateDraft } from '../../composables/useTrainingCandidateLedger'
 
 const props = defineProps<{ task: AnalysisTask; bundleId?: string }>()
 const emit = defineEmits<{ refresh: [] }>()
-const pinia = getActivePinia()
-const auth = pinia ? useAuthStore(pinia) : null
+const auth = useOptionalAuthStore()
 const username = computed(() => auth?.currentUser?.username ?? '')
 const role = computed(() => auth?.currentUser?.role ?? '')
 const canManage = computed(() => !!username.value && ['admin', 'engineer'].includes(auth?.currentUser?.role ?? ''))
@@ -326,7 +325,7 @@ async function readTrainingCapabilities() {
 }
 function key(action: string, payload: unknown): string {
   const identity = JSON.stringify([props.task.task_id, action, payload])
-  if (!keys.has(identity)) keys.set(identity, crypto.randomUUID())
+  if (!keys.has(identity)) keys.set(identity, randomUUID())
   return keys.get(identity)!
 }
 function current(token: number, id: string) { return !disposed && token === generation && id === props.task.task_id }

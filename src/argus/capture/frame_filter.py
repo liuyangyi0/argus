@@ -110,13 +110,34 @@ class FrameFilter:
         if self._config.enable_person_filter:
             self._check_persons(frame, result)
 
+        resized = cv2.resize(gray, (256, 256))
         if self._config.enable_dedup_filter:
-            if not self._check_dedup(gray, result):
-                return result
+            # Compare-and-recheck eliminates the TOCTOU window where two
+            # concurrent callers pass dedup against the same previous frame
+            # before either commits _last_accepted_gray.
+            while True:
+                with self._lock:
+                    prev = self._last_accepted_gray
+                    if prev is None:
+                        result.ssim_score = 0.0
+                        self._last_accepted_gray = resized
+                        return result
+
+                ssim_val = self._compute_ssim(prev, resized)
+                with self._lock:
+                    if self._last_accepted_gray is not prev:
+                        continue
+                    result.ssim_score = ssim_val
+                    if ssim_val >= self._config.dedup_ssim_threshold:
+                        result.accepted = False
+                        result.reason = "duplicate"
+                        return result
+                    self._last_accepted_gray = resized
+                    return result
 
         # Frame accepted — store for future dedup comparison
         with self._lock:
-            self._last_accepted_gray = cv2.resize(gray, (256, 256))
+            self._last_accepted_gray = resized
 
         return result
 

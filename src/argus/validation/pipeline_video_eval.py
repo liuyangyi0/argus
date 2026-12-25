@@ -29,6 +29,10 @@ from argus.core.pipeline import (
     PipelineMode,
     _frame_content_sha256,
 )
+from argus.prefilter.fast_motion import FastMotionDetector
+from argus.prefilter.glass_regions import GlassRegions
+from argus.validation.motion_review import REVIEW_FLOOR, review_frame, summarize_motion_review
+from argus.validation.spatial_review import review_alert_locations
 from argus.validation.video_eval import load_video_annotations
 
 
@@ -971,6 +975,89 @@ def _load_scene_reference(
     }
 
 
+def _summarize_reflection_review(
+    records: list[dict[str, Any]], reference_path: Path, reference_sha256: str,
+) -> dict[str, Any]:
+    """Count a mixed frame as unexplained if any candidate remains."""
+    states: Counter[str] = Counter()
+    with_candidates = unexplained = 0
+    for record in records:
+        review = record["reflection_review"]
+        states[review["state"]] += 1
+        candidates = review["candidates"]
+        if review["state"] == "reviewed" and candidates:
+            with_candidates += 1
+            unexplained += int(any(c["matches_background"] is not True for c in candidates))
+    return {
+        "mode": "diagnostic_only",
+        "reference_path": str(reference_path),
+        "reference_sha256": reference_sha256,
+        "state_counts": dict(states),
+        "frames_with_candidates": with_candidates,
+        "frames_with_unexplained_candidates": unexplained,
+    }
+
+
+def _summarize_static_proposal_review(records: list[dict[str, Any]]) -> dict[str, Any]:
+    """Count diagnostic frames and individual proposals separately."""
+    states: Counter[str] = Counter()
+    kinds: Counter[str] = Counter()
+    with_proposals = 0
+    for record in records:
+        review = record["static_proposal_review"]
+        states[review["state"]] += 1
+        proposals = review["proposals"]
+        with_proposals += int(bool(proposals))
+        kinds.update(proposal["kind"] for proposal in proposals)
+    return {
+        "mode": "diagnostic_only",
+        "state_counts": dict(states),
+        "frames_with_proposals": with_proposals,
+        "proposal_counts_by_kind": dict(kinds),
+    }
+
+
+def _summarize_detection_shadow(records: list[dict[str, Any]]) -> dict[str, Any]:
+    """Count diagnostic observations separately from final alert outcomes."""
+    summary = {}
+    eligible = {r["frame_index"] for r in records if r["score_eligible"]}
+    for name in ("trajectory_shadow", "reflection_shadow"):
+        states: Counter[str] = Counter()
+        counts: Counter[str] = Counter()
+        durations = []
+        with_evidence = 0
+        for record in records:
+            if record["frame_index"] not in eligible or name not in record:
+                continue
+            observation = record[name]
+            states[observation["state"]] += 1
+            durations.append(observation["duration_ms"])
+            if name == "trajectory_shadow":
+                items = [
+                    p for p in observation["proposals"]
+                    # A tentative gap must not jump over an excluded source frame.
+                    if all(i in eligible for i in range(p["frame_ids"][0], p["frame_ids"][-1]+1))
+                ]
+                counts.update(p["kind"] for p in items)
+            else:
+                items = observation["candidates"]
+                counts.update(
+                    "matches_background" if p["matches_background"] else "unexplained"
+                    for p in items
+                )
+            with_evidence += int(bool(items))
+        if states:
+            summary[name] = {
+                "mode": "shadow",
+                "state_counts": dict(states),
+                "frames_without_stage": len(eligible) - len(durations),
+                "frames_with_evidence": with_evidence,
+                "observation_counts": dict(counts),
+                "stage_p95_ms": round(float(np.percentile(durations, 95)), 4),
+            }
+    return summary
+
+
 def evaluate_pipeline_video(
     video_path: str | Path,
     *,
@@ -985,6 +1072,18 @@ def evaluate_pipeline_video(
     scene_reference_path: str | Path | None = None,
     scene_reference_frame_index: int = 0,
     scene_profile_id: str | None = None,
+    reflection_reference_path: str | Path | None = None,
+    review_static_proposals: bool = False,
+    glass_alert_shadow: bool = False,
+    recover_fast_shadow: bool = False,
+    suppress_glints_shadow: bool = False,
+    suppress_stationary_shadow: bool = False,
+    multilight_shadow: bool = False,
+    short_residue_shadow: bool = False,
+    normalize_motion_shadow: bool = False,
+    recover_partial_shadow: bool = False,
+    glass_regions: GlassRegions | None = None,
+    expected_detection_types: tuple[str, ...] = (),
     pipeline_factory: Callable[..., Any] = create_pipeline,
 ) -> dict[str, Any]:
     """Replay a video through the complete production decision pipeline.
@@ -997,6 +1096,11 @@ def evaluate_pipeline_video(
     supplied for an equivalent approved reference. Technical binding alone is
     diagnostic: release approval additionally requires the active immutable
     profile to carry the explicit ``operator_approved: true`` metadata flag.
+
+    An optional second empty-scene image enables reflection review on the
+    recorded candidates only. It never enters the pipeline or scene profile.
+    Set review_static_proposals to use the same two images for a separate
+    diagnostic search, including frames without existing static candidates.
     """
     if sample_every < 1:
         raise ValueError("sample_every must be >= 1")
@@ -1004,6 +1108,23 @@ def evaluate_pipeline_video(
         raise ValueError("max_frames must be >= 1 when provided")
     if warmup_seconds < 0:
         raise ValueError("warmup_seconds must be >= 0")
+    if review_static_proposals and reflection_reference_path is None:
+        raise ValueError("review_static_proposals requires reflection_reference_path")
+    if recover_partial_shadow and not normalize_motion_shadow:
+        raise ValueError("partial links require normalized motion")
+    if normalize_motion_shadow and not recover_fast_shadow:
+        raise ValueError("motion normalization requires fast recovery")
+    if glass_regions is not None:
+        if not glass_alert_shadow or glass_regions.camera_id != camera_id:
+            raise ValueError("glass regions require a matching shadow camera")
+    if recover_fast_shadow and (not glass_alert_shadow or sample_every != 1):
+        raise ValueError("fast recovery requires a full-rate glass alert shadow")
+    if suppress_glints_shadow and not recover_fast_shadow:
+        raise ValueError("glint review requires fast recovery")
+    if suppress_stationary_shadow and not suppress_glints_shadow:
+        raise ValueError("stationary review requires glint review")
+    if (multilight_shadow or short_residue_shadow) and not suppress_stationary_shadow:
+        raise ValueError("multi-light and short residue checks require stationary review")
 
     video = Path(video_path)
     config_file = Path(config_path)
@@ -1026,60 +1147,92 @@ def evaluate_pipeline_video(
         frame_index=scene_reference_frame_index,
     )
     capture = cv2.VideoCapture(str(video))
-    if not capture.isOpened():
-        raise FileNotFoundError(f"could not open video: {video}")
-    reported_fps = float(capture.get(cv2.CAP_PROP_FPS) or 0.0)
-    source_fps_available = bool(math.isfinite(reported_fps) and reported_fps > 0.0)
-    # Keep diagnostic replay possible for malformed containers, but expose the
-    # assumption explicitly so a release gate can never treat it as complete
-    # timing evidence.
-    fps = reported_fps if source_fps_available else 30.0
-    reported_total_frames = float(capture.get(cv2.CAP_PROP_FRAME_COUNT) or 0.0)
-    source_total_frames_known = bool(
-        math.isfinite(reported_total_frames) and reported_total_frames > 0.0
-    )
-    total_frames = int(reported_total_frames) if source_total_frames_known else 0
-    annotations = (
-        load_video_annotations(annotation_path, fps=fps)
-        if annotation_path is not None
-        else None
-    )
-    requested_model_path = Path(model_path) if model_path is not None else None
-    pipeline_kwargs = {
-        "config_path": Path(config_path),
-        "camera_id": camera_id,
-        "video_path": video,
-        "model_path": requested_model_path,
-    }
-    if model_version_id is not None:
-        pipeline_kwargs["model_version_id"] = model_version_id
-    pipeline = pipeline_factory(
-        **pipeline_kwargs,
-    )
-    clock = VirtualVideoClock()
-    records: list[dict[str, Any]] = []
-    scene_guard_records: list[dict[str, Any]] = []
-    alerts: list[dict[str, Any]] = []
-    failed_frames: list[dict[str, Any]] = []
-    ignored_frames = 0
-    warmup_frames = 0
-    excluded_frames = 0
-    raw_frame_index = 0
-    source_exhausted = False
-    truncated_by_max_frames = False
-    source_read_error = False
-    activated = False
-    processing_started = time.perf_counter()
-    runtime_model_version: str | None = None
-    model_identity: dict[str, Any] = {}
-    production_parity: dict[str, Any] = {}
-    candidate_confirmation_contract: dict[str, Any] = {}
-    release_contract: dict[str, Any] = {}
-
+    pipeline = None
+    shadow_peer = None
     try:
+        if not capture.isOpened():
+            raise FileNotFoundError(f"could not open video: {video}")
+        reported_fps = float(capture.get(cv2.CAP_PROP_FPS) or 0.0)
+        source_fps_available = bool(math.isfinite(reported_fps) and reported_fps > 0.0)
+        # Keep diagnostic replay possible for malformed containers, but expose the
+        # assumption explicitly so a release gate can never treat it as complete
+        # timing evidence.
+        fps = reported_fps if source_fps_available else 30.0
+        reported_total_frames = float(capture.get(cv2.CAP_PROP_FRAME_COUNT) or 0.0)
+        source_total_frames_known = bool(
+            math.isfinite(reported_total_frames) and reported_total_frames > 0.0
+        )
+        total_frames = int(reported_total_frames) if source_total_frames_known else 0
+        annotations = (
+            load_video_annotations(annotation_path, fps=fps)
+            if annotation_path is not None
+            else None
+        )
+        requested_model_path = Path(model_path) if model_path is not None else None
+        pipeline_kwargs = {
+            "config_path": Path(config_path),
+            "camera_id": camera_id,
+            "video_path": video,
+            "model_path": requested_model_path,
+        }
+        if model_version_id is not None:
+            pipeline_kwargs["model_version_id"] = model_version_id
+        pipeline = pipeline_factory(
+            **pipeline_kwargs,
+        )
+        clock = VirtualVideoClock()
+        records: list[dict[str, Any]] = []
+        scene_guard_records: list[dict[str, Any]] = []
+        alerts: list[dict[str, Any]] = []
+        failed_frames: list[dict[str, Any]] = []
+        ignored_frames = 0
+        warmup_frames = 0
+        excluded_frames = 0
+        raw_frame_index = 0
+        source_exhausted = False
+        truncated_by_max_frames = False
+        source_read_error = False
+        activated = False
+        processing_started = time.perf_counter()
+        runtime_model_version: str | None = None
+        model_identity: dict[str, Any] = {}
+        production_parity: dict[str, Any] = {}
+        candidate_confirmation_contract: dict[str, Any] = {}
+        release_contract: dict[str, Any] = {}
+        review_floor: float | None = None
+        alternate_frame: np.ndarray | None = None
+        static_reviewer = None
+        glass = None
+        shadow_alerts: list[dict[str, Any]] = []
+
         with patch("time.monotonic", clock.monotonic), patch("time.time", clock.time):
             if not pipeline.initialize():
                 raise RuntimeError("pipeline initialization failed")
+            if glass_alert_shadow:
+                if recover_fast_shadow and not source_fps_available:
+                    raise ValueError("fast recovery requires a source frame rate")
+                shadow_peer = pipeline_factory(**pipeline_kwargs)
+                if normalize_motion_shadow:
+                    # This changes shared observations in this offline evaluation only.
+                    if getattr(pipeline, "_fast_motion", None) is None:
+                        raise ValueError("normalized motion requires an enabled fast detector")
+                    pipeline._fast_motion.enable_scale_normalization()
+                glass = pipeline.attach_glass_alert_shadow(
+                    shadow_peer, recover_fast=recover_fast_shadow,
+                    suppress_glints=suppress_glints_shadow,
+                    suppress_stationary=suppress_stationary_shadow,
+                    multilight=multilight_shadow, short_residue=short_residue_shadow,
+                    normalize_motion=normalize_motion_shadow, glass_regions=glass_regions,
+                    recover_partial=recover_partial_shadow,
+                )
+            if isinstance(pipeline, DetectionPipeline):
+                pipeline._record_scene_homography = True
+            # Observe the same aligned, masked image as the live fast detector.
+            # The optional proposals never enter the alert or candidate streams.
+            fast = getattr(pipeline, "_fast_motion", None)
+            if isinstance(fast, FastMotionDetector):
+                review_floor = min(REVIEW_FLOOR, pipeline.camera_config.fast_motion.min_confidence)
+                fast.enable_candidate_review(review_floor)
             set_scene_reference = getattr(pipeline, "set_scene_reference", None)
             if not callable(set_scene_reference):
                 raise TypeError("pipeline does not provide set_scene_reference()")
@@ -1162,6 +1315,35 @@ def evaluate_pipeline_video(
                         or f"profile:{configured_profile_id}"
                     ),
                 }
+            if reflection_reference_path is not None:
+                from argus.validation.reflection_review import (
+                    review_frame as review_reflection_frame,
+                )
+
+                # Compare against the final selected profile, which can
+                # supersede the frame decoded from the input video.
+                alternate_path = Path(reflection_reference_path)
+                # Decode the exact bytes that were hashed before binding them
+                # to the runtime observer. Retain the end-of-replay file check.
+                alternate_bytes = alternate_path.read_bytes()
+                alternate_sha256 = hashlib.sha256(alternate_bytes).hexdigest()
+                alternate_frame = (
+                    cv2.imdecode(np.frombuffer(alternate_bytes, np.uint8), cv2.IMREAD_COLOR)
+                    if alternate_bytes else None
+                )
+                del alternate_bytes
+                if alternate_frame is None:
+                    raise ValueError("could not decode reflection reference image")
+                if alternate_frame.shape != reference_frame.shape:
+                    raise ValueError("reflection reference must match the scene reference shape")
+                if np.array_equal(alternate_frame, reference_frame):
+                    raise ValueError("reflection reference must differ from the scene reference")
+                if review_static_proposals:
+                    from argus.validation.static_review import StaticProposalReviewer
+
+                    static_reviewer = StaticProposalReviewer(
+                        reference_frame, alternate_frame, sample_every=sample_every,
+                    )
             effective_profile_id = (
                 str(scene_profile_id)
                 if scene_profile_id is not None
@@ -1258,6 +1440,11 @@ def evaluate_pipeline_video(
                     "model_version_id": scene_reference["bound_model_version"],
                 },
             )
+            if alternate_frame is not None and isinstance(pipeline, DetectionPipeline):
+                pipeline._detection_shadow.bind(
+                    reference_frame, selected_reference_sha256,
+                    replay_image=alternate_frame, replay_image_sha256=alternate_sha256,
+                )
             if warmup_seconds == 0:
                 pipeline.set_mode(PipelineMode.ACTIVE)
                 activated = True
@@ -1299,6 +1486,8 @@ def evaluate_pipeline_video(
                 else:
                     exclusion_reason = None
                 score_eligible = exclusion_reason is None
+                # A pipeline stage can modify the input buffer in place.
+                raw_frame = frame.copy() if alternate_frame is not None else None
                 try:
                     alert = pipeline.process_frame(FrameData(
                         frame=frame,
@@ -1331,16 +1520,13 @@ def evaluate_pipeline_video(
                     })
                     continue
                 score = float(diagnostic.get("anomaly_score") or 0.0)
-                scene_stage_metadata: dict[str, Any] = {}
-                for stage in reversed(diagnostic.get("stages") or []):
-                    if not isinstance(stage, dict):
-                        continue
-                    if stage.get("stage_name") != "scene_guard":
-                        continue
-                    metadata = stage.get("metadata")
-                    if isinstance(metadata, dict):
-                        scene_stage_metadata = metadata
-                    break
+                stages = {
+                    stage.get("stage_name"): stage for stage in diagnostic.get("stages") or []
+                    if isinstance(stage, dict)
+                }
+                fast_stage = stages.get("fast_motion")
+                metadata = stages.get("scene_guard", {}).get("metadata")
+                scene_stage_metadata = metadata if isinstance(metadata, dict) else {}
                 get_scene_status = getattr(pipeline, "get_scene_guard_status", None)
                 if callable(get_scene_status):
                     maybe_scene_status = get_scene_status()
@@ -1395,6 +1581,11 @@ def evaluate_pipeline_video(
                             or "not_reported"
                         ),
                     }
+                # Geometry belongs to this frame's stage, never to the latest
+                # guard status, which can also describe an unapplied estimate.
+                homography = scene_stage_metadata.get("homography")
+                if scene_status["geometry_normalization_applied"] and homography is not None:
+                    scene_status["homography"] = homography
                 scene_guard_records.append({
                     "scene_guard": scene_status,
                     "score_eligible": score_eligible,
@@ -1432,6 +1623,36 @@ def evaluate_pipeline_video(
                         diagnostic.get("suppression_reason") if diagnostic else None
                     ),
                 }
+                if glass is not None:
+                    graded = [
+                        dict(_serialize_alert(a, timestamp_sec), score_eligible=score_eligible,
+                             exclusion_reason=exclusion_reason)
+                        for a in glass.alerts
+                    ]
+                    shadow_alerts.extend(graded)
+                    record["glass_alert_shadow"] = {
+                        "state": glass.state,
+                        "alerts": graded,
+                        "static_proposals": len(glass.proposals),
+                        "fast_proposals": len(glass.fast_paths),
+                        "glint_rejections": glass.glint_rejections if suppress_glints_shadow else [],
+                        "region_decisions": getattr(glass, "region_decisions", []),
+                    }
+                for name in ("reflection_shadow", "trajectory_shadow"):
+                    if name in stages:
+                        stage = stages[name]
+                        observation = dict(stage["metadata"])
+                        if name == "trajectory_shadow" and (
+                            not source_fps_available or sample_every != 1
+                        ):
+                            observation.update(state="unverified_timing", proposals=[])
+                        record[name] = {**observation, "duration_ms": stage["duration_ms"]}
+                # PhaseCorrelator reports outliers even when it returns the raw frame.
+                # Record only the translation actually applied to detector coordinates.
+                if "alignment" in stages:
+                    dx, dy = diagnostic.get("alignment_shift_px") or (0.0, 0.0)
+                    if 0 < max(abs(dx), abs(dy)) <= pipeline.camera_config.alignment.max_shift_px:
+                        record["alignment_shift_px"] = [dx, dy]
                 if emitted_alerts:
                     serialized_alerts = []
                     for emitted_alert in emitted_alerts:
@@ -1454,13 +1675,29 @@ def evaluate_pipeline_video(
                         item["detection_type"] for item in serialized_alerts
                     ]
                     record["alert_count"] = len(serialized_alerts)
+                if review_floor is not None:
+                    record["fast_motion_review"] = review_frame(
+                        fast_stage, record, records[-1] if records else None,
+                        fps=reported_fps if source_fps_available else None,
+                    )
+                if raw_frame is not None and alternate_frame is not None:
+                    record["reflection_review"] = review_reflection_frame(
+                        raw_frame, reference_frame, alternate_frame, record,
+                    )
+                    if static_reviewer is not None:
+                        record["static_proposal_review"] = static_reviewer.review_frame(
+                            raw_frame, record,
+                        )
                 records.append(record)
     finally:
         capture.release()
-        try:
-            pipeline.shutdown()
-        except Exception:
-            pass
+        if pipeline is not None:
+            try:
+                pipeline.shutdown()
+            except Exception:
+                pass
+        if shadow_peer is not None and shadow_peer is not pipeline:
+            shadow_peer.shutdown()
 
     final_source_video_sha256 = _stream_sha256(video)
     final_annotation_sha256 = (
@@ -1470,6 +1707,8 @@ def evaluate_pipeline_video(
         raise RuntimeError("source video changed during evaluation")
     if final_annotation_sha256 != annotation_sha256:
         raise RuntimeError("annotation changed during evaluation")
+    if alternate_frame is not None and _stream_sha256(alternate_path) != alternate_sha256:
+        raise RuntimeError("reflection reference changed during evaluation")
     if (
         _evidence_artifact_sha256_if_exists(config_file)
         != config_artifact_sha256
@@ -1518,7 +1757,7 @@ def evaluate_pipeline_video(
         score_eligible_scene_guard_records,
         sample_period_seconds=sample_period_seconds,
     )
-    return {
+    result = {
         "schema_version": PIPELINE_VIDEO_EVAL_SCHEMA_VERSION,
         "evaluation_origin": "fresh",
         "evaluation_mode": "pipeline",
@@ -1591,6 +1830,38 @@ def evaluate_pipeline_video(
         ),
         "pipeline_stats": pipeline.stats.snapshot(),
     }
+    if glass is not None:
+        result["glass_alert_shadow"] = {
+            "mode": "isolated_zone_grading",
+            "recovered_motion_enabled": recover_fast_shadow,
+            "glint_filter_enabled": suppress_glints_shadow,
+            "stationary_filter_enabled": suppress_stationary_shadow,
+            "multilight_enabled": multilight_shadow,
+            "short_residue_enabled": short_residue_shadow,
+            "motion_normalized": normalize_motion_shadow,
+            "partial_recovery_enabled": recover_partial_shadow,
+            "glass_regions": glass_regions.model_dump(mode="json") if glass_regions else None,
+            "failures": glass.failures,
+            "alerts": shadow_alerts,
+        }
+    if raw_annotation is not None:
+        result["spatial_review"] = review_alert_locations(
+            result, raw_annotation, expected_types=set(expected_detection_types),
+        )
+    if review_floor is not None:
+        result["fast_motion_review"] = summarize_motion_review(
+            records, floor=review_floor, source_fps=reported_fps if source_fps_available else None,
+            sample_every=sample_every,
+        )
+    if alternate_frame is not None:
+        result["reflection_review"] = _summarize_reflection_review(
+            records, alternate_path, alternate_sha256,
+        )
+    if static_reviewer is not None:
+        result["static_proposal_review"] = _summarize_static_proposal_review(records)
+    if shadow := _summarize_detection_shadow(records):
+        result["detection_shadow"] = shadow
+    return result
 
 
 __all__ = [

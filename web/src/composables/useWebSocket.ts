@@ -1,4 +1,4 @@
-import { ref, onUnmounted, type Ref } from 'vue'
+import { ref, onUnmounted, onActivated, onDeactivated, onScopeDispose, getCurrentInstance, getCurrentScope, type Ref } from 'vue'
 import {
   DEFAULT_WS_FALLBACK_INTERVAL_MS,
   DEFAULT_WS_RECONCILE_INTERVAL_MS,
@@ -74,6 +74,12 @@ interface UseWebSocketOptions<TData = unknown> {
   fallbackInterval?: number
   /** REST reconciliation interval while WS is healthy (default 60000). */
   reconcileInterval?: number
+  /**
+   * Bind lifecycle to the enclosing effect scope (e.g. a Pinia store) rather
+   * than the currently active component instance, so unmounting the first
+   * caller component never terminates a shared store subscription.
+   */
+  persistent?: boolean
 }
 
 function getCookie(name: string): string | null {
@@ -566,9 +572,13 @@ function resubscribe() {
 }
 
 function addSubscriber(sub: Subscriber) {
+  if (subscribers.has(sub.id)) return
   subscribers.set(sub.id, sub)
   installNetworkListeners()
   startReconciliation(sub)
+  if (globalFallbackMode.value) {
+    startFallbackPolling(sub)
+  }
   if (!ws || ws.readyState === WebSocket.CLOSED) {
     retryCount = 0
     wsConnect()
@@ -579,11 +589,12 @@ function addSubscriber(sub: Subscriber) {
 
 function removeSubscriber(id: number) {
   const sub = subscribers.get(id)
-  if (sub && sub.fallbackTimer !== null) {
+  if (!sub) return
+  if (sub.fallbackTimer !== null) {
     clearInterval(sub.fallbackTimer)
     sub.fallbackTimer = null
   }
-  if (sub && sub.reconcileTimer !== null) {
+  if (sub.reconcileTimer !== null) {
     clearInterval(sub.reconcileTimer)
     sub.reconcileTimer = null
   }
@@ -605,6 +616,7 @@ export function useWebSocket<TData = unknown>(options: UseWebSocketOptions<TData
     fallbackPoll,
     fallbackInterval = DEFAULT_WS_FALLBACK_INTERVAL_MS,
     reconcileInterval = DEFAULT_WS_RECONCILE_INTERVAL_MS,
+    persistent = false,
   } = options
 
   const connected = globalConnected
@@ -629,11 +641,32 @@ export function useWebSocket<TData = unknown>(options: UseWebSocketOptions<TData
     pollInFlight: false,
   }
 
+  let subscribed = true
   addSubscriber(sub)
 
-  onUnmounted(() => {
+  const unsubscribe = () => {
+    if (!subscribed) return
+    subscribed = false
     removeSubscriber(subId)
-  })
+  }
+
+  const resubscribeActive = () => {
+    if (subscribed) return
+    subscribed = true
+    addSubscriber(sub)
+  }
+
+  if (persistent) {
+    if (getCurrentScope()) {
+      onScopeDispose(unsubscribe)
+    }
+  } else if (getCurrentInstance()) {
+    onDeactivated(unsubscribe)
+    onActivated(resubscribeActive)
+    onUnmounted(unsubscribe)
+  } else if (getCurrentScope()) {
+    onScopeDispose(unsubscribe)
+  }
 
   return {
     connected,

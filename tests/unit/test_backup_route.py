@@ -16,11 +16,11 @@ class _BackupManager:
         self.deleted: list[str] = []
 
     def list_backups(self) -> list[dict[str, object]]:
-        return [{"name": "backup-20260525", "size_mb": 1.2}]
+        return [{"name": "argus_backup_20260525_120000", "size_mb": 1.2}]
 
     def create_backup(self, *, include_models: bool = False) -> dict[str, object]:
         self.created.append(include_models)
-        return {"name": "backup-20260525", "size_mb": 1.2}
+        return {"name": "argus_backup_20260525_120000", "size_mb": 1.2}
 
     def restore_database(self, backup_name: str) -> bool:
         self.restored.append(backup_name)
@@ -55,8 +55,8 @@ def test_backup_mutations_require_admin_role(tmp_path, database):
     client, manager = _client_for_role("engineer", tmp_path, database)
 
     create_resp = client.post("/api/backup/create")
-    restore_resp = client.post("/api/backup/restore", data={"backup_name": "backup-20260525"})
-    delete_resp = client.delete("/api/backup/backup-20260525")
+    restore_resp = client.post("/api/backup/restore", data={"backup_name": "argus_backup_20260525_120000"})
+    delete_resp = client.delete("/api/backup/argus_backup_20260525_120000")
 
     assert create_resp.status_code == 403
     assert restore_resp.status_code == 403
@@ -70,24 +70,25 @@ def test_admin_can_manage_backups(tmp_path, database):
     client, manager = _client_for_role("admin", tmp_path, database)
 
     create_resp = client.post("/api/backup/create")
-    restore_resp = client.post("/api/backup/restore", data={"backup_name": "backup-20260525"})
-    delete_resp = client.delete("/api/backup/backup-20260525")
+    restore_resp = client.post("/api/backup/restore", data={"backup_name": "argus_backup_20260525_120000"})
+    delete_resp = client.delete("/api/backup/argus_backup_20260525_120000")
 
     assert create_resp.status_code == 200
     assert restore_resp.status_code == 200
     assert delete_resp.status_code == 200
     assert manager.created == [False]
-    assert manager.restored == ["backup-20260525"]
-    assert manager.deleted == ["backup-20260525"]
+    assert manager.restored == ["argus_backup_20260525_120000"]
+    assert manager.deleted == ["argus_backup_20260525_120000"]
 
 
-def test_engineer_can_list_backups(tmp_path, database):
-    client, _manager = _client_for_role("engineer", tmp_path, database)
+def test_backup_list_requires_admin_role(tmp_path, database):
+    eng_client, _ = _client_for_role("engineer", tmp_path, database)
+    assert eng_client.get("/api/backup/list/json").status_code == 403
 
-    response = client.get("/api/backup/list/json")
-
+    admin_client, _ = _client_for_role("admin", tmp_path, database)
+    response = admin_client.get("/api/backup/list/json")
     assert response.status_code == 200
-    assert response.json()["data"]["backups"][0]["name"] == "backup-20260525"
+    assert response.json()["data"]["backups"][0]["name"] == "argus_backup_20260525_120000"
 
 
 @pytest.mark.parametrize("identity", ["api_token", "disabled", "inactive", "no_database"])
@@ -113,7 +114,7 @@ def test_restore_cannot_reinstate_personal_credentials_without_human_admin(
     if identity == "inactive":
         database.update_user("admin-user", active=False)
 
-    response = client.post("/api/backup/restore", data={"backup_name": "backup-20260525"})
+    response = client.post("/api/backup/restore", data={"backup_name": "argus_backup_20260525_120000"})
 
     assert response.status_code == (401 if identity == "inactive" else 403)
     assert manager.restored == []

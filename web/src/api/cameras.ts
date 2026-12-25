@@ -64,11 +64,11 @@ export interface CameraConfigPayload {
 export const getCameras = () =>
   api.get<ApiResponse<CamerasPayload>>('/cameras/json').then(unwrap)
 export const getCameraDetail = (id: string) =>
-  api.get<ApiResponse<CameraDetailPayload>>(`/cameras/${id}/detail/json`).then(unwrap)
-export const startCamera = (id: string) => api.post(`/cameras/${id}/start`).then(u)
-export const stopCamera = (id: string) => api.post(`/cameras/${id}/stop`).then(u)
+  api.get<ApiResponse<CameraDetailPayload>>(`/cameras/${encodeURIComponent(id)}/detail/json`).then(unwrap)
+export const startCamera = (id: string) => api.post(`/cameras/${encodeURIComponent(id)}/start`).then(u)
+export const stopCamera = (id: string) => api.post(`/cameras/${encodeURIComponent(id)}/stop`).then(u)
 export const setCameraMode = (id: string, mode: PipelineMode) =>
-  api.post<ApiResponse<CameraModeMutation>>(`/cameras/${id}/mode`, { mode }).then(unwrap)
+  api.post<ApiResponse<CameraModeMutation>>(`/cameras/${encodeURIComponent(id)}/mode`, { mode }).then(unwrap)
 export const getUsbDevices = () =>
   api
     .get<ApiResponse<{ devices: UsbCameraDevice[] }>>('/cameras/usb-devices')
@@ -76,19 +76,19 @@ export const getUsbDevices = () =>
 export const addCamera = (data: FormData) => api.post('/cameras', data).then(u)
 export const updateCamera = (id: string, data: FormData) =>
   api
-    .put<ApiResponse<{ message?: string }>>(`/cameras/${id}`, data)
+    .put<ApiResponse<{ message?: string }>>(`/cameras/${encodeURIComponent(id)}`, data)
     .then(unwrap)
 export const getCameraConfig = (id: string) =>
   api
-    .get<ApiResponse<CameraConfigPayload>>(`/cameras/${id}/config`)
+    .get<ApiResponse<CameraConfigPayload>>(`/cameras/${encodeURIComponent(id)}/config`)
     .then(unwrap)
-export const deleteCamera = (id: string) => api.delete(`/cameras/${id}`).then(u)
+export const deleteCamera = (id: string) => api.delete(`/cameras/${encodeURIComponent(id)}`).then(u)
 
 // ── Camera connectivity test (痛点 8) ──
 export const testCameraConnection = (id: string) =>
-  api.post<ApiResponse<ConnectionTestResult>>(`/cameras/${id}/test-connection`).then(unwrap)
+  api.post<ApiResponse<ConnectionTestResult>>(`/cameras/${encodeURIComponent(id)}/test-connection`).then(unwrap)
 export const testCameraConnectionDraft = (
-  payload: { source: string | number; protocol?: string },
+  payload: { source: string | number; protocol?: string; camera_id?: string },
 ) =>
   api
     .post<ApiResponse<ConnectionTestResult>>('/cameras/test-connection-draft', payload)

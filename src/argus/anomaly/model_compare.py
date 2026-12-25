@@ -7,6 +7,8 @@ and inference latency. Lower scores on normal images = fewer false positives.
 
 from __future__ import annotations
 
+import gc
+import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -76,6 +78,7 @@ class ModelComparator:
         positive_dir: Path | None = None,
         negative_dir: Path | None = None,
         threshold: float = 0.7,
+        inference_backend: str = "auto",
     ) -> ComparisonResult:
         """Run both models on validation images and compare scores + latency.
 
@@ -95,32 +98,60 @@ class ModelComparator:
             has_labeled_eval=positive_dir is not None and negative_dir is not None,
         )
 
-        # Run model A
-        detector_a = AnomalibDetector(
+        def _release_vram() -> None:
+            gc.collect()
+            torch_mod = sys.modules.get("torch")
+            if torch_mod is not None:
+                try:
+                    if torch_mod.cuda.is_available():
+                        torch_mod.cuda.empty_cache()
+                except Exception:
+                    pass
+
+        # Run model A completely (validation + optional labeled eval) and release
+        # its VRAM before loading model B to avoid 2x peak GPU memory OOM.
+        labeled_a = None
+        labeled_b = None
+        has_labeled = positive_dir is not None and negative_dir is not None
+
+        detector_a: AnomalibDetector | None = AnomalibDetector(
             model_path=model_a_path,
             image_size=image_size,
+            inference_backend=inference_backend,
         )
-        detector_a.load()
-        scores_a, latency_a = self._benchmark(detector_a, images)
+        try:
+            if not detector_a.load():
+                raise RuntimeError(f"Failed to load model A: {model_a_path}")
+            scores_a, latency_a = self._benchmark(detector_a, images)
+            if has_labeled:
+                labeled_a = self._evaluate_labeled(
+                    detector_a, positive_dir, negative_dir, threshold,
+                )
+        finally:
+            detector_a = None
+            _release_vram()
 
-        # Run model B
-        detector_b = AnomalibDetector(
+        # Run model B after model A has been released
+        detector_b: AnomalibDetector | None = AnomalibDetector(
             model_path=model_b_path,
             image_size=image_size,
+            inference_backend=inference_backend,
         )
-        detector_b.load()
-        scores_b, latency_b = self._benchmark(detector_b, images)
+        try:
+            if not detector_b.load():
+                raise RuntimeError(f"Failed to load model B: {model_b_path}")
+            scores_b, latency_b = self._benchmark(detector_b, images)
+            if has_labeled:
+                labeled_b = self._evaluate_labeled(
+                    detector_b, positive_dir, negative_dir, threshold,
+                )
+        finally:
+            detector_b = None
+            _release_vram()
 
         # Compute statistics
         stats_a = self._compute_stats(scores_a)
         stats_b = self._compute_stats(scores_b)
-
-        # Phase 1: labeled evaluation for F1 winner criterion
-        labeled_a = None
-        labeled_b = None
-        if positive_dir is not None and negative_dir is not None:
-            labeled_a = self._evaluate_labeled(detector_a, positive_dir, negative_dir, threshold)
-            labeled_b = self._evaluate_labeled(detector_b, positive_dir, negative_dir, threshold)
 
         # Determine winner
         winner, reason = self._pick_winner(
@@ -193,7 +224,12 @@ class ModelComparator:
             t0 = time.perf_counter()
             result = detector.predict(img)
             t1 = time.perf_counter()
-            scores.append(result.anomaly_score)
+            if result is None or getattr(result, "detection_failed", False) is True:
+                raise RuntimeError("Detector inference failed during model comparison")
+            score = float(result.anomaly_score)
+            if not np.isfinite(score):
+                raise RuntimeError(f"Detector returned non-finite score: {score}")
+            scores.append(score)
             total_time += t1 - t0
 
         avg_latency_ms = (total_time / len(images)) * 1000.0 if images else 0.0
@@ -253,13 +289,15 @@ class ModelComparator:
         mean_a, mean_b = stats_a["mean"], stats_b["mean"]
 
         # Criterion 1: Lower max score (fewer false positives)
-        if max_b > 0 and abs(max_a - max_b) / max(max_b, 1e-9) > self.SIMILARITY_THRESHOLD:
+        max_scale = max(max_a, max_b)
+        if max_scale > 0 and abs(max_a - max_b) / max(max_scale, 1e-9) > self.SIMILARITY_THRESHOLD:
             if max_a < max_b:
                 return "A", f"Lower max score ({max_a:.4f} vs {max_b:.4f})"
             return "B", f"Lower max score ({max_b:.4f} vs {max_a:.4f})"
 
         # Criterion 2: Lower mean score
-        if mean_b > 0 and abs(mean_a - mean_b) / max(mean_b, 1e-9) > self.SIMILARITY_THRESHOLD:
+        mean_scale = max(mean_a, mean_b)
+        if mean_scale > 0 and abs(mean_a - mean_b) / max(mean_scale, 1e-9) > self.SIMILARITY_THRESHOLD:
             if mean_a < mean_b:
                 return "A", f"Lower mean score ({mean_a:.4f} vs {mean_b:.4f})"
             return "B", f"Lower mean score ({mean_b:.4f} vs {mean_a:.4f})"

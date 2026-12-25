@@ -20,6 +20,7 @@ disabled.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import math
 import threading
 import time
 from typing import Iterable
@@ -27,6 +28,10 @@ from typing import Iterable
 _MIN_MULTIPLIER = 0.1
 _MAX_MULTIPLIER = 5.0
 _DEFAULT_VALID_FOR_S = 60.0
+
+
+def _normalize_sensor_type(sensor_type: str) -> str:
+    return sensor_type.strip().lower().replace("-", "_")
 
 
 @dataclass(frozen=True)
@@ -108,8 +113,10 @@ class SensorFusionHead:
         gas concentration in ppm, positive pressure drop in kPa, relative
         humidity in percent, and temperature in Celsius.
         """
-        normalized = sensor_type.strip().lower().replace("-", "_")
+        normalized = _normalize_sensor_type(sensor_type)
         value_f = float(value)
+        if not math.isfinite(value_f):
+            raise ValueError(f"sensor value must be finite, got {value!r}")
         if normalized in {
             "gas",
             "gas_ppm",
@@ -215,7 +222,14 @@ class _SignalEntry:
 
 
 class SensorFusion:
-    """Thread-safe TTL store mapping ``(camera_id, zone_id)`` to multipliers."""
+    """Thread-safe TTL store mapping ``(camera_id, zone_id)`` to multipliers.
+
+    Direct ``set_signal()`` entries and per-``sensor_type`` readings from
+    ``set_reading()`` are tracked in independent slots per ``(camera_id, zone_id)``
+    scope so a neutral reading from one sensor never clears an active signal
+    from another sensor. ``get_multiplier()`` aggregates active slots within
+    the highest-precedence matching scope via ``max``.
+    """
 
     def __init__(
         self,
@@ -223,10 +237,16 @@ class SensorFusion:
         default_valid_for_s: float = _DEFAULT_VALID_FOR_S,
         head: SensorFusionHead | None = None,
     ) -> None:
+        default_ttl = float(default_valid_for_s)
+        if not (math.isfinite(default_ttl) and default_ttl > 0):
+            raise ValueError(
+                "default_valid_for_s must be finite and positive, "
+                f"got {default_valid_for_s!r}"
+            )
         self.enabled = enabled
-        self._default_valid_for_s = float(default_valid_for_s)
+        self._default_valid_for_s = default_ttl
         self._head = head or SensorFusionHead()
-        self._signals: dict[tuple[str, str], _SignalEntry] = {}
+        self._signals: dict[tuple[str, str], dict[str | None, _SignalEntry]] = {}
         self._lock = threading.Lock()
 
     # ── Public API ──
@@ -238,6 +258,8 @@ class SensorFusion:
         multiplier: float,
         valid_for_s: float | None = None,
         metadata: dict[str, object] | None = None,
+        *,
+        sensor_type: str | None = None,
     ) -> None:
         """Upsert a signal. ``multiplier`` must lie in ``[0.1, 5.0]``.
 
@@ -246,17 +268,21 @@ class SensorFusion:
         stored but will be treated as expired on the very next read.
         """
         mult = float(multiplier)
-        if not (_MIN_MULTIPLIER <= mult <= _MAX_MULTIPLIER):
+        if not (math.isfinite(mult) and _MIN_MULTIPLIER <= mult <= _MAX_MULTIPLIER):
             raise ValueError(
                 f"multiplier must be in [{_MIN_MULTIPLIER}, {_MAX_MULTIPLIER}], "
                 f"got {multiplier!r}"
             )
         ttl = self._default_valid_for_s if valid_for_s is None else float(valid_for_s)
-        if ttl < 0:
-            raise ValueError(f"valid_for_s must be non-negative, got {valid_for_s!r}")
+        if not (math.isfinite(ttl) and ttl >= 0):
+            raise ValueError(
+                f"valid_for_s must be finite and non-negative, got {valid_for_s!r}"
+            )
+        slot = _normalize_sensor_type(sensor_type) if sensor_type is not None else None
         expires_at = time.monotonic() + ttl
         with self._lock:
-            self._signals[(camera_id, zone_id)] = _SignalEntry(
+            scope_entries = self._signals.setdefault((camera_id, zone_id), {})
+            scope_entries[slot] = _SignalEntry(
                 multiplier=mult,
                 expires_at=expires_at,
                 metadata=dict(metadata or {}),
@@ -274,9 +300,19 @@ class SensorFusion:
         valid_for_s: float | None = None,
     ) -> SensorFusionDecision:
         """Evaluate a typed sensor reading and store an active fusion signal."""
+        if valid_for_s is not None:
+            ttl = float(valid_for_s)
+            if not (math.isfinite(ttl) and ttl >= 0):
+                raise ValueError(
+                    f"valid_for_s must be finite and non-negative, got {valid_for_s!r}"
+                )
         decision = self._head.evaluate(sensor_type, value, unit)
         if not decision.active:
-            self.remove_signal(camera_id, zone_id)
+            self.remove_signal(
+                camera_id,
+                zone_id,
+                sensor_type=decision.sensor_type,
+            )
             return decision
         metadata = {
             "source": source,
@@ -293,6 +329,7 @@ class SensorFusion:
             decision.multiplier,
             valid_for_s=valid_for_s,
             metadata=metadata,
+            sensor_type=decision.sensor_type,
         )
         return decision
 
@@ -305,31 +342,59 @@ class SensorFusion:
         """Look up the effective multiplier for a ``(camera_id, zone_id)`` pair.
 
         Returns ``1.0`` if fusion is disabled, the entry is missing, or
-        the entry has expired. Falls back from exact match to camera-wide
-        (``(camera_id, "*")``) to global (``("*", "*")``).
+        all matching entries have expired. Falls back from exact match to
+        camera-wide (``(camera_id, "*")``) to global (``("*", "*")``),
+        aggregating multiple active sensor signals in the matched scope via
+        ``max``.
         """
         if not self.enabled:
             return 1.0
         current = time.monotonic() if now is None else float(now)
         with self._lock:
-            for key in (
+            for scope in (
                 (camera_id, zone_id),
                 (camera_id, "*"),
                 ("*", "*"),
             ):
-                entry = self._signals.get(key)
-                if entry is None:
+                entries = self._signals.get(scope)
+                if not entries:
                     continue
-                if current < entry.expires_at:
-                    return entry.multiplier
-                # Expired — drop lazily so the store self-heals without a sweeper thread
-                self._signals.pop(key, None)
+                expired_slots = [
+                    slot for slot, entry in entries.items()
+                    if current >= entry.expires_at
+                ]
+                for slot in expired_slots:
+                    entries.pop(slot, None)
+                if not entries:
+                    self._signals.pop(scope, None)
+                    continue
+                return max(entry.multiplier for entry in entries.values())
         return 1.0
 
-    def remove_signal(self, camera_id: str, zone_id: str) -> bool:
-        """Remove a single entry. Returns ``True`` if something was removed."""
+    def remove_signal(
+        self,
+        camera_id: str,
+        zone_id: str,
+        sensor_type: str | None = None,
+    ) -> bool:
+        """Remove a signal entry (or all entries for ``(camera_id, zone_id)``).
+
+        When ``sensor_type`` is ``None`` (default), removes every signal in the
+        ``(camera_id, zone_id)`` scope (preserving backward compatibility with
+        ``DELETE /api/sensors/signal``). When ``sensor_type`` is provided,
+        removes only that sensor's slot.
+        """
         with self._lock:
-            return self._signals.pop((camera_id, zone_id), None) is not None
+            if sensor_type is None:
+                return bool(self._signals.pop((camera_id, zone_id), None))
+            slot = _normalize_sensor_type(sensor_type)
+            entries = self._signals.get((camera_id, zone_id))
+            if not entries:
+                return False
+            existed = entries.pop(slot, None) is not None
+            if not entries:
+                self._signals.pop((camera_id, zone_id), None)
+            return existed
 
     def active_signals(self, now: float | None = None) -> list[dict[str, object]]:
         """Return a snapshot of still-valid signals.
@@ -340,29 +405,55 @@ class SensorFusion:
         current = time.monotonic() if now is None else float(now)
         out: list[dict[str, object]] = []
         with self._lock:
-            expired: list[tuple[str, str]] = []
-            for (cam, zone), entry in self._signals.items():
-                remaining = entry.expires_at - current
-                if remaining <= 0:
-                    expired.append((cam, zone))
-                    continue
-                payload: dict[str, object] = {
-                    "camera_id": cam,
-                    "zone_id": zone,
-                    "multiplier": entry.multiplier,
-                    "remaining_s": round(remaining, 3),
-                }
-                payload.update(entry.metadata)
-                out.append(payload)
-            for key in expired:
-                self._signals.pop(key, None)
+            empty_scopes: list[tuple[str, str]] = []
+            for (cam, zone), entries in self._signals.items():
+                expired_slots: list[str | None] = []
+                for slot, entry in entries.items():
+                    remaining = entry.expires_at - current
+                    if remaining <= 0:
+                        expired_slots.append(slot)
+                        continue
+                    payload: dict[str, object] = {
+                        **entry.metadata,
+                        "camera_id": cam,
+                        "zone_id": zone,
+                        "multiplier": entry.multiplier,
+                        "remaining_s": round(remaining, 3),
+                    }
+                    if slot is not None:
+                        payload["sensor_type"] = slot
+                    else:
+                        payload.pop("sensor_type", None)
+                    out.append(payload)
+                for slot in expired_slots:
+                    entries.pop(slot, None)
+                if not entries:
+                    empty_scopes.append((cam, zone))
+            for scope in empty_scopes:
+                self._signals.pop(scope, None)
         return out
 
-    def clear(self, keys: Iterable[tuple[str, str]] | None = None) -> None:
+    def clear(
+        self,
+        keys: Iterable[tuple[str, str] | tuple[str, str, str | None]] | None = None,
+    ) -> None:
         """Remove all signals, or just the subset in ``keys``."""
         with self._lock:
             if keys is None:
                 self._signals.clear()
             else:
                 for key in keys:
-                    self._signals.pop(key, None)
+                    if len(key) == 3:
+                        cam, zone, sensor_type = key
+                        slot = (
+                            _normalize_sensor_type(sensor_type)
+                            if sensor_type is not None
+                            else None
+                        )
+                        entries = self._signals.get((cam, zone))
+                        if entries is not None:
+                            entries.pop(slot, None)
+                            if not entries:
+                                self._signals.pop((cam, zone), None)
+                    else:
+                        self._signals.pop(key, None)

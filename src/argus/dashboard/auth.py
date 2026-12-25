@@ -7,12 +7,13 @@ Supports:
 Public endpoints (no auth required):
 - /login, /logout
 - /api/system/health  (Docker healthcheck)
-- /metrics            (Prometheus scraping)
+- /api/system/metrics (Prometheus scraping)
 - /static/*
 """
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import hmac
@@ -20,7 +21,6 @@ import json
 import os
 import secrets
 import time
-from collections import defaultdict
 from datetime import datetime, timezone
 from html import escape
 from typing import TYPE_CHECKING
@@ -43,7 +43,9 @@ logger = structlog.get_logger()
 # Endpoints that bypass authentication entirely
 _PUBLIC_PATHS = frozenset({
     "/api/system/health",
-    "/metrics",
+    "/api/system/health/live",
+    "/api/system/health/ready",
+    "/api/system/metrics",
     "/login",
     "/logout",
 })
@@ -410,46 +412,19 @@ class AuthMiddleware:
 
         path = request.url.path
 
-        # Static files and public paths bypass auth
+        # Static files and public paths bypass auth enforcement.
+        # For /api/system/health* probes, still attach identity if valid
+        # credentials were presented so authenticated dashboard views keep
+        # detailed diagnostics while anonymous probes receive minimal data.
         if path.startswith("/static/") or path in _PUBLIC_PATHS:
+            if path.startswith("/api/system/health"):
+                await self._try_attach_identity(request)
             await self.app(scope, receive, send)
             return
 
-        # Try session cookie first
-        session_token = request.cookies.get(_SESSION_COOKIE)
-        if session_token:
-            user_info = verify_session_token(session_token, self._secret, self._max_age)
-            if user_info:
-                current_identity = refresh_session_identity(user_info, self._database)
-                if current_identity is not None:
-                    request.state.user = current_identity
-                    request.state.auth_method = "session"
-                    await self.app(scope, receive, send)
-                    return
-
-        # Try X-API-Token header (legacy)
-        api_token = request.headers.get("x-api-token", "")
-        if api_token and self._verify_api_token(api_token):
-            request.state.user = {"username": "api", "role": "admin"}
-            request.state.auth_method = "api_token"
+        if await self._try_attach_identity(request):
             await self.app(scope, receive, send)
             return
-
-        # Try HTTP Basic Auth (legacy)
-        if not api_token:
-            auth_header = request.headers.get("authorization", "")
-            if auth_header.startswith("Basic "):
-                try:
-                    from base64 import b64decode as _b64decode
-                    decoded = _b64decode(auth_header[6:]).decode("utf-8")
-                    _, _, token = decoded.partition(":")
-                    if token and self._verify_api_token(token):
-                        request.state.user = {"username": "api", "role": "admin"}
-                        request.state.auth_method = "api_token"
-                        await self.app(scope, receive, send)
-                        return
-                except Exception:
-                    logger.debug("auth.api_token_verify_failed", exc_info=True)
 
         # Not authenticated — redirect browsers to /login, return JSON for API
         accepts_html = "text/html" in request.headers.get("accept", "")
@@ -475,6 +450,49 @@ class AuthMiddleware:
             )
         await response(scope, receive, send)
 
+    async def _try_attach_identity(self, request: Request) -> bool:
+        """Attach session or API-token identity onto ``request.state`` if valid."""
+        # Try session cookie first
+        session_token = request.cookies.get(_SESSION_COOKIE)
+        if session_token:
+            user_info = verify_session_token(session_token, self._secret, self._max_age)
+            if user_info:
+                if self._database is not None:
+                    current_identity = await asyncio.to_thread(
+                        refresh_session_identity,
+                        user_info,
+                        self._database,
+                    )
+                else:
+                    current_identity = refresh_session_identity(user_info, None)
+                if current_identity is not None:
+                    request.state.user = current_identity
+                    request.state.auth_method = "session"
+                    return True
+
+        # Try X-API-Token header (legacy)
+        api_token = request.headers.get("x-api-token", "")
+        if api_token and self._verify_api_token(api_token):
+            request.state.user = {"username": "api", "role": "admin"}
+            request.state.auth_method = "api_token"
+            return True
+
+        # Try HTTP Basic Auth (legacy)
+        if not api_token:
+            auth_header = request.headers.get("authorization", "")
+            if auth_header.startswith("Basic "):
+                try:
+                    from base64 import b64decode as _b64decode
+                    decoded = _b64decode(auth_header[6:]).decode("utf-8")
+                    _, _, token = decoded.partition(":")
+                    if token and self._verify_api_token(token):
+                        request.state.user = {"username": "api", "role": "admin"}
+                        request.state.auth_method = "api_token"
+                        return True
+                except Exception:
+                    logger.debug("auth.api_token_verify_failed", exc_info=True)
+        return False
+
     def _verify_api_token(self, token: str) -> bool:
         """Constant-time token comparison to prevent timing attacks."""
         if not self._token_hash:
@@ -486,15 +504,38 @@ class AuthMiddleware:
 # ── Rate Limit Middleware (pure ASGI) ──
 
 class RateLimitMiddleware:
-    """Simple in-memory rate limiter for POST endpoints (pure ASGI).
+    """Simple in-memory rate limiter for mutating endpoints (pure ASGI).
 
-    Limits requests per IP per minute. Uses a sliding window counter.
+    Limits requests per IP per minute. Uses a sliding window counter with
+    bounded IP cardinality so spoofed addresses cannot grow memory without bound.
     """
 
-    def __init__(self, app: ASGIApp, max_requests_per_minute: int = 60):
+    _MAX_TRACKED_IPS = 10_000
+
+    def __init__(
+        self,
+        app: ASGIApp,
+        max_requests_per_minute: int = 60,
+        max_tracked_ips: int = _MAX_TRACKED_IPS,
+    ):
         self.app = app
         self._max_rpm = max_requests_per_minute
-        self._counters: dict[str, list[float]] = defaultdict(list)
+        self._max_tracked_ips = max(1, int(max_tracked_ips))
+        self._counters: dict[str, list[float]] = {}
+
+    def _evict_stale(self, now: float, window: float) -> None:
+        stale = [
+            ip for ip, timestamps in self._counters.items()
+            if not any(now - t < window for t in timestamps)
+        ]
+        for ip in stale:
+            self._counters.pop(ip, None)
+        while len(self._counters) >= self._max_tracked_ips:
+            oldest_ip = min(
+                self._counters,
+                key=lambda ip: self._counters[ip][-1] if self._counters[ip] else 0.0,
+            )
+            self._counters.pop(oldest_ip, None)
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
@@ -502,7 +543,7 @@ class RateLimitMiddleware:
             return
 
         method = scope.get("method", "GET")
-        if method not in ("POST", "DELETE"):
+        if method not in ("POST", "PUT", "PATCH", "DELETE"):
             await self.app(scope, receive, send)
             return
 
@@ -511,8 +552,9 @@ class RateLimitMiddleware:
         now = time.monotonic()
         window = 60.0
 
-        # Prune old entries
-        entries = [t for t in self._counters[client_ip] if now - t < window]
+        # Prune old entries for this IP
+        existing = self._counters.get(client_ip)
+        entries = [t for t in existing if now - t < window] if existing else []
         if not entries:
             self._counters.pop(client_ip, None)
         else:
@@ -531,7 +573,11 @@ class RateLimitMiddleware:
             await response(scope, receive, send)
             return
 
-        self._counters[client_ip].append(now)
+        if client_ip not in self._counters and len(self._counters) >= self._max_tracked_ips:
+            self._evict_stale(now, window)
+
+        entries.append(now)
+        self._counters[client_ip] = entries
         await self.app(scope, receive, send)
 
 
@@ -633,21 +679,26 @@ async def login_handler(request: Request):
             status_code=302,
         )
 
-    user = db.get_user(username)
-    if user is None or not user.active or not verify_password(password, user.password_hash):
+    def _authenticate() -> tuple[str, str] | None:
+        user = db.get_user(username)
+        if user is None or not user.active or not verify_password(password, user.password_hash):
+            return None
+        db.update_user(username, last_login=datetime.now(timezone.utc))
+        return user.username, user.role
+
+    auth_result = await asyncio.to_thread(_authenticate)
+    if auth_result is None:
         logger.warning("auth.login_failed", username=username)
         return RedirectResponse(
             url=_login_url(next_url, error="用户名或密码错误"),
             status_code=302,
         )
 
-    # Update last_login timestamp
-    db.update_user(username, last_login=datetime.now(timezone.utc))
-
-    token = create_session_token(user.username, user.role, secret)
+    authed_username, authed_role = auth_result
+    token = create_session_token(authed_username, authed_role, secret)
     response = RedirectResponse(url=next_url, status_code=302)
     _set_session_cookie(request, response, token)
-    logger.info("auth.login_success", username=username, role=user.role)
+    logger.info("auth.login_success", username=authed_username, role=authed_role)
     return response
 
 

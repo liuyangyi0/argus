@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import shutil
 import threading
 import time
@@ -25,7 +26,12 @@ from argus.dashboard.api_response import (
     api_validation_error,
 )
 from argus.capture.baseline_job import run_baseline_capture_job, BaselineCaptureJobConfig
-from argus.dashboard.auth import current_username, require_role
+from argus.dashboard._security import (
+    has_symlink_between,
+    is_safe_segment,
+    resolve_contained_path,
+)
+from argus.dashboard.auth import current_username, require_permission
 from argus.dashboard.forms import parse_request_form
 from argus.dashboard.model_runtime import (
     find_registered_model_by_path,
@@ -37,6 +43,34 @@ logger = structlog.get_logger()
 router = APIRouter()
 
 _DEFAULT_ZONE_ID = "default"
+
+
+def _safe_segment(value: str) -> bool:
+    """Validate a single baseline path segment (camera_id, zone_id, version, group_id)."""
+    return is_safe_segment(value)
+
+
+def _resolve_baseline_subdir(
+    baselines_dir: Path,
+    *segments: str,
+    require_dir: bool = False,
+) -> Path | None:
+    """Resolve a path strictly inside *baselines_dir* with segment & symlink validation."""
+    if not segments or not all(_safe_segment(seg) for seg in segments):
+        return None
+    root = baselines_dir.resolve()
+    candidate = root.joinpath(*segments)
+    try:
+        resolved = candidate.resolve(strict=False)
+    except OSError:
+        return None
+    if not resolved.is_relative_to(root) or resolved == root:
+        return None
+    if has_symlink_between(candidate, root):
+        return None
+    if require_dir and not resolved.is_dir():
+        return None
+    return resolved
 
 
 def _camera_baseline_root(
@@ -195,14 +229,16 @@ def collections_activate(
     request: Request, camera_id: str, zone_id: str, version: str,
 ):
     """Set a version as the current baseline (痛点 5)."""
-    if not require_role(request, "admin", "engineer"):
+    if not require_permission(request, "manage_baselines"):
         return api_forbidden("权限不足")
+    if not (_safe_segment(camera_id) and _safe_segment(zone_id) and _safe_segment(version)):
+        return api_validation_error("基线路径参数不合法")
     config = request.app.state.config
     if not config:
         return api_unavailable("配置不可用")
     baselines_dir = Path(config.storage.baselines_dir)
-    target = baselines_dir / camera_id / zone_id / version
-    if not target.is_dir():
+    target = _resolve_baseline_subdir(baselines_dir, camera_id, zone_id, version, require_dir=True)
+    if target is None:
         return api_not_found(f"版本不存在: {camera_id}/{zone_id}/{version}")
     if version.startswith("failed_"):
         return api_validation_error("不能激活失败的采集版本")
@@ -217,8 +253,10 @@ def collections_retire(
     request: Request, camera_id: str, zone_id: str, version: str,
 ):
     """Mark a baseline version as retired via the lifecycle state machine."""
-    if not require_role(request, "admin", "engineer"):
+    if not require_permission(request, "manage_baselines"):
         return api_forbidden("权限不足")
+    if not (_safe_segment(camera_id) and _safe_segment(zone_id) and _safe_segment(version)):
+        return api_validation_error("基线路径参数不合法")
     lifecycle = _get_lifecycle(request)
     if lifecycle is None:
         return api_unavailable("baseline lifecycle 未启用")
@@ -236,14 +274,16 @@ def collections_delete(
     confirm: bool = False,
 ):
     """Delete a baseline version directory. Active versions require ``confirm=true``."""
-    if not require_role(request, "admin", "engineer"):
+    if not require_permission(request, "manage_baselines"):
         return api_forbidden("权限不足")
+    if not (_safe_segment(camera_id) and _safe_segment(zone_id) and _safe_segment(version)):
+        return api_validation_error("基线路径参数不合法")
     config = request.app.state.config
     if not config:
         return api_unavailable("配置不可用")
     baselines_dir = Path(config.storage.baselines_dir)
-    target = baselines_dir / camera_id / zone_id / version
-    if not target.is_dir():
+    target = _resolve_baseline_subdir(baselines_dir, camera_id, zone_id, version, require_dir=True)
+    if target is None:
         return api_not_found(f"版本不存在: {camera_id}/{zone_id}/{version}")
     current_marker = target.parent / "current.txt"
     is_active = (
@@ -253,8 +293,7 @@ def collections_delete(
         return api_validation_error(
             "该版本是当前激活基线，请先激活其它版本或带 confirm=true 强制删除"
         )
-    import shutil as _shutil
-    _shutil.rmtree(target, ignore_errors=False)
+    shutil.rmtree(target, ignore_errors=False)
     if is_active:
         _reset_current_marker_after_delete(target.parent, version)
     return api_success({"camera_id": camera_id, "zone_id": zone_id, "version": version})
@@ -300,67 +339,117 @@ def baseline_list_json(request: Request):
 
 @router.get("/models/json")
 async def models_list_json(request: Request):
-    """JSON API: list trained models found in data/models/."""
+    """JSON API: list trained models found in configured models_dir."""
     config = request.app.state.config
     if not config:
         return api_unavailable("配置不可用")
 
-    models_dir = Path(config.storage.models_dir)
-    if not models_dir.exists():
-        return api_success({"models": []})
+    models_dir = Path(config.storage.models_dir).resolve()
 
-    result = []
-    for cam_dir in sorted(models_dir.iterdir()):
-        if not cam_dir.is_dir():
-            continue
-        camera_id = cam_dir.name
+    def _scan_models() -> list[dict]:
+        if not models_dir.exists():
+            return []
+        result = []
+        for cam_dir in sorted(models_dir.iterdir()):
+            if not cam_dir.is_dir():
+                continue
+            camera_id = cam_dir.name
 
-        for pattern, fmt in [("model.xml", "openvino"), ("model.onnx", "onnx"),
-                              ("model.pt", "pytorch"), ("model.ckpt", "checkpoint")]:
-            for model_file in sorted(cam_dir.rglob(pattern),
-                                     key=lambda p: p.stat().st_mtime, reverse=True):
-                mtime = time.strftime("%Y-%m-%dT%H:%M:%S",
-                                      time.localtime(model_file.stat().st_mtime))
-                size_mb = model_file.stat().st_size / (1024 * 1024)
-                rel_path = str(model_file.relative_to(Path(".")))
-                result.append({
-                    "camera_id": camera_id,
-                    "format": fmt,
-                    "size_mb": round(size_mb, 1),
-                    "trained_at": mtime,
-                    "model_path": rel_path,
-                })
+            for pattern, fmt in [
+                ("model.xml", "openvino"),
+                ("model.onnx", "onnx"),
+                ("model.pt", "pytorch"),
+                ("model.ckpt", "checkpoint"),
+            ]:
+                candidates: list[tuple[float, Path, int, str]] = []
+                for model_file in cam_dir.rglob(pattern):
+                    try:
+                        st = model_file.stat()
+                        rel_path = model_file.resolve().relative_to(models_dir).as_posix()
+                    except (OSError, ValueError):
+                        logger.debug(
+                            "baseline.model_scan_skipped_invalid",
+                            path=str(model_file),
+                            exc_info=True,
+                        )
+                        continue
+                    candidates.append((st.st_mtime, model_file, st.st_size, rel_path))
 
+                for mtime_ts, _model_file, size_bytes, rel_path in sorted(
+                    candidates,
+                    key=lambda item: item[0],
+                    reverse=True,
+                ):
+                    mtime = time.strftime(
+                        "%Y-%m-%dT%H:%M:%S",
+                        time.localtime(mtime_ts),
+                    )
+                    size_mb = size_bytes / (1024 * 1024)
+                    result.append({
+                        "camera_id": camera_id,
+                        "format": fmt,
+                        "size_mb": round(size_mb, 1),
+                        "trained_at": mtime,
+                        "model_path": rel_path,
+                    })
+        return result
+
+    result = await asyncio.to_thread(_scan_models)
     return api_success({"models": result})
 
 
 @router.delete("/models/by-path")
 async def delete_model_by_path(request: Request):
     """Delete a trained model file by its path (for filesystem-only models)."""
+    if not require_permission(request, "manage_models"):
+        return api_forbidden("权限不足")
+
     config = request.app.state.config
     if not config:
         return api_unavailable("配置不可用")
 
-    body = await request.json()
+    try:
+        body = await request.json()
+    except Exception:
+        return api_validation_error("无效的 JSON 请求")
+    if not isinstance(body, dict):
+        return api_validation_error("JSON 请求必须是对象")
+
     model_path = body.get("model_path")
-    if not model_path:
+    if not isinstance(model_path, str) or not model_path.strip():
         return api_validation_error("model_path is required")
 
-    target = Path(model_path).resolve()
     models_dir = Path(config.storage.models_dir).resolve()
-    if not str(target).startswith(str(models_dir)):
-        return api_forbidden("路径不在模型目录下")
+    target = resolve_contained_path(
+        model_path,
+        [models_dir],
+        allow_root_itself=False,
+        must_exist=True,
+        allow_legacy_cwd_relative=True,
+    )
+    if target is None:
+        # Check whether the path would have been contained (to distinguish 403 vs 404 safely)
+        contained = resolve_contained_path(
+            model_path,
+            [models_dir],
+            allow_root_itself=False,
+            must_exist=False,
+            allow_legacy_cwd_relative=False,
+        )
+        if contained is None:
+            return api_forbidden("路径不在模型目录下")
+        return api_not_found("文件不存在")
 
-    if not target.exists():
-        return api_not_found(f"文件不存在: {model_path}")
+    def _delete() -> None:
+        if target.is_dir():
+            shutil.rmtree(target, ignore_errors=False)
+        else:
+            target.unlink(missing_ok=True)
 
-    if target.is_dir():
-        shutil.rmtree(target, ignore_errors=True)
-    else:
-        target.unlink(missing_ok=True)
-    logger.info("model.file_deleted", path=model_path)
+    await asyncio.to_thread(_delete)
+    logger.info("model.file_deleted", path=str(target.relative_to(models_dir)), user=current_username(request))
 
-    return api_success({"deleted": model_path})
+    return api_success({"deleted": target.relative_to(models_dir).as_posix()})
 
 
 @router.get("/training-history/json")
@@ -456,14 +545,18 @@ async def training_history_metrics(request: Request, record_id: int):
 @router.delete("/version")
 async def delete_baseline_version(request: Request):
     """Delete an entire baseline version directory and its lifecycle record."""
+    if not require_permission(request, "manage_baselines"):
+        return api_forbidden("权限不足")
+
     try:
         data = await request.json()
     except Exception:
         data = {}
+    if not isinstance(data, dict):
+        data = {}
     camera_id = data.get("camera_id", "")
     zone_id = data.get("zone_id", _DEFAULT_ZONE_ID)
     version = data.get("version", "")
-    user = data.get("user", "operator")
 
     if not camera_id:
         camera_id = request.query_params.get("camera_id", "")
@@ -471,21 +564,26 @@ async def delete_baseline_version(request: Request):
         version = request.query_params.get("version", "")
     if zone_id == _DEFAULT_ZONE_ID:
         zone_id = request.query_params.get("zone_id", zone_id)
-    if user == "operator":
-        user = request.query_params.get("user", user)
 
     if not camera_id or not version:
         return api_validation_error("camera_id and version are required")
+    if not (_safe_segment(str(camera_id)) and _safe_segment(str(zone_id)) and _safe_segment(str(version))):
+        return api_validation_error("基线路径参数不合法")
 
     config = request.app.state.config
     if not config:
         return api_unavailable("配置不可用")
 
-    baselines_dir = Path(config.storage.baselines_dir)
-    base_dir = _camera_baseline_root(baselines_dir, camera_id, zone_id)
-    version_dir = _resolve_baseline_version_dir(baselines_dir, camera_id, version, zone_id)
-    if not version_dir.exists() or not version_dir.is_dir():
-        return api_not_found("基线版本不存在")
+    baselines_dir = Path(config.storage.baselines_dir).resolve()
+    # Check zoned layout first, then legacy flat layout, strictly contained without symlinks.
+    version_dir = _resolve_baseline_subdir(baselines_dir, camera_id, zone_id, version, require_dir=True)
+    if version_dir is not None:
+        base_dir = version_dir.parent
+    else:
+        version_dir = _resolve_baseline_subdir(baselines_dir, camera_id, version, require_dir=True)
+        if version_dir is None:
+            return api_not_found("基线版本不存在")
+        base_dir = version_dir.parent
 
     lifecycle = _get_lifecycle(request)
     if lifecycle is not None:
@@ -493,19 +591,20 @@ async def delete_baseline_version(request: Request):
         if version_record is not None and version_record.state == "active":
             return api_validation_error("生产中的基线版本不能直接删除，请先退役")
 
+    actor = current_username(request)
     await asyncio.to_thread(shutil.rmtree, version_dir)
     _reset_current_marker_after_delete(base_dir, version)
 
     if lifecycle is not None:
         client_ip = request.client.host if request.client else ""
-        lifecycle.delete_version(camera_id, zone_id, version, user=user, ip_address=client_ip)
+        lifecycle.delete_version(camera_id, zone_id, version, user=actor, ip_address=client_ip)
 
     logger.info(
         "baseline.version_dir_deleted",
         camera_id=camera_id,
         zone_id=zone_id,
         version=version,
-        user=user,
+        user=actor,
     )
     return api_success({"camera_id": camera_id, "version": version})
 
@@ -524,6 +623,9 @@ async def deploy_model(request: Request):
     supplied by the browser.  The only supported mutation path is the
     two-phase model release endpoint in ``routes.models``.
     """
+    if not require_permission(request, "manage_models"):
+        return api_forbidden("权限不足")
+
     try:
         data = await request.json()
     except Exception:
@@ -558,6 +660,9 @@ async def deploy_model(request: Request):
 @router.post("/job")
 async def start_capture_job(request: Request):
     """Start an advanced baseline capture job with strategy selection."""
+    if not require_permission(request, "manage_baselines"):
+        return api_forbidden("权限不足")
+
     app = request.app
     camera_manager = app.state.camera_manager
     task_manager = app.state.task_manager
@@ -571,24 +676,41 @@ async def start_capture_job(request: Request):
 
     if not camera_id:
         return api_validation_error("请选择摄像头")
+    if not _safe_segment(camera_id):
+        return api_validation_error("camera_id 不合法")
 
-    if "count" in form or "interval" in form:
-        target_frames = int(form.get("count", 100))
-        interval = float(form.get("interval", 2.0))
-        duration_hours = max(target_frames * interval / 3600, 1 / 3600)
-        sampling_strategy = "uniform"
-        diversity_threshold = config.baseline_capture.diversity_threshold
-        frames_per_period = config.baseline_capture.frames_per_period
-    else:
-        target_frames = int(form.get("target_frames", 1000))
-        duration_hours = float(form.get("duration_hours", 24.0))
-        sampling_strategy = form.get("sampling_strategy", config.baseline_capture.default_strategy)
-        diversity_threshold = float(
-            form.get("diversity_threshold", config.baseline_capture.diversity_threshold)
-        )
-        frames_per_period = int(
-            form.get("frames_per_period", config.baseline_capture.frames_per_period)
-        )
+    try:
+        if "count" in form or "interval" in form:
+            target_frames = int(form.get("count", 100))
+            interval = float(form.get("interval", 2.0))
+            if target_frames < 1 or target_frames > 100000:
+                return api_validation_error("count 必须在 1 到 100000 之间")
+            if not math.isfinite(interval) or interval <= 0 or interval > 3600:
+                return api_validation_error("interval 必须为有效正数 (<= 3600)")
+            duration_hours = max(target_frames * interval / 3600, 1 / 3600)
+            sampling_strategy = "uniform"
+            diversity_threshold = config.baseline_capture.diversity_threshold
+            frames_per_period = config.baseline_capture.frames_per_period
+        else:
+            target_frames = int(form.get("target_frames", 1000))
+            duration_hours = float(form.get("duration_hours", 24.0))
+            sampling_strategy = form.get("sampling_strategy", config.baseline_capture.default_strategy)
+            diversity_threshold = float(
+                form.get("diversity_threshold", config.baseline_capture.diversity_threshold)
+            )
+            frames_per_period = int(
+                form.get("frames_per_period", config.baseline_capture.frames_per_period)
+            )
+            if target_frames < 1 or target_frames > 100000:
+                return api_validation_error("target_frames 必须在 1 到 100000 之间")
+            if not math.isfinite(duration_hours) or duration_hours <= 0 or duration_hours > 720:
+                return api_validation_error("duration_hours 必须为有效正数 (<= 720)")
+            if not math.isfinite(diversity_threshold) or not (0.0 < diversity_threshold <= 1.0):
+                return api_validation_error("diversity_threshold 必须在 (0, 1] 范围内")
+            if frames_per_period < 1 or frames_per_period > 10000:
+                return api_validation_error("frames_per_period 必须在 1 到 10000 之间")
+    except (TypeError, ValueError):
+        return api_validation_error("采集参数格式无效，请提供合法数值")
 
     job_config = BaselineCaptureJobConfig(
         camera_id=camera_id,
@@ -648,7 +770,11 @@ async def start_capture_legacy(request: Request):
 @router.post("/job/{task_id}/pause")
 async def pause_capture_job(task_id: str, request: Request):
     """Pause a running baseline capture job."""
-    task_manager = request.app.state.task_manager
+    if not require_permission(request, "manage_baselines"):
+        return api_forbidden("权限不足")
+    task_manager = getattr(request.app.state, "task_manager", None)
+    if task_manager is None:
+        return api_unavailable("任务管理器不可用")
     if task_manager.pause_task(task_id):
         return api_success({"task_id": task_id, "status": "paused"})
     return api_not_found("任务不存在或未在运行")
@@ -657,7 +783,11 @@ async def pause_capture_job(task_id: str, request: Request):
 @router.post("/job/{task_id}/resume")
 async def resume_capture_job(task_id: str, request: Request):
     """Resume a paused baseline capture job."""
-    task_manager = request.app.state.task_manager
+    if not require_permission(request, "manage_baselines"):
+        return api_forbidden("权限不足")
+    task_manager = getattr(request.app.state, "task_manager", None)
+    if task_manager is None:
+        return api_unavailable("任务管理器不可用")
     if task_manager.resume_task(task_id):
         return api_success({"task_id": task_id, "status": "resumed"})
     return api_not_found("任务不存在或未暂停")
@@ -666,7 +796,11 @@ async def resume_capture_job(task_id: str, request: Request):
 @router.post("/job/{task_id}/abort")
 async def abort_capture_job(task_id: str, request: Request):
     """Abort a running or paused baseline capture job."""
-    task_manager = request.app.state.task_manager
+    if not require_permission(request, "manage_baselines"):
+        return api_forbidden("权限不足")
+    task_manager = getattr(request.app.state, "task_manager", None)
+    if task_manager is None:
+        return api_unavailable("任务管理器不可用")
     if task_manager.abort_task(task_id):
         return api_success({"task_id": task_id, "status": "aborting"})
     return api_not_found("任务不存在或未激活")
@@ -675,7 +809,11 @@ async def abort_capture_job(task_id: str, request: Request):
 @router.get("/job/{task_id}")
 async def get_capture_job_status(task_id: str, request: Request):
     """Get the status of a baseline capture job."""
-    task_manager = request.app.state.task_manager
+    if not require_permission(request, "manage_baselines"):
+        return api_forbidden("权限不足")
+    task_manager = getattr(request.app.state, "task_manager", None)
+    if task_manager is None:
+        return api_unavailable("任务管理器不可用")
     task = task_manager.get_task(task_id)
     if task is None:
         return api_not_found("任务不存在")
@@ -694,19 +832,34 @@ async def get_capture_job_status(task_id: str, request: Request):
 @router.post("/compare")
 async def compare_models_route(request: Request):
     """Compare two trained models (TRN-008)."""
+    if not require_permission(request, "manage_baselines"):
+        return api_forbidden("权限不足")
+
     database = getattr(request.app.state, "database", None)
     if not database:
         return api_unavailable("数据库不可用")
 
-    data = await request.json()
+    try:
+        data = await request.json()
+    except Exception:
+        return api_validation_error("无效的 JSON 请求")
+    if not isinstance(data, dict):
+        return api_validation_error("JSON 请求必须是对象")
+
     old_record_id = data.get("old_record_id")
     new_record_id = data.get("new_record_id")
 
     if not old_record_id or not new_record_id:
         return api_validation_error("缺少参数")
 
-    old_record = database.get_training_record(int(old_record_id))
-    new_record = database.get_training_record(int(new_record_id))
+    try:
+        old_id_int = int(old_record_id)
+        new_id_int = int(new_record_id)
+    except (TypeError, ValueError):
+        return api_validation_error("记录 ID 必须为整数")
+
+    old_record = database.get_training_record(old_id_int)
+    new_record = database.get_training_record(new_id_int)
 
     if not old_record or not new_record:
         return api_not_found("训练记录不存在")
@@ -716,29 +869,42 @@ async def compare_models_route(request: Request):
 
     # Find a validation set (prefer new record's baseline)
     config = request.app.state.config
+    if not config:
+        return api_unavailable("配置不可用")
     baselines_dir = Path(config.storage.baselines_dir)
-    val_dir = baselines_dir / new_record.camera_id / new_record.zone_id
-    if not val_dir.exists():
+    val_dir = _resolve_baseline_subdir(
+        baselines_dir,
+        new_record.camera_id,
+        new_record.zone_id,
+        require_dir=True,
+    )
+    if val_dir is None:
         return api_validation_error("验证集目录不存在")
 
-    try:
+    def _run_compare():
         from argus.anomaly.baseline import BaselineManager
         from argus.anomaly.trainer import ModelTrainer
 
         bm = BaselineManager(baselines_dir=str(baselines_dir))
         trainer = ModelTrainer(baseline_manager=bm)
 
-        # Find model files
         old_model = trainer._find_best_model_file(Path(old_record.model_path))
         new_model = trainer._find_best_model_file(Path(new_record.model_path))
 
         if not old_model or not new_model:
-            return api_validation_error("无法找到模型文件")
+            return None, "无法找到模型文件"
 
-        result = trainer.compare_models(old_model, new_model, val_dir)
-        return api_success(result)
-    except Exception as e:
-        return api_internal_error(str(e))
+        return trainer.compare_models(old_model, new_model, val_dir), None
+
+    try:
+        result, err = await asyncio.to_thread(_run_compare)
+    except Exception as exc:
+        logger.warning("baseline.compare_models_failed", error=str(exc))
+        return api_internal_error("模型对比失败，请查看服务端日志")
+
+    if err is not None:
+        return api_validation_error(err)
+    return api_success(result)
 
 
 
@@ -916,19 +1082,25 @@ def _train_model_task(
 
 
 def _get_baseline_manager(request: Request):
-    """Get or create a BaselineManager from app state or config."""
+    """Get or create a BaselineManager wired with BaselineLifecycle."""
+    lifecycle = _get_lifecycle(request)
     baseline_mgr = getattr(request.app.state, "baseline_manager", None)
     if baseline_mgr is not None:
+        if lifecycle is not None and getattr(baseline_mgr, "_lifecycle", None) is None:
+            baseline_mgr._lifecycle = lifecycle
         return baseline_mgr
     config = request.app.state.config
     if config:
         from argus.anomaly.baseline import BaselineManager
-        return BaselineManager(baselines_dir=str(config.storage.baselines_dir))
+        return BaselineManager(
+            baselines_dir=str(config.storage.baselines_dir),
+            lifecycle=lifecycle,
+        )
     return None
 
 
 @router.get("/optimize/preview")
-async def optimize_preview(
+def optimize_preview(
     request: Request,
     camera_id: str = "",
     zone_id: str = "default",
@@ -937,6 +1109,10 @@ async def optimize_preview(
     """Preview how many images would be kept/moved by optimization."""
     if not camera_id:
         return api_validation_error("camera_id is required")
+    if not (_safe_segment(camera_id) and _safe_segment(zone_id)):
+        return api_validation_error("基线路径参数不合法")
+    if not math.isfinite(target_ratio) or not (0.0 < target_ratio <= 1.0):
+        return api_validation_error("target_ratio 必须在 (0, 1] 范围内")
 
     baseline_mgr = _get_baseline_manager(request)
     if baseline_mgr is None:
@@ -964,45 +1140,66 @@ async def optimize_baseline_json(request: Request):
         zone_id: str (default "default")
         target_ratio: float (default 0.2)
 
-    Returns: {"selected": N, "moved": M, "backup_dir": "..."}
+    Returns: {"selected": N, "moved": M}
     """
-    data = await request.json()
+    if not require_permission(request, "manage_baselines"):
+        return api_forbidden("权限不足")
+
+    try:
+        data = await request.json()
+    except Exception:
+        return api_validation_error("无效的 JSON 请求")
+    if not isinstance(data, dict):
+        return api_validation_error("JSON 请求必须是对象")
+
     camera_id = data.get("camera_id", "")
     zone_id = data.get("zone_id", "default")
-    target_ratio = float(data.get("target_ratio", 0.2))
+    try:
+        target_ratio = float(data.get("target_ratio", 0.2))
+    except (TypeError, ValueError):
+        return api_validation_error("target_ratio 必须为数值")
+    if not math.isfinite(target_ratio) or not (0.0 < target_ratio <= 1.0):
+        return api_validation_error("target_ratio 必须在 (0, 1] 范围内")
 
     if not camera_id:
         return api_validation_error("camera_id is required")
+    if not (_safe_segment(str(camera_id)) and _safe_segment(str(zone_id))):
+        return api_validation_error("基线路径参数不合法")
 
     baseline_mgr = _get_baseline_manager(request)
     if baseline_mgr is None:
         return api_unavailable("基线管理器不可用")
 
-    baseline_dir = baseline_mgr.get_baseline_dir(camera_id, zone_id)
-    all_images = sorted(
-        list(baseline_dir.glob("*.png")) + list(baseline_dir.glob("*.jpg"))
-    )
-    if not all_images:
+    def _run_optimize():
+        baseline_dir = baseline_mgr.get_baseline_dir(camera_id, zone_id)
+        all_images = sorted(
+            list(baseline_dir.glob("*.png")) + list(baseline_dir.glob("*.jpg"))
+        )
+        if not all_images:
+            return None
+        target_count = max(30, int(len(all_images) * target_ratio))
+        selected = baseline_mgr.diversity_select(baseline_dir, target_count)
+        selected_set = set(selected)
+        backup_dir = baseline_dir / "backup"
+        backup_dir.mkdir(exist_ok=True)
+        moved = 0
+        for img_path in all_images:
+            if img_path not in selected_set:
+                shutil.move(str(img_path), str(backup_dir / img_path.name))
+                moved += 1
+        return len(selected), moved, backup_dir.name
+
+    outcome = await asyncio.to_thread(_run_optimize)
+    if outcome is None:
         return api_not_found("未找到基线图片")
 
-    target_count = max(30, int(len(all_images) * target_ratio))
-    selected = baseline_mgr.diversity_select(baseline_dir, target_count)
-    selected_set = set(selected)
-
-    # Move unselected to backup directory
-    backup_dir = baseline_dir / "backup"
-    backup_dir.mkdir(exist_ok=True)
-    moved = 0
-    for img_path in all_images:
-        if img_path not in selected_set:
-            shutil.move(str(img_path), str(backup_dir / img_path.name))
-            moved += 1
+    selected_count, moved, backup_name = outcome
 
     logger.info(
         "baseline.optimized",
         camera_id=camera_id,
         zone_id=zone_id,
-        selected=len(selected),
+        selected=selected_count,
         moved=moved,
     )
 
@@ -1015,14 +1212,14 @@ async def optimize_baseline_json(request: Request):
             action="optimize_baseline",
             target_type="baseline",
             target_id=f"{camera_id}/{zone_id}",
-            detail=f"保留 {len(selected)} 张, 移除 {moved} 张",
+            detail=f"保留 {selected_count} 张, 移除 {moved} 张",
             ip_address=client_ip,
         )
 
     return api_success({
-        "selected": len(selected),
+        "selected": selected_count,
         "moved": moved,
-        "backup_dir": str(backup_dir),
+        "backup_dir": backup_name,
     })
 
 
@@ -1030,7 +1227,7 @@ async def optimize_baseline_json(request: Request):
 
 
 @router.get("/groups/json")
-async def camera_groups_json(request: Request):
+def camera_groups_json(request: Request):
     """JSON API: list configured camera groups with baseline status."""
     config = request.app.state.config
     if not config:
@@ -1063,13 +1260,32 @@ async def camera_groups_json(request: Request):
 @router.post("/groups/merge")
 async def merge_group_baseline(request: Request):
     """Merge baselines from member cameras into a group baseline version."""
-    data = await request.json()
+    if not require_permission(request, "manage_baselines"):
+        return api_forbidden("权限不足")
+
+    try:
+        data = await request.json()
+    except Exception:
+        return api_validation_error("无效的 JSON 请求")
+    if not isinstance(data, dict):
+        return api_validation_error("JSON 请求必须是对象")
+
     group_id = data.get("group_id", "")
     zone_id = data.get("zone_id", "default")
-    target_count = data.get("target_count")
+    raw_target_count = data.get("target_count")
+    parsed_target_count: int | None = None
+    if raw_target_count not in (None, ""):
+        try:
+            parsed_target_count = int(raw_target_count)
+        except (TypeError, ValueError):
+            return api_validation_error("target_count 必须为正整数")
+        if parsed_target_count < 1:
+            return api_validation_error("target_count 必须为正整数")
 
     if not group_id:
         return api_validation_error("group_id is required")
+    if not (_safe_segment(str(group_id)) and _safe_segment(str(zone_id))):
+        return api_validation_error("基线路径参数不合法")
 
     config = request.app.state.config
     if not config:
@@ -1086,21 +1302,24 @@ async def merge_group_baseline(request: Request):
     if baseline_mgr is None:
         return api_unavailable("基线管理器不可用")
 
-    version_dir = baseline_mgr.merge_camera_baselines(
-        group_id=group_id,
-        camera_ids=group_cfg.camera_ids,
-        zone_id=zone_id,
-        target_count=int(target_count) if target_count else None,
-    )
+    def _run_merge():
+        version_dir = baseline_mgr.merge_camera_baselines(
+            group_id=group_id,
+            camera_ids=group_cfg.camera_ids,
+            zone_id=zone_id,
+            target_count=parsed_target_count,
+        )
+        image_count = (
+            len(list(version_dir.glob("*.png")))
+            + len(list(version_dir.glob("*.jpg")))
+        )
+        return version_dir.name, image_count
 
-    image_count = (
-        len(list(version_dir.glob("*.png")))
-        + len(list(version_dir.glob("*.jpg")))
-    )
+    version_name, image_count = await asyncio.to_thread(_run_merge)
 
     return api_success({
         "group_id": group_id,
-        "version": version_dir.name,
+        "version": version_name,
         "image_count": image_count,
     })
 
@@ -1111,13 +1330,32 @@ async def merge_group_baseline(request: Request):
 @router.post("/merge-fp")
 async def merge_false_positives(request: Request):
     """Merge false positive candidate pool into a new baseline version (Draft state)."""
-    data = await request.json()
+    if not require_permission(request, "manage_baselines"):
+        return api_forbidden("权限不足")
+
+    try:
+        data = await request.json()
+    except Exception:
+        return api_validation_error("无效的 JSON 请求")
+    if not isinstance(data, dict):
+        return api_validation_error("JSON 请求必须是对象")
+
     camera_id = data.get("camera_id", "")
     zone_id = data.get("zone_id", "default")
-    max_fp_images = data.get("max_fp_images")
+    raw_max_fp = data.get("max_fp_images")
+    parsed_max_fp: int | None = None
+    if raw_max_fp not in (None, ""):
+        try:
+            parsed_max_fp = int(raw_max_fp)
+        except (TypeError, ValueError):
+            return api_validation_error("max_fp_images 必须为正整数")
+        if parsed_max_fp < 1:
+            return api_validation_error("max_fp_images 必须为正整数")
 
     if not camera_id:
         return api_validation_error("camera_id is required")
+    if not (_safe_segment(str(camera_id)) and _safe_segment(str(zone_id))):
+        return api_validation_error("基线路径参数不合法")
 
     feedback_mgr = getattr(request.app.state, "feedback_manager", None)
     if feedback_mgr is None:
@@ -1127,11 +1365,12 @@ async def merge_false_positives(request: Request):
     if baseline_mgr is None:
         return api_unavailable("基线管理器不可用")
 
-    result = feedback_mgr.merge_fp_into_baseline(
+    result = await asyncio.to_thread(
+        feedback_mgr.merge_fp_into_baseline,
         camera_id=camera_id,
         zone_id=zone_id,
         baseline_manager=baseline_mgr,
-        max_fp_images=int(max_fp_images) if max_fp_images else None,
+        max_fp_images=parsed_max_fp,
     )
 
     if "error" in result:
@@ -1149,12 +1388,14 @@ def _get_lifecycle(request: Request):
 
 
 @router.get("/versions/json")
-async def baseline_versions_json(request: Request):
+def baseline_versions_json(request: Request):
     """JSON API: list baseline versions with lifecycle state."""
     camera_id = request.query_params.get("camera_id", "")
     zone_id = request.query_params.get("zone_id", "default")
     if not camera_id:
         return api_validation_error("camera_id is required")
+    if not (_safe_segment(camera_id) and _safe_segment(zone_id)):
+        return api_validation_error("基线路径参数不合法")
 
     lifecycle = _get_lifecycle(request)
     if lifecycle is None:
@@ -1167,15 +1408,33 @@ async def baseline_versions_json(request: Request):
 @router.post("/verify")
 async def verify_baseline(request: Request):
     """Verify a baseline version (Draft -> Verified)."""
-    data = await request.json()
+    if not require_permission(request, "manage_baselines"):
+        return api_forbidden("权限不足")
+
+    try:
+        data = await request.json()
+    except Exception:
+        return api_validation_error("无效的 JSON 请求")
+    if not isinstance(data, dict):
+        return api_validation_error("JSON 请求必须是对象")
+
     camera_id = data.get("camera_id", "")
     zone_id = data.get("zone_id", "default")
     version = data.get("version", "")
-    verified_by = data.get("verified_by", "")
-    verified_by_secondary = data.get("verified_by_secondary")
+    verified_by = current_username(request)
+    raw_secondary = data.get("verified_by_secondary")
+    verified_by_secondary: str | None = None
+    if raw_secondary is not None:
+        if not isinstance(raw_secondary, str):
+            return api_validation_error("verified_by_secondary 必须为字符串")
+        verified_by_secondary = raw_secondary.strip() or None
+        if verified_by_secondary is not None and verified_by_secondary == verified_by:
+            return api_validation_error("双人复核人不能与主审批人相同")
 
-    if not camera_id or not version or not verified_by:
-        return api_validation_error("camera_id, version, verified_by are required")
+    if not camera_id or not version:
+        return api_validation_error("camera_id and version are required")
+    if not (_safe_segment(str(camera_id)) and _safe_segment(str(zone_id)) and _safe_segment(str(version))):
+        return api_validation_error("基线路径参数不合法")
 
     lifecycle = _get_lifecycle(request)
     if lifecycle is None:
@@ -1183,8 +1442,11 @@ async def verify_baseline(request: Request):
 
     try:
         client_ip = request.client.host if request.client else ""
-        record = lifecycle.verify(
-            camera_id, zone_id, version,
+        record = await asyncio.to_thread(
+            lifecycle.verify,
+            camera_id,
+            zone_id,
+            version,
             verified_by=verified_by,
             verified_by_secondary=verified_by_secondary,
             ip_address=client_ip,
@@ -1197,14 +1459,25 @@ async def verify_baseline(request: Request):
 @router.post("/activate-baseline")
 async def activate_baseline(request: Request):
     """Activate a baseline version (Verified -> Active). Auto-retires previous."""
-    data = await request.json()
+    if not require_permission(request, "manage_baselines"):
+        return api_forbidden("权限不足")
+
+    try:
+        data = await request.json()
+    except Exception:
+        return api_validation_error("无效的 JSON 请求")
+    if not isinstance(data, dict):
+        return api_validation_error("JSON 请求必须是对象")
+
     camera_id = data.get("camera_id", "")
     zone_id = data.get("zone_id", "default")
     version = data.get("version", "")
-    user = data.get("user", "operator")
+    actor = current_username(request)
 
     if not camera_id or not version:
         return api_validation_error("camera_id and version are required")
+    if not (_safe_segment(str(camera_id)) and _safe_segment(str(zone_id)) and _safe_segment(str(version))):
+        return api_validation_error("基线路径参数不合法")
 
     lifecycle = _get_lifecycle(request)
     if lifecycle is None:
@@ -1212,8 +1485,13 @@ async def activate_baseline(request: Request):
 
     try:
         client_ip = request.client.host if request.client else ""
-        record = lifecycle.activate(
-            camera_id, zone_id, version, user=user, ip_address=client_ip,
+        record = await asyncio.to_thread(
+            lifecycle.activate,
+            camera_id,
+            zone_id,
+            version,
+            user=actor,
+            ip_address=client_ip,
         )
         return api_success({"version": record.to_dict()})
     except Exception as e:
@@ -1223,15 +1501,26 @@ async def activate_baseline(request: Request):
 @router.post("/retire")
 async def retire_baseline(request: Request):
     """Retire a baseline version (Active -> Retired)."""
-    data = await request.json()
+    if not require_permission(request, "manage_baselines"):
+        return api_forbidden("权限不足")
+
+    try:
+        data = await request.json()
+    except Exception:
+        return api_validation_error("无效的 JSON 请求")
+    if not isinstance(data, dict):
+        return api_validation_error("JSON 请求必须是对象")
+
     camera_id = data.get("camera_id", "")
     zone_id = data.get("zone_id", "default")
     version = data.get("version", "")
-    user = data.get("user", "operator")
-    reason = data.get("reason", "")
+    actor = current_username(request)
+    reason = str(data.get("reason", "") or "")
 
     if not camera_id or not version:
         return api_validation_error("camera_id and version are required")
+    if not (_safe_segment(str(camera_id)) and _safe_segment(str(zone_id)) and _safe_segment(str(version))):
+        return api_validation_error("基线路径参数不合法")
 
     lifecycle = _get_lifecycle(request)
     if lifecycle is None:
@@ -1239,9 +1528,14 @@ async def retire_baseline(request: Request):
 
     try:
         client_ip = request.client.host if request.client else ""
-        record = lifecycle.retire(
-            camera_id, zone_id, version,
-            user=user, reason=reason, ip_address=client_ip,
+        record = await asyncio.to_thread(
+            lifecycle.retire,
+            camera_id,
+            zone_id,
+            version,
+            user=actor,
+            reason=reason,
+            ip_address=client_ip,
         )
         return api_success({"version": record.to_dict()})
     except Exception as e:
@@ -1277,13 +1571,16 @@ def _validate_filename_param(filename: str) -> bool:
 
 
 @router.get("/{camera_id}/{version}/images")
-async def list_version_images(camera_id: str, version: str, request: Request):
+def list_version_images(camera_id: str, version: str, request: Request):
     """List images stored in a baseline version directory."""
+    zone_id = request.query_params.get("zone_id", _DEFAULT_ZONE_ID)
+    if not (_safe_segment(camera_id) and _safe_segment(zone_id) and _safe_segment(version)):
+        return api_validation_error("基线路径参数不合法")
+
     baseline_mgr = _get_baseline_manager(request)
     if baseline_mgr is None:
         return api_unavailable("基线管理器不可用")
 
-    zone_id = request.query_params.get("zone_id", _DEFAULT_ZONE_ID)
     images = baseline_mgr.list_images(camera_id, version, zone_id=zone_id)
     total_bytes = sum(item["size_bytes"] for item in images)
 
@@ -1317,6 +1614,9 @@ async def get_version_image_content(
     request: Request,
 ):
     """Serve a single baseline image file (for thumbnail <img> tags)."""
+    zone_id = request.query_params.get("zone_id", _DEFAULT_ZONE_ID)
+    if not (_safe_segment(camera_id) and _safe_segment(zone_id) and _safe_segment(version)):
+        return api_validation_error("基线路径参数不合法")
     if not _validate_filename_param(filename):
         return api_validation_error("文件名不合法")
 
@@ -1324,21 +1624,18 @@ async def get_version_image_content(
     if not config:
         return api_unavailable("配置不可用")
 
-    zone_id = request.query_params.get("zone_id", _DEFAULT_ZONE_ID)
-    baselines_dir = Path(config.storage.baselines_dir)
-    version_dir = baselines_dir / camera_id / zone_id / version
-    file_path = version_dir / filename
-
-    # Containment check — defensive even though the pattern already blocks ..
-    try:
-        resolved_file = file_path.resolve()
-        resolved_version = version_dir.resolve()
-    except OSError:
+    baselines_dir = Path(config.storage.baselines_dir).resolve()
+    resolved_version = _resolve_baseline_subdir(baselines_dir, camera_id, zone_id, version, require_dir=True)
+    if resolved_version is None:
         return api_not_found("图片不存在")
-    if resolved_file.parent != resolved_version:
-        return api_validation_error("文件路径不合法")
 
-    if not resolved_file.is_file():
+    resolved_file = resolve_contained_path(
+        resolved_version / filename,
+        [resolved_version],
+        must_exist=True,
+        require_file=True,
+    )
+    if resolved_file is None or resolved_file.parent != resolved_version:
         return api_not_found("图片不存在")
 
     suffix = resolved_file.suffix.lower().lstrip(".")
@@ -1347,9 +1644,6 @@ async def get_version_image_content(
         "jpg": "image/jpeg",
         "jpeg": "image/jpeg",
     }.get(suffix, "application/octet-stream")
-    # Cache thumbnails briefly — filenames are content-addressed-ish (index + ext)
-    # so within a session they don't change; but short TTL so delete/upload show
-    # up quickly.
     return FileResponse(
         str(resolved_file),
         media_type=media_type,
@@ -1358,13 +1652,19 @@ async def get_version_image_content(
 
 
 @router.delete("/{camera_id}/{version}/images/{filename}")
-async def delete_version_image(
+def delete_version_image(
     camera_id: str,
     version: str,
     filename: str,
     request: Request,
 ):
     """Delete a single baseline image. Refuses ACTIVE versions."""
+    if not require_permission(request, "manage_baselines"):
+        return api_forbidden("权限不足")
+
+    zone_id = request.query_params.get("zone_id", _DEFAULT_ZONE_ID)
+    if not (_safe_segment(camera_id) and _safe_segment(zone_id) and _safe_segment(version)):
+        return api_validation_error("基线路径参数不合法")
     if not _validate_filename_param(filename):
         return api_validation_error("文件名不合法")
 
@@ -1372,7 +1672,21 @@ async def delete_version_image(
     if baseline_mgr is None:
         return api_unavailable("基线管理器不可用")
 
-    zone_id = request.query_params.get("zone_id", _DEFAULT_ZONE_ID)
+    config = getattr(request.app.state, "config", None)
+    if config is not None:
+        baselines_dir = Path(config.storage.baselines_dir).resolve()
+        resolved_version = _resolve_baseline_subdir(baselines_dir, camera_id, zone_id, version, require_dir=True)
+        if resolved_version is None:
+            return api_not_found("图片不存在或删除失败")
+        resolved_file = resolve_contained_path(
+            resolved_version / filename,
+            [resolved_version],
+            must_exist=True,
+            require_file=True,
+        )
+        if resolved_file is None or resolved_file.parent != resolved_version:
+            return api_not_found("图片不存在或删除失败")
+
     lifecycle = _get_lifecycle(request)
     if lifecycle is not None:
         rec = lifecycle.get_version(camera_id, zone_id, version)
@@ -1423,6 +1737,13 @@ async def upload_version_image(
     Form field name is ``file``; multipart/form-data.
     Rejects ACTIVE versions, files >10 MB, and non-image content types.
     """
+    if not require_permission(request, "manage_baselines"):
+        return api_forbidden("权限不足")
+
+    zone_id = request.query_params.get("zone_id", _DEFAULT_ZONE_ID)
+    if not (_safe_segment(camera_id) and _safe_segment(zone_id) and _safe_segment(version)):
+        return api_validation_error("基线路径参数不合法")
+
     # Parse the multipart body manually so we keep control over size/validation.
     try:
         form = await request.form()
@@ -1451,56 +1772,74 @@ async def upload_version_image(
             return api_validation_error("只支持 png/jpg/jpeg 图片")
         ext = suffix
 
-    data = await upload.read()
+    data = await upload.read(_IMAGE_UPLOAD_MAX_BYTES + 1)
     if len(data) > _IMAGE_UPLOAD_MAX_BYTES:
         return api_validation_error(
-            f"图片过大（{len(data) / 1024 / 1024:.1f} MB），上限 10 MB",
+            f"图片过大（>{_IMAGE_UPLOAD_MAX_BYTES // (1024 * 1024)} MB），上限 10 MB",
         )
     if not data:
         return api_validation_error("图片内容为空")
-
-    zone_id = request.query_params.get("zone_id", _DEFAULT_ZONE_ID)
 
     baseline_mgr = _get_baseline_manager(request)
     if baseline_mgr is None:
         return api_unavailable("基线管理器不可用")
 
-    try:
-        new_filename = baseline_mgr.add_image_from_bytes(
-            camera_id=camera_id,
-            version=version,
-            data=data,
-            ext=ext,
-            zone_id=zone_id,
-        )
-    except ValueError as exc:
-        return api_validation_error(str(exc))
-
-    # Keep lifecycle image_count in sync so the draft/verified page is accurate.
     lifecycle = _get_lifecycle(request)
-    if lifecycle is not None:
-        rec = lifecycle.get_version(camera_id, zone_id, version)
-        if rec is not None:
-            try:
-                new_count = len(baseline_mgr.list_images(camera_id, version, zone_id=zone_id))
-                lifecycle.register_version(
-                    camera_id=camera_id,
-                    zone_id=zone_id,
-                    version=version,
-                    image_count=new_count,
-                )
-            except Exception:
-                logger.debug("baseline.image_count_sync_failed", exc_info=True)
-
+    config = getattr(request.app.state, "config", None)
     audit = getattr(request.app.state, "audit_logger", None)
-    if audit:
-        client_ip = request.client.host if request.client else ""
-        audit.log(
-            user=current_username(request),
-            action="upload_baseline_image",
-            target_type="baseline",
-            target_id=f"{camera_id}/{zone_id}/{version}",
-            detail=new_filename,
-            ip_address=client_ip,
-        )
-    return api_success({"filename": new_filename, "size_bytes": len(data)})
+    actor = current_username(request)
+    client_ip = request.client.host if request.client else ""
+
+    def _upload_and_sync():
+        if config is not None:
+            baselines_dir = Path(config.storage.baselines_dir).resolve()
+            if _resolve_baseline_subdir(baselines_dir, camera_id, zone_id, version) is None:
+                return "validation", "基线路径参数不合法"
+
+        # Explicitly enforce lifecycle immutability for ACTIVE and RETIRED versions.
+        if lifecycle is not None:
+            rec = lifecycle.get_version(camera_id, zone_id, version)
+            if rec is not None and rec.state in {"active", "retired"}:
+                return "validation", "生产中或已退役的基线版本不可上传图片，请先创建新版本"
+
+        try:
+            new_filename = baseline_mgr.add_image_from_bytes(
+                camera_id=camera_id,
+                version=version,
+                data=data,
+                ext=ext,
+                zone_id=zone_id,
+            )
+        except ValueError as exc:
+            return "validation", str(exc)
+
+        # Keep lifecycle image_count in sync so the draft/verified page is accurate.
+        if lifecycle is not None:
+            rec = lifecycle.get_version(camera_id, zone_id, version)
+            if rec is not None:
+                try:
+                    new_count = len(baseline_mgr.list_images(camera_id, version, zone_id=zone_id))
+                    lifecycle.register_version(
+                        camera_id=camera_id,
+                        zone_id=zone_id,
+                        version=version,
+                        image_count=new_count,
+                    )
+                except Exception:
+                    logger.debug("baseline.image_count_sync_failed", exc_info=True)
+
+        if audit:
+            audit.log(
+                user=actor,
+                action="upload_baseline_image",
+                target_type="baseline",
+                target_id=f"{camera_id}/{zone_id}/{version}",
+                detail=new_filename,
+                ip_address=client_ip,
+            )
+        return "ok", new_filename
+
+    status, payload = await asyncio.to_thread(_upload_and_sync)
+    if status != "ok":
+        return api_validation_error(str(payload))
+    return api_success({"filename": payload, "size_bytes": len(data)})

@@ -6,6 +6,7 @@ import { ArrowLeftOutlined } from '@ant-design/icons-vue'
 import { getCameraDetail } from '../api'
 import { setCameraMode } from '../api/cameras'
 import ZoneEditor from '../components/ZoneEditor.vue'
+import SurfaceOverlay from '../components/cameras/SurfaceOverlay.vue'
 import CalibrationWizard from '../components/calibration/CalibrationWizard.vue'
 import AnalysisTaskPanel from '../components/cameras/AnalysisTaskPanel.vue'
 import { streamFallbackReasonLabel, useGo2RTC } from '../composables/useGo2RTC'
@@ -44,16 +45,76 @@ const loadError = ref<string | null>(null)
 const notFound = ref(false)
 const zoneEditorData = ref<CameraZone[]>([])
 const zoneEditorCameraId = ref<string | null>(null)
+const snapshotDimensions = ref<[number, number] | null>(null)
 const savingZones = ref(false)
+const leftTab = ref<'live' | 'info' | 'zones'>('live')
 const streamActive = ref(false)
 const frontendFrameUpdatedAt = ref<number | null>(null)
 let pollTimer: ReturnType<typeof setInterval> | null = null
 const cameraRequests = new Map<string, Promise<void>>()
 
+function normalizeZone(raw: Record<string, unknown>): CameraZone {
+  let vertices: Array<{ x: number; y: number }> = []
+  if (Array.isArray(raw.vertices)) {
+    vertices = raw.vertices
+      .filter((v): v is Record<string, unknown> => Boolean(v) && typeof v === 'object')
+      .map(v => ({
+        x: Math.round(Number(v.x ?? 0)),
+        y: Math.round(Number(v.y ?? 0)),
+      }))
+      .filter(v => Number.isFinite(v.x) && Number.isFinite(v.y))
+  } else if (Array.isArray(raw.polygon)) {
+    vertices = raw.polygon
+      .map((pt) => {
+        if (Array.isArray(pt) && pt.length >= 2) {
+          return { x: Math.round(Number(pt[0])), y: Math.round(Number(pt[1])) }
+        }
+        if (pt && typeof pt === 'object' && 'x' in pt && 'y' in pt) {
+          const obj = pt as { x: unknown; y: unknown }
+          return { x: Math.round(Number(obj.x)), y: Math.round(Number(obj.y)) }
+        }
+        return null
+      })
+      .filter((v): v is { x: number; y: number } => v !== null && Number.isFinite(v.x) && Number.isFinite(v.y))
+  }
+  return {
+    ...raw,
+    zone_id: String(raw.zone_id ?? ''),
+    zone_type: raw.zone_type === 'exclude' ? 'exclude' : 'include',
+    vertices,
+  }
+}
+
 function zonesFromDetail(detail: CameraDetailPayload): CameraZone[] {
-  if (Array.isArray(detail.zones)) return detail.zones
-  const configured = detail.config?.zones
-  return Array.isArray(configured) ? configured as CameraZone[] : []
+  const source = Array.isArray(detail.zones)
+    ? detail.zones
+    : Array.isArray(detail.config?.zones)
+      ? detail.config.zones
+      : []
+  return source
+    .filter((z): z is Record<string, unknown> => Boolean(z) && typeof z === 'object')
+    .map(normalizeZone)
+}
+
+const configuredResolution = computed<[number, number] | null>(() => {
+  const res = camera.value?.config?.resolution
+  if (Array.isArray(res) && res.length >= 2) {
+    const w = Number(res[0])
+    const h = Number(res[1])
+    if (Number.isFinite(w) && Number.isFinite(h) && w > 0 && h > 0) {
+      return [Math.round(w), Math.round(h)]
+    }
+  }
+  return null
+})
+
+const zoneEditorWidth = computed(() => snapshotDimensions.value?.[0] ?? configuredResolution.value?.[0] ?? 640)
+const zoneEditorHeight = computed(() => snapshotDimensions.value?.[1] ?? configuredResolution.value?.[1] ?? 480)
+
+function handleSnapshotImageLoad(size: { width: number; height: number }) {
+  if (size.width > 0 && size.height > 0) {
+    snapshotDimensions.value = [Math.round(size.width), Math.round(size.height)]
+  }
 }
 
 function isNotFoundError(error: unknown): boolean {
@@ -131,17 +192,16 @@ onUnmounted(() => {
 
 // go2rtc WebRTC/MSE player
 const _go2rtc = useGo2RTC(cameraId)
-// @ts-expect-error TS6133 — used as template ref="videoRef"
 const videoRef = _go2rtc.videoRef
-// @ts-expect-error TS6133 — used as template ref="mjpegRef"
 const mjpegRef = _go2rtc.mjpegRef
 const streamStatus = _go2rtc.status
+const activeMedia = computed(() => streamStatus.value === 'fallback' ? mjpegRef.value : videoRef.value)
 const streamFallbackReason = _go2rtc.fallbackReason
 const streamFallbackDetail = computed(() => streamFallbackReasonLabel(streamFallbackReason.value))
 const startStream = _go2rtc.start
 const stopStream = _go2rtc.stop
-const mjpegUrl = computed(() => `/api/cameras/${cameraId.value}/stream`)
-const snapshotUrl = computed(() => `/api/cameras/${cameraId.value}/snapshot`)
+const mjpegUrl = computed(() => `/api/cameras/${encodeURIComponent(cameraId.value)}/stream`)
+const snapshotUrl = computed(() => `/api/cameras/${encodeURIComponent(cameraId.value)}/snapshot`)
 
 function markFrontendFrameUpdate() {
   frontendFrameUpdatedAt.value = Date.now() / 1000
@@ -155,6 +215,10 @@ function stopActiveStream() {
 }
 
 function syncStream() {
+  if (leftTab.value !== 'live') {
+    stopActiveStream()
+    return
+  }
   if (camera.value?.connected) {
     if (!streamActive.value) {
       streamActive.value = true
@@ -165,6 +229,15 @@ function syncStream() {
   stopActiveStream()
 }
 
+watch(leftTab, async (tab) => {
+  if (tab === 'live') {
+    await nextTick()
+    syncStream()
+  } else {
+    stopActiveStream()
+  }
+})
+
 watch(cameraId, async (nextId, previousId) => {
   if (!previousId || nextId === previousId) return
   loading.value = true
@@ -172,6 +245,7 @@ watch(cameraId, async (nextId, previousId) => {
   notFound.value = false
   camera.value = null
   zoneEditorCameraId.value = null
+  snapshotDimensions.value = null
   stopActiveStream()
   await fetchCamera('initial')
 })
@@ -187,7 +261,14 @@ async function saveZones() {
   savingZones.value = true
   try {
     const { updateZones } = await import('../api/zones')
-    await updateZones(cameraId.value, zoneEditorData.value)
+    const sanitizedZones: CameraZone[] = zoneEditorData.value.map(zone => ({
+      ...zone,
+      vertices: (zone.vertices ?? []).map(v => ({
+        x: Math.round(v.x),
+        y: Math.round(v.y),
+      })),
+    }))
+    await updateZones(cameraId.value, sanitizedZones)
     message.success('区域配置已保存')
   } catch (error) {
     message.error(extractErrorMessage(error, '保存区域配置失败'))
@@ -260,7 +341,6 @@ const runtimeEntries = computed(() => flattenEntries({
 const healthEntries = computed(() => flattenEntries(camera.value?.health))
 const detectorEntries = computed(() => flattenEntries(camera.value?.detector))
 const configEntries = computed(() => flattenEntries(camera.value?.config))
-const leftTab = ref<'live' | 'info' | 'zones'>('live')
 
 const sourceDiagnostics = computed(() => camera.value?.source_diagnostics || camera.value || {})
 
@@ -626,6 +706,12 @@ async function handleModeChange(value: string | number) {
                   alt="实时"
                   @load="markFrontendFrameUpdate"
                 />
+                <SurfaceOverlay
+                  v-if="streamStatus === 'playing' || streamStatus === 'fallback'"
+                  :camera-id="cameraId"
+                  :media="activeMedia"
+                  fit="contain"
+                />
                 <div v-if="streamStatus === 'connecting'" class="overlay-msg">连接中...</div>
                 <div
                   v-if="streamStatus === 'fallback'"
@@ -704,7 +790,14 @@ async function handleModeChange(value: string | number) {
 
           <!-- ZONES TAB -->
           <div v-else-if="leftTab === 'zones'" class="zones-wrapper">
-            <ZoneEditor v-model="zoneEditorData" :image-src="snapshotUrl" :width="640" :height="480" />
+            <ZoneEditor
+              v-model="zoneEditorData"
+              :image-src="snapshotUrl"
+              :width="zoneEditorWidth"
+              :height="zoneEditorHeight"
+              :camera-id="camera?.connected ? cameraId : undefined"
+              @image-load="handleSnapshotImageLoad"
+            />
             <div v-if="canEditZones" style="margin-top: 16px; text-align:right; flex-shrink: 0;">
                <Button type="primary" :loading="savingZones" :disabled="savingZones" @click="saveZones">
                  {{ savingZones ? '保存中…' : '保存区域配置' }}

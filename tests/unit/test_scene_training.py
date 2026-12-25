@@ -308,7 +308,7 @@ def test_scene_calibration_accepts_the_real_calibrator_serialization(calibration
 
 @pytest.mark.parametrize("damage", [
     "missing-count", "false-count", "bool-count", "missing-scores", "short-scores",
-    "long-scores", "bool-score", "nan-score", "infinite-score", "unsorted-scores",
+    "long-scores", "bool-score", "nan-score", "infinite-score", "unsorted-scores", "saturated",
     "missing-threshold", "nan-threshold", "bool-threshold", "unordered-thresholds",
     "missing-alpha", "extra-alpha", "bool-alpha", "zero-alpha", "one-alpha",
     "unordered-alpha", "missing-actual", "nan-actual", "negative-actual",
@@ -336,6 +336,8 @@ def test_scene_calibration_refuses_claimed_ok_but_incomplete_or_invalid_evidence
         calibration["sorted_scores"][-1] = float("inf")
     elif damage == "unsorted-scores":
         calibration["sorted_scores"][0] = 0.2
+    elif damage == "saturated":
+        calibration["sorted_scores"] = [1.0] * 50
     elif damage == "missing-threshold":
         del calibration["high"]
     elif damage == "nan-threshold":

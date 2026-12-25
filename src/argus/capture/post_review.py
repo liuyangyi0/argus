@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Callable
 
@@ -11,6 +12,28 @@ import numpy as np
 import structlog
 
 logger = structlog.get_logger()
+
+_CAMERA_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+
+def _validate_camera_id(camera_id: str) -> str:
+    """Reject path traversal or glob metacharacters in camera_id."""
+    if (
+        not isinstance(camera_id, str)
+        or not _CAMERA_ID_RE.fullmatch(camera_id)
+        or ".." in camera_id
+    ):
+        raise ValueError(f"Invalid camera_id: {camera_id!r}")
+    return camera_id
+
+
+def _contained_camera_dir(root: Path, camera_id: str) -> Path | None:
+    """Return ``root / camera_id`` only if it exists and stays within ``root``."""
+    resolved_root = root.resolve()
+    candidate = (resolved_root / camera_id).resolve()
+    if not candidate.is_dir() or candidate.parent != resolved_root:
+        return None
+    return candidate
 
 
 def post_capture_review(
@@ -45,30 +68,95 @@ def post_capture_review(
 
 
 def _find_model(camera_id: str, models_dir: Path, exports_dir: Path) -> Path | None:
-    """Locate the best available model file for the camera.
+    """Locate the best available runnable model file for the camera.
 
-    Prefers OpenVINO (.xml) from exports_dir, falls back to PyTorch (.ckpt)
-    from models_dir.  Returns the newest match or None.
+    Prefers OpenVINO IR (``model.xml``) from ``exports_dir``, then exported
+    TorchScript/PyTorch runtime artifacts (``model.pt``) from ``exports_dir``
+    or ``models_dir``.  Raw Lightning ``.ckpt`` files are never returned because
+    neither OpenVINO nor direct runtime scoring can execute them.
     """
-    # OpenVINO export (preferred for CPU inference)
-    ov_candidates = sorted(
-        exports_dir.glob(f"{camera_id}/**/model.xml"),
-        key=lambda p: p.stat().st_mtime,
-        reverse=True,
-    )
-    if ov_candidates:
-        return ov_candidates[0]
+    safe_id = _validate_camera_id(camera_id)
 
-    # PyTorch checkpoint fallback
-    pt_candidates = sorted(
-        models_dir.glob(f"{camera_id}/**/model.ckpt"),
-        key=lambda p: p.stat().st_mtime,
-        reverse=True,
-    )
+    # OpenVINO export (preferred for lightweight CPU review)
+    ov_dir = _contained_camera_dir(exports_dir, safe_id)
+    if ov_dir is not None:
+        ov_candidates = sorted(
+            (p for p in ov_dir.glob("**/model.xml") if p.is_file()),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        if ov_candidates:
+            return ov_candidates[0]
+
+    # Exported PyTorch runtime artifact (model.pt)
+    pt_candidates: list[Path] = []
+    for root in (exports_dir, models_dir):
+        cam_dir = _contained_camera_dir(root, safe_id)
+        if cam_dir is not None:
+            pt_candidates.extend(
+                p for p in cam_dir.glob("**/model.pt") if p.is_file()
+            )
     if pt_candidates:
+        pt_candidates.sort(key=lambda p: p.stat().st_mtime, reverse=True)
         return pt_candidates[0]
 
     return None
+
+
+def _build_frame_scorer(
+    model_path: Path,
+    *,
+    camera_id: str = "unknown",
+) -> tuple[Callable[[np.ndarray], float] | None, str | None]:
+    """Build a frame->score callable for a supported ``model.xml`` or ``model.pt``."""
+    suffix = model_path.suffix.lower()
+    if suffix == ".xml":
+        try:
+            import openvino as ov
+        except ImportError:
+            logger.warning(
+                "post_review.no_openvino",
+                msg="OpenVINO not installed, skipping review",
+            )
+            return None, "OpenVINO runtime not available"
+
+        core = ov.Core()
+        ov_model = core.read_model(str(model_path))
+        compiled = core.compile_model(ov_model, "CPU")
+        input_layer = compiled.input(0)
+        _, _, model_h, model_w = input_layer.shape
+        output_layer = compiled.output(0)
+
+        def _score_ov(img: np.ndarray) -> float:
+            resized = cv2.resize(img, (model_w, model_h))
+            rgb = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
+            blob = np.transpose(rgb, (2, 0, 1))[np.newaxis, ...]  # (1, C, H, W)
+            result = compiled({input_layer: blob})
+            return float(np.max(result[output_layer]))
+
+        return _score_ov, None
+
+    if suffix == ".pt":
+        from argus.anomaly.detector import AnomalibDetector
+
+        detector = AnomalibDetector(
+            model_path=model_path,
+            enable_calibration=False,
+            inference_backend="auto",
+            camera_id=camera_id,
+        )
+        if not detector.load():
+            return None, f"Failed to load PyTorch model: {model_path.name}"
+
+        def _score_pt(img: np.ndarray) -> float:
+            pred = detector.predict(img)
+            if getattr(pred, "detection_failed", False):
+                raise RuntimeError("PyTorch anomaly detector prediction failed")
+            return float(pred.anomaly_score)
+
+        return _score_pt, None
+
+    return None, f"Unsupported model format for post-capture review: {model_path.suffix}"
 
 
 def _run_review(
@@ -84,21 +172,11 @@ def _run_review(
     if model_path is None:
         return {"skipped": True, "reason": f"No trained model found for {camera_id}"}
 
-    # --- Load OpenVINO model ---
-    try:
-        import openvino as ov
-    except ImportError:
-        logger.warning("post_review.no_openvino", msg="OpenVINO not installed, skipping review")
-        return {"skipped": True, "reason": "OpenVINO runtime not available"}
-
-    core = ov.Core()
-    ov_model = core.read_model(str(model_path))
-    compiled = core.compile_model(ov_model, "CPU")
-
-    # Determine expected input shape (N, C, H, W)
-    input_layer = compiled.input(0)
-    _, _, model_h, model_w = input_layer.shape
-    output_layer = compiled.output(0)
+    score_frame, unavailable_reason = _build_frame_scorer(
+        model_path, camera_id=camera_id,
+    )
+    if score_frame is None:
+        return {"skipped": True, "reason": unavailable_reason or "Model scorer unavailable"}
 
     # --- Collect frame paths ---
     frames = sorted(version_dir.glob("*.png"))
@@ -118,16 +196,7 @@ def _run_review(
                 skipped_frames += 1
                 continue
 
-            # Preprocess: resize, BGR->RGB, float32 [0,1], NCHW
-            resized = cv2.resize(img, (model_w, model_h))
-            rgb = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
-            blob = np.transpose(rgb, (2, 0, 1))[np.newaxis, ...]  # (1, C, H, W)
-
-            result = compiled({input_layer: blob})
-            output = result[output_layer]
-
-            # The output may be a scalar score, a map, or a batch — take max
-            score = float(np.max(output))
+            score = score_frame(img)
             if not np.isfinite(score):
                 logger.warning("post_review.nan_score", path=frame_path.name)
                 skipped_frames += 1

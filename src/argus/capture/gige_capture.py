@@ -45,6 +45,9 @@ _AUTO_CONTINUOUS = 2
 # GigE Vision transport layer type
 _TLTYPE_GIGE = 0x00000001
 
+# Maximum allowed raw frame buffer allocation (64 MB) to prevent unbounded growth
+_MAX_RAW_BUF_BYTES = 64 * 1024 * 1024
+
 # ---------------------------------------------------------------------------
 # MVS SDK lazy import — the SDK is only available on machines with the
 # Hikrobot MVS runtime installed.  We import at module level so that
@@ -155,6 +158,9 @@ class GigECapture:
         self._stream_id = stream_id
 
         self._cam: MvCamera | None = None  # type: ignore[name-defined]
+        self._cap_lock = threading.RLock()
+        self._active_readers = 0
+        self._release_pending = False
         self._state = CameraState()
         self._stop_event = Event()
         self._frame_interval = 1.0 / fps_target if fps_target > 0 else 0
@@ -173,9 +179,11 @@ class GigECapture:
         # Non-blocking reconnection state
         self._reconnecting = False
         self._reconnect_lock = threading.Lock()
+        self._reconnect_thread: threading.Thread | None = None
 
         # Async capture thread buffer (initialised by start_capture_thread)
         self._frame_buffer: LatestFrameBuffer | None = None
+        self._capture_thread: threading.Thread | None = None
 
         # Protocol identifier for pipeline dispatch
         self.protocol: str = "gige"
@@ -281,9 +289,26 @@ class GigECapture:
             self._state.error = f"StartGrabbing failed: 0x{ret:08x}"
             return False
 
-        self._cam = cam
-        self._state.connected = True
-        self._state.error = None
+        with self._cap_lock:
+            if self._stop_event.is_set():
+                try:
+                    cam.MV_CC_StopGrabbing()
+                except Exception:
+                    pass
+                try:
+                    cam.MV_CC_CloseDevice()
+                except Exception:
+                    pass
+                try:
+                    cam.MV_CC_DestroyHandle()
+                except Exception:
+                    pass
+                self._state.connected = False
+                return False
+            self._cam = cam
+            self._release_pending = False
+            self._state.connected = True
+            self._state.error = None
         logger.info(
             "gige.connected",
             camera_id=self.camera_id,
@@ -345,7 +370,7 @@ class GigECapture:
         Returns ``None`` if the camera is disconnected or the FPS
         throttle says to skip this call.
         """
-        if self._cam is None or not self._state.connected:
+        if self._cam is None or not self._state.connected or self._stop_event.is_set():
             return None
 
         # FPS throttle — safety belt in case camera firmware ignores
@@ -355,36 +380,91 @@ class GigECapture:
             elapsed = now - self._state.last_frame_time
             remaining = self._frame_interval - elapsed
             if remaining > 0:
-                time.sleep(remaining)
+                if self._stop_event.wait(remaining):
+                    return None
+
+        with self._cap_lock:
+            cam = self._cam
+            if cam is None or not self._state.connected or self._stop_event.is_set():
+                return None
+            self._active_readers += 1
 
         frame_out = self._frame_out
-
-        ret = self._cam.MV_CC_GetImageBuffer(frame_out, 1000)  # 1s timeout
-        if ret != 0:
-            self._state.connected = False
-            self._state.error = f"GetImageBuffer failed: 0x{ret:08x}"
-            self.request_reconnect()
-            return None
-
+        buffer_acquired = False
         try:
+            ret = cam.MV_CC_GetImageBuffer(frame_out, 1000)  # 1s timeout
+            if ret != 0:
+                self._state.connected = False
+                self._state.error = f"GetImageBuffer failed: 0x{ret:08x}"
+                self.request_reconnect()
+                return None
+            buffer_acquired = True
+
             info = frame_out.stFrameInfo
-            w = info.nWidth
-            h = info.nHeight
+            w = int(info.nWidth)
+            h = int(info.nHeight)
+            buf_size = int(info.nFrameLen)
+
+            if w <= 0 or h <= 0 or buf_size <= 0:
+                logger.warning(
+                    "gige.invalid_frame_dimensions",
+                    camera_id=self.camera_id,
+                    width=w,
+                    height=h,
+                    buf_size=buf_size,
+                )
+                return None
+
+            expected_bytes = w * h
+            if buf_size < expected_bytes:
+                logger.warning(
+                    "gige.truncated_frame",
+                    camera_id=self.camera_id,
+                    width=w,
+                    height=h,
+                    buf_size=buf_size,
+                    expected_bytes=expected_bytes,
+                )
+                return None
+
+            if buf_size > _MAX_RAW_BUF_BYTES:
+                logger.error(
+                    "gige.frame_exceeds_max_buffer",
+                    camera_id=self.camera_id,
+                    buf_size=buf_size,
+                    max_bytes=_MAX_RAW_BUF_BYTES,
+                )
+                return None
+
+            if not frame_out.pBufAddr:
+                logger.warning("gige.null_frame_buffer", camera_id=self.camera_id)
+                return None
+
+            if buf_size > self._raw_buf.nbytes:
+                self._raw_buf = np.empty(buf_size, dtype=np.uint8)
 
             # Copy raw pixels into pre-allocated buffer (must copy before FreeImageBuffer)
-            buf_size = info.nFrameLen
             data = self._raw_buf[:buf_size]
             ctypes.memmove(data.ctypes.data, frame_out.pBufAddr, buf_size)
 
             # Convert to BGR for consistency with OpenCV pipeline
+            pixel_view = data[:expected_bytes].reshape((h, w))
             if self._is_mono8:
-                frame = cv2.cvtColor(data.reshape((h, w)), cv2.COLOR_GRAY2BGR)
+                frame = cv2.cvtColor(pixel_view, cv2.COLOR_GRAY2BGR)
             elif self._bayer_cv_code is not None:
-                frame = cv2.cvtColor(data.reshape((h, w)), self._bayer_cv_code)
+                frame = cv2.cvtColor(pixel_view, self._bayer_cv_code)
             else:
-                frame = cv2.cvtColor(data.reshape((h, w)), cv2.COLOR_GRAY2BGR)
+                frame = cv2.cvtColor(pixel_view, cv2.COLOR_GRAY2BGR)
         finally:
-            self._cam.MV_CC_FreeImageBuffer(frame_out)
+            if buffer_acquired:
+                try:
+                    cam.MV_CC_FreeImageBuffer(frame_out)
+                except Exception:
+                    logger.debug("gige.free_buffer_failed", camera_id=self.camera_id, exc_info=True)
+            with self._cap_lock:
+                self._active_readers -= 1
+                if self._active_readers == 0 and self._release_pending:
+                    self._release_locked()
 
         now = time.monotonic()
         capture_wall_ts = time.time()
@@ -420,15 +500,15 @@ class GigECapture:
             owner()
             return
         with self._reconnect_lock:
-            if self._reconnecting:
+            if self._reconnecting or self._stop_event.is_set():
                 return
             self._reconnecting = True
-
-        thread = threading.Thread(
-            target=self._reconnect_background,
-            name=f"reconnect-gige-{self.camera_id}",
-            daemon=True,
-        )
+            thread = threading.Thread(
+                target=self._reconnect_background,
+                name=f"reconnect-gige-{self.camera_id}",
+                daemon=True,
+            )
+            self._reconnect_thread = thread
         thread.start()
 
     def set_reconnect_handler(self, handler) -> None:
@@ -486,6 +566,9 @@ class GigECapture:
                     break
 
                 if self.connect():
+                    if self._stop_event.is_set():
+                        self.release()
+                        break
                     logger.info(
                         "gige.reconnected",
                         camera_id=self.camera_id,
@@ -495,8 +578,12 @@ class GigECapture:
 
                 delay = min(delay * 2, 60.0)
         finally:
+            if self._stop_event.is_set():
+                self.release()
             with self._reconnect_lock:
                 self._reconnecting = False
+                if self._reconnect_thread is threading.current_thread():
+                    self._reconnect_thread = None
 
     def reconnect(self) -> bool:
         """Attempt to reconnect with exponential backoff (blocking)."""
@@ -567,6 +654,7 @@ class GigECapture:
             name=f"capture-{self.camera_id}",
             daemon=True,
         )
+        self._capture_thread = t
         t.start()
         logger.info("gige.capture_thread_started", camera_id=self.camera_id)
 
@@ -592,8 +680,9 @@ class GigECapture:
     # Lifecycle
     # ------------------------------------------------------------------
 
-    def release(self) -> None:
-        """Release the camera resource."""
+    def _release_locked(self) -> None:
+        """Destroy native MVS handle; caller holds ``_cap_lock`` with 0 readers."""
+        self._release_pending = False
         if self._cam is not None:
             try:
                 self._cam.MV_CC_StopGrabbing()
@@ -610,9 +699,28 @@ class GigECapture:
             self._cam = None
         self._state.connected = False
 
+    def release(self) -> None:
+        """Release the camera resource, deferring if an SDK read is in flight."""
+        with self._cap_lock:
+            self._state.connected = False
+            if self._active_readers > 0:
+                self._release_pending = True
+                return
+            self._release_locked()
+
     def stop(self) -> None:
         """Signal the camera to stop."""
         self._stop_event.set()
+        for attr in ("_capture_thread", "_reconnect_thread"):
+            thread = getattr(self, attr, None)
+            if (
+                thread is not None
+                and thread.is_alive()
+                and thread is not threading.current_thread()
+            ):
+                thread.join(timeout=5.0)
+            if thread is None or not thread.is_alive():
+                setattr(self, attr, None)
         self.release()
 
     def __enter__(self):

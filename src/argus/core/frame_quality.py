@@ -72,8 +72,15 @@ class FrameQualityAssessor:
         issues: list[str] = []
 
         # 1. Blur detection — Laplacian variance, sigmoid normalization
-        laplacian_var = cv2.Laplacian(gray, cv2.CV_64F).var()
-        blur_score = 1.0 / (1.0 + math.exp(-(laplacian_var - self._blur_threshold) / (self._blur_threshold * 0.3)))
+        laplacian_var = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+        if self._blur_threshold <= 0:
+            blur_score = 1.0 if laplacian_var > 0 else 0.0
+        else:
+            blur_exp = max(
+                -500.0,
+                min(500.0, -(laplacian_var - self._blur_threshold) / (self._blur_threshold * 0.3)),
+            )
+            blur_score = 1.0 / (1.0 + math.exp(blur_exp))
         if blur_score < 0.3:
             issues.append("image is blurry")
 
@@ -103,7 +110,8 @@ class FrameQualityAssessor:
             hp_ratio = hp_energy / total_energy
             # Invert: higher ratio = more noise = lower score
             # Typical clean image: ratio ~0.001-0.01; noisy: ~0.05+
-            noise_score = 1.0 / (1.0 + math.exp((hp_ratio - 0.02) / 0.01))
+            noise_exp = max(-500.0, min(500.0, (hp_ratio - 0.02) / 0.01))
+            noise_score = 1.0 / (1.0 + math.exp(noise_exp))
         else:
             noise_score = 0.0
             issues.append("uniform black frame")

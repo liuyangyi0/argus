@@ -36,6 +36,7 @@ from argus.anomaly.artifacts import (
 )
 from argus.anomaly.baseline import BaselineManager
 from argus.anomaly.baseline_quality import FixedSceneQualityContext, inspect_baseline_quality
+from argus.anomaly.calibration_guard import CalibrationScoreError, configured_image_threshold
 from argus.anomaly.scene_training import (
     SceneTrainingInput,
     revalidate_scene_training_input,
@@ -217,7 +218,7 @@ MODEL_INFO = {
         "name": "Dinomaly",
         "description": "DINOv2 重建异常检测，支持少样本 (8-shot)",
         "speed": "中等",
-        "epochs": 1,
+        "epochs": 30,
         "memory": "高",
     },
 }
@@ -237,6 +238,116 @@ def _resolve_dinomaly_backbone(backbone: str) -> str:
     it is returned as-is.
     """
     return _DINOMALY_BACKBONE_MAP.get(backbone, backbone)
+
+
+def _extract_dinomaly_kwargs(anomaly_config: object | None) -> dict[str, object]:
+    """Extract Dinomaly constructor kwargs from an AnomalyConfig object."""
+    kwargs: dict[str, object] = {}
+    if anomaly_config is None:
+        return kwargs
+    backbone = getattr(anomaly_config, "dinomaly_backbone", None)
+    if backbone:
+        kwargs["encoder_name"] = _resolve_dinomaly_backbone(str(backbone))
+    encoder_layers = getattr(anomaly_config, "dinomaly_encoder_layers", None)
+    if encoder_layers:
+        kwargs["target_layers"] = list(encoder_layers)
+    return kwargs
+
+
+def _read_model_metadata(*search_dirs: Path) -> dict[str, object]:
+    """Read the first valid metadata.json found across ``search_dirs``."""
+    for directory in search_dirs:
+        if not directory.is_dir():
+            continue
+        meta_path = directory / "metadata.json"
+        if not meta_path.is_file():
+            continue
+        try:
+            data = json.loads(meta_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+        except Exception:
+            continue
+    return {}
+
+
+def _write_model_metadata(
+    target_dirs: Sequence[Path],
+    *,
+    model_type: str,
+    image_size: int,
+    model_kwargs: dict[str, object] | None = None,
+) -> None:
+    """Persist model_type, image_size, and model kwargs into metadata.json."""
+    written: set[Path] = set()
+    for directory in target_dirs:
+        if not directory.is_dir():
+            continue
+        resolved = directory.resolve()
+        if resolved in written:
+            continue
+        written.add(resolved)
+        meta_path = directory / "metadata.json"
+        existing: dict[str, object] = {}
+        if meta_path.is_file():
+            try:
+                loaded = json.loads(meta_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    existing = loaded
+            except Exception:
+                existing = {}
+        existing["model_type"] = model_type
+        existing["image_size"] = [int(image_size), int(image_size)]
+        if model_kwargs:
+            existing["model_kwargs"] = dict(model_kwargs)
+            if "encoder_name" in model_kwargs:
+                existing["dinomaly_encoder_name"] = model_kwargs["encoder_name"]
+            if "target_layers" in model_kwargs:
+                existing["dinomaly_target_layers"] = list(model_kwargs["target_layers"])
+        meta_path.write_text(
+            json.dumps(existing, indent=2, ensure_ascii=False),
+            encoding="utf-8",
+        )
+
+
+def _annotate_calibration_topology(
+    cal_path: Path,
+    *,
+    detector: object | None = None,
+) -> None:
+    """Record calibration detector topology in calibration.json."""
+    if not cal_path.is_file():
+        return
+    try:
+        data = json.loads(cal_path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return
+    except Exception:
+        return
+
+    from argus.anomaly.detector import MultiScaleDetector
+
+    if isinstance(detector, MultiScaleDetector):
+        topology = {
+            "multiscale": True,
+            "tile_size": int(detector._tile_size),
+            "pyramid_mode": bool(detector._pyramid_mode),
+        }
+    else:
+        topology = {
+            "multiscale": False,
+            "tile_size": None,
+            "pyramid_mode": False,
+        }
+
+    data["topology"] = topology
+    data["multiscale"] = topology["multiscale"]
+    data["tile_size"] = topology["tile_size"]
+    data["pyramid_mode"] = topology["pyramid_mode"]
+    cal_path.write_text(
+        json.dumps(data, indent=2, ensure_ascii=False),
+        encoding="utf-8",
+    )
 
 
 def _training_device_kwargs(backend: str, *, cuda_available: bool) -> dict[str, object]:
@@ -297,8 +408,12 @@ class TrainingResult:
 
 
 def _list_images(directory: Path) -> list[Path]:
-    """Return sorted list of .png and .jpg files in directory."""
-    return sorted(list(directory.glob("*.png")) + list(directory.glob("*.jpg")))
+    """Return sorted list of .png, .jpg, and .jpeg files in directory."""
+    return sorted(
+        list(directory.glob("*.png"))
+        + list(directory.glob("*.jpg"))
+        + list(directory.glob("*.jpeg"))
+    )
 
 
 def _sha256_file(path: Path) -> str:
@@ -562,6 +677,7 @@ class ModelTrainer:
         model_registry=None,
         training_validator=None,
         validation_config: dict | None = None,
+        lifecycle=None,
     ):
         self._baseline_manager = baseline_manager
         self._models_dir = Path(models_dir)
@@ -570,8 +686,27 @@ class ModelTrainer:
         self._registry_binding_lock = threading.Lock()
         self._training_validator = training_validator
         self._validation_config = validation_config or {}
+        self._lifecycle = lifecycle
+        if (
+            lifecycle is not None
+            and isinstance(baseline_manager, BaselineManager)
+            and baseline_manager._lifecycle is None
+        ):
+            baseline_manager._lifecycle = lifecycle
         self._status = TrainingStatus.IDLE
         self._last_result: TrainingResult | None = None
+
+    def bind_lifecycle(self, lifecycle) -> None:
+        """Attach a BaselineLifecycle instance to trainer and its BaselineManager."""
+        if lifecycle is None:
+            return
+        if self._lifecycle is None:
+            self._lifecycle = lifecycle
+        if (
+            isinstance(self._baseline_manager, BaselineManager)
+            and self._baseline_manager._lifecycle is None
+        ):
+            self._baseline_manager._lifecycle = lifecycle
 
     @property
     def exports_dir(self) -> Path:
@@ -735,15 +870,28 @@ class ModelTrainer:
         # Lifecycle gate: only Verified or Active baselines can be used for
         # training. Skipped for multi-version override because the caller
         # (job_executor) already validated each constituent version.
-        lifecycle = getattr(self._baseline_manager, "_lifecycle", None)
+        lifecycle = self._lifecycle or getattr(self._baseline_manager, "_lifecycle", None)
         if lifecycle and baseline_dir.exists() and baseline_dir_override is None:
             version_name = baseline_dir.name
             lifecycle_camera = f"group:{group_id}" if group_id else camera_id
             ver_rec = lifecycle.get_version(lifecycle_camera, zone_id, version_name)
-            if ver_rec and ver_rec.state == BaselineState.DRAFT:
+            if ver_rec and ver_rec.state not in {
+                BaselineState.VERIFIED,
+                BaselineState.ACTIVE,
+            }:
+                state_label = (
+                    "Draft"
+                    if ver_rec.state == BaselineState.DRAFT
+                    else "Retired"
+                    if ver_rec.state == BaselineState.RETIRED
+                    else str(ver_rec.state)
+                )
                 return self._fail(
                     start,
-                    error=f"基���版本 {version_name} 处于 Draft 状态，未通过审核，不能用于训练",
+                    error=(
+                        f"基线版本 {version_name} 处于 {state_label} 状态，"
+                        "未通过审核或已退役，不能用于训练"
+                    ),
                 )
 
         if image_count_override is not None:
@@ -852,6 +1000,7 @@ class ModelTrainer:
         )
 
         engine = model = None
+        effective_dinomaly_kwargs: dict[str, object] = {}
         try:
             try:
                 engine, model = self._train_anomalib(
@@ -863,6 +1012,13 @@ class ModelTrainer:
                     resume_from=resume_from,
                     backbone_checkpoint=backbone_checkpoint,
                 )
+                if model_type == "dinomaly2":
+                    raw_dk = getattr(model, "_argus_dinomaly_kwargs", None)
+                    effective_dinomaly_kwargs = (
+                        dict(raw_dk)
+                        if isinstance(raw_dk, dict)
+                        else _extract_dinomaly_kwargs(anomaly_config)
+                    )
             except ImportError:
                 return self._fail(start, error="anomalib 未安装", **common_fail_kwargs)
             except Exception as e:
@@ -947,6 +1103,7 @@ class ModelTrainer:
             val_dir,
             artifact_path=artifact_path,
             inference_backend=getattr(anomaly_config, "inference_backend", "auto"),
+            image_size=image_size,
         )
 
         if artifact_path is not None and not output_validation["smoke_test_passed"]:
@@ -1046,6 +1203,10 @@ class ModelTrainer:
                     )
             except Exception as e:
                 logger.error("training.validation_error", error=str(e))
+                quality_report.grade = "F"
+                quality_report.suggestions.append(
+                    f"三步验证执行异常 ({e}) — 模型不得部署"
+                )
 
         _progress(95, f"训练完成 — 质量等级: {quality_report.grade}")
 
@@ -1063,8 +1224,11 @@ class ModelTrainer:
                     cal_result = calibrator.calibrate(cal_scores)
                     cal_path = output_dir / "calibration.json"
                     calibrator.save(
-                        cal_result, cal_path, sorted_scores=np.sort(cal_scores)
+                        cal_result, cal_path, sorted_scores=np.sort(cal_scores),
+                        # threshold_recommended is in pre-calibration space.
+                        image_threshold=configured_image_threshold(anomaly_config),
                     )
+                    _annotate_calibration_topology(cal_path, detector=detector)
                     logger.info("trainer.calibration_saved", path=str(cal_path))
                     synced_paths = self._sync_calibration_to_export(
                         cal_path,
@@ -1081,6 +1245,12 @@ class ModelTrainer:
                         "trainer.calibration_skipped",
                         reason=f"Not enough scores for calibration ({len(cal_scores)} < 50)",
                     )
+            except CalibrationScoreError as exc:
+                return self._fail(
+                    start, error=f"模型校准分数不可用，未注册模型: {exc}",
+                    calibration_status="failed", output_validation=output_validation,
+                    **common_fail_kwargs,
+                )
             except Exception as e:
                 calibration_status = "failed"
                 logger.warning("trainer.calibration_failed", error=str(e))
@@ -1107,6 +1277,17 @@ class ModelTrainer:
             if calibration_status == "failed":
                 return self._fail(start, error="模型校准失败，未注册模型", **common_fail_kwargs)
             try:
+                dinomaly_kwargs = (
+                    effective_dinomaly_kwargs or _extract_dinomaly_kwargs(anomaly_config)
+                    if model_type == "dinomaly2"
+                    else {}
+                )
+                _write_model_metadata(
+                    (output_dir, run.export_dir, artifact_path.parent),
+                    model_type=model_type,
+                    image_size=image_size,
+                    model_kwargs=dinomaly_kwargs or None,
+                )
                 metadata = write_artifact_manifest(
                     run, artifact_path, model_type=model_type,
                     calibration_status=calibration_status,
@@ -1132,6 +1313,7 @@ class ModelTrainer:
                             "export_dir": str(run.export_dir),
                             "artifact_manifest": metadata,
                             "baseline_quality": pre_validation,
+                            **({"model_kwargs": dinomaly_kwargs} if dinomaly_kwargs else {}),
                             **({"scene_workflow": dict(scene_training_input.lineage)}
                                if scene_training_input is not None else {}),
                         },
@@ -1256,6 +1438,28 @@ class ModelTrainer:
         # Copy normal-labeled frames to baselines directory
         _progress(10, f"正在合并 {len(normal_frames)} 张正常样本到基线...")
         baselines_dir = self._baseline_manager.get_baseline_dir(camera_id, zone_id)
+
+        lifecycle = self._lifecycle or getattr(self._baseline_manager, "_lifecycle", None)
+        if lifecycle is not None:
+            ver_rec = lifecycle.get_version(camera_id, zone_id, baselines_dir.name)
+            if ver_rec and ver_rec.state in {BaselineState.ACTIVE, BaselineState.RETIRED}:
+                return self._fail(
+                    start,
+                    error=(
+                        f"基线版本 {baselines_dir.name} 处于 {ver_rec.state} 状态，"
+                        "不可直接写入增量样本，请先创建新的基线版本"
+                    ),
+                )
+        manifest_path = _adjacent_baseline_manifest(baselines_dir)
+        if manifest_path.exists() or manifest_path.is_symlink():
+            return self._fail(
+                start,
+                error=(
+                    f"基线目录 {baselines_dir} 受场景清单 ({manifest_path.name}) 保护，"
+                    "禁止通过增量训练直接修改"
+                ),
+            )
+
         baselines_dir.mkdir(parents=True, exist_ok=True)
 
         copied = 0
@@ -1287,12 +1491,29 @@ class ModelTrainer:
             total_normal=len(normal_frames),
         )
 
+        # Derive export format / quantization / image_size from anomaly_config so
+        # strict torch-cuda deployments never silently export OpenVINO IR.
+        backend = getattr(anomaly_config, "inference_backend", "auto")
+        torch_backend = backend in {"torch-cuda", "torch-cpu"}
+        export_format = "torch" if torch_backend else "openvino"
+        quantization = "fp32" if export_format == "torch" else "fp16"
+        cfg_size = getattr(anomaly_config, "image_size", None)
+        if isinstance(cfg_size, (list, tuple)) and cfg_size:
+            image_size = int(cfg_size[0])
+        elif isinstance(cfg_size, int) and cfg_size > 0:
+            image_size = cfg_size
+        else:
+            image_size = 256
+
         # Run full training with the merged baselines
         _progress(20, "正在使用合并后的基线启动模型训练...")
         result = self.train(
             camera_id=camera_id,
             zone_id=zone_id,
             model_type=model_type,
+            image_size=image_size,
+            export_format=export_format,
+            quantization=quantization,
             progress_callback=lambda pct, msg: _progress(20 + int(pct * 0.75), msg),
             anomaly_config=anomaly_config,
             skip_baseline_validation=True,
@@ -1443,14 +1664,21 @@ class ModelTrainer:
     # ── TRN-003: Post-training validation ──
 
     def _validate_on_val_set(
-        self, val_dir: Path, *, detector=None
+        self,
+        val_dir: Path,
+        *,
+        detector=None,
+        image_paths: Sequence[Path] | None = None,
     ) -> dict:
         """Run inference on validation set and collect score distribution.
 
         If detector is provided, reuses it instead of loading the model again.
         """
-        val_normal = val_dir / "normal" if (val_dir / "normal").exists() else val_dir
-        val_images = _list_images(val_normal)
+        if image_paths is not None:
+            val_images = list(image_paths)
+        else:
+            val_normal = val_dir / "normal" if (val_dir / "normal").exists() else val_dir
+            val_images = _list_images(val_normal)
 
         if not val_images:
             logger.warning("training.no_val_images", val_dir=str(val_dir))
@@ -1564,6 +1792,7 @@ class ModelTrainer:
         self, output_dir: Path, export_path: Path | None, val_dir: Path,
         artifact_path: Path | None = None,
         *, inference_backend: str = "auto",
+        image_size: int = 256,
     ) -> tuple[dict, object | None]:
         """Validate training output: checkpoint integrity, export files, smoke test.
 
@@ -1617,7 +1846,10 @@ class ModelTrainer:
                     # native scores, never inherit a shared ancestor's old
                     # calibration or calibrate already calibrated scores.
                     detector = AnomalibDetector(
-                        model_path=model_file, threshold=0.5, enable_calibration=False,
+                        model_path=model_file,
+                        threshold=0.5,
+                        image_size=(image_size, image_size),
+                        enable_calibration=False,
                         inference_backend=inference_backend,
                     )
                     if detector.load():
@@ -1680,11 +1912,18 @@ class ModelTrainer:
     # ── TRN-008: Model A/B comparison ──
 
     def compare_models(
-        self, old_model_path: str | Path, new_model_path: str | Path, val_dir: str | Path
+        self,
+        old_model_path: str | Path,
+        new_model_path: str | Path,
+        val_dir: str | Path,
+        *,
+        image_size: int = 256,
+        inference_backend: str = "auto",
     ) -> dict:
         """Compare two models on the same validation set.
 
         Returns score distributions, latency comparison, and recommendation.
+        Raises RuntimeError if either model fails to load or fails inference.
         """
         from argus.anomaly.detector import AnomalibDetector
 
@@ -1699,10 +1938,15 @@ class ModelTrainer:
         detectors: list[AnomalibDetector] = []
         try:
             for label, model_path in [("old", Path(old_model_path)), ("new", Path(new_model_path))]:
-                detector = AnomalibDetector(model_path=model_path, threshold=0.5)
+                detector = AnomalibDetector(
+                    model_path=model_path,
+                    threshold=0.5,
+                    image_size=(image_size, image_size),
+                    inference_backend=inference_backend,
+                )
                 detectors.append(detector)
                 if not detector.load():
-                    return {"error": f"无法加载{label}模型: {model_path}", "recommendation": "inconclusive"}
+                    raise RuntimeError(f"无法加载{label}模型: {model_path}")
 
                 scores = []
                 total_latency = 0.0
@@ -1713,9 +1957,21 @@ class ModelTrainer:
                     t0 = time.monotonic()
                     pred = detector.predict(frame)
                     total_latency += time.monotonic() - t0
-                    scores.append(pred.anomaly_score)
+                    if pred is None or getattr(pred, "detection_failed", False) is True:
+                        raise RuntimeError(
+                            f"{label}模型推理失败 (detection_failed=True): {img_path}"
+                        )
+                    score = float(pred.anomaly_score)
+                    if not np.isfinite(score):
+                        raise RuntimeError(
+                            f"{label}模型返回非有限分数 ({score}): {img_path}"
+                        )
+                    scores.append(score)
 
-                arr = np.array(scores) if scores else np.array([0.0])
+                if not scores:
+                    raise RuntimeError(f"{label}模型未产生任何有效验证分数")
+
+                arr = np.array(scores)
                 avg_latency = (total_latency / len(scores) * 1000) if scores else 0.0
 
                 results[label] = {
@@ -1726,11 +1982,7 @@ class ModelTrainer:
                     "latency_ms": round(avg_latency, 1),
                 }
         finally:
-            for d in detectors:
-                try:
-                    d.unload()
-                except Exception:
-                    pass
+            detectors.clear()
             del detectors
             gc.collect()
 
@@ -1857,26 +2109,51 @@ class ModelTrainer:
                 from anomalib.models import Dinomaly
 
                 # Build constructor kwargs from anomaly_config
-                dinomaly_kwargs: dict = {}
-                if anomaly_config is not None:
-                    backbone = getattr(anomaly_config, "dinomaly_backbone", None)
-                    if backbone:
-                        dinomaly_kwargs["encoder_name"] = _resolve_dinomaly_backbone(backbone)
-                    encoder_layers = getattr(anomaly_config, "dinomaly_encoder_layers", None)
-                    if encoder_layers:
-                        dinomaly_kwargs["target_layers"] = encoder_layers
-
-                model = Dinomaly(**dinomaly_kwargs)
-                logger.info(
-                    "trainer.dinomaly_created",
-                    **{k: str(v) for k, v in dinomaly_kwargs.items()},
-                )
+                dinomaly_kwargs = _extract_dinomaly_kwargs(anomaly_config)
 
                 if backbone_checkpoint:
                     try:
                         import torch
+                        ckpt_meta_path = Path(backbone_checkpoint).with_suffix(".meta.json")
+                        declared_encoder = None
+                        if ckpt_meta_path.is_file():
+                            ckpt_meta = json.loads(ckpt_meta_path.read_text(encoding="utf-8"))
+                            declared_encoder = ckpt_meta.get("dinomaly_encoder_name") or (
+                                _resolve_dinomaly_backbone(ckpt_meta["backbone_type"])
+                                if ckpt_meta.get("backbone_type")
+                                else None
+                            )
+                            requested_encoder = dinomaly_kwargs.get("encoder_name")
+                            if (
+                                declared_encoder
+                                and requested_encoder
+                                and declared_encoder != requested_encoder
+                            ):
+                                raise RuntimeError(
+                                    f"Backbone architecture mismatch: checkpoint is "
+                                    f"{declared_encoder}, requested {requested_encoder}"
+                                )
                         state_dict = torch.load(
                             backbone_checkpoint, map_location="cpu", weights_only=True,
+                        )
+                        # SSL checkpoints trained via facebookresearch/dinov2 lack
+                        # register_tokens. Match the Anomalib Dinomaly encoder
+                        # variant (dinov2_* vs dinov2reg_*) before instantiating so
+                        # strict=True loading succeeds cleanly without key mismatch.
+                        if isinstance(state_dict, dict) and "register_tokens" not in state_dict:
+                            base_encoder = str(
+                                dinomaly_kwargs.get("encoder_name")
+                                or declared_encoder
+                                or "dinov2reg_vit_base_14"
+                            )
+                            if base_encoder.startswith("dinov2reg_"):
+                                dinomaly_kwargs["encoder_name"] = base_encoder.replace(
+                                    "dinov2reg_", "dinov2_", 1
+                                )
+                        model = Dinomaly(**dinomaly_kwargs)
+                        logger.info(
+                            "trainer.dinomaly_created",
+                            **{k: str(v) for k, v in dinomaly_kwargs.items()},
                         )
                         # The selected backbone is part of the model's
                         # provenance. Partial/zero-key loads must not silently
@@ -1885,6 +2162,7 @@ class ModelTrainer:
                         logger.info(
                             "trainer.custom_backbone_loaded",
                             path=backbone_checkpoint,
+                            encoder_name=dinomaly_kwargs.get("encoder_name"),
                         )
                     except Exception as e:
                         logger.error(
@@ -1895,6 +2173,17 @@ class ModelTrainer:
                         raise RuntimeError(
                             f"Selected backbone checkpoint could not be loaded: {backbone_checkpoint}"
                         ) from e
+                else:
+                    model = Dinomaly(**dinomaly_kwargs)
+                    logger.info(
+                        "trainer.dinomaly_created",
+                        **{k: str(v) for k, v in dinomaly_kwargs.items()},
+                    )
+
+                try:
+                    model._argus_dinomaly_kwargs = dict(dinomaly_kwargs)
+                except Exception:
+                    pass
             except ImportError:
                 raise ImportError(
                     "Dinomaly 模型在当前 anomalib 版本中不可用。"
@@ -1908,29 +2197,37 @@ class ModelTrainer:
                 coreset_sampling_ratio=0.1,
             )
 
-        # FastFlow and EfficientAD need multiple epochs; PatchCore/Padim/Dinomaly need 1
+        # FastFlow, EfficientAD, and Dinomaly2 train neural modules via SGD/Adam
+        # and require multiple epochs; PatchCore and PaDiM are single-pass feature
+        # extractors.
         if model_type in ("efficient_ad", "fastflow"):
             max_epochs = 70
+        elif model_type == "dinomaly2":
+            max_epochs = int(getattr(anomaly_config, "dinomaly_max_epochs", 30) or 30)
         else:
-            max_epochs = 1  # PatchCore, Padim, and Dinomaly only need feature extraction
+            max_epochs = 1  # PatchCore and PaDiM only need single-pass feature extraction
 
-        # Early stopping + checkpointing for multi-epoch models
+        # Early stopping + checkpointing for multi-epoch models.
+        # Normal-only Folder datamodules have no abnormal validation split, so
+        # Anomalib 2.x logs "train_loss" (never "image_AUROC") during fit().
         callbacks = []
         if max_epochs > 1:
             try:
                 from lightning.pytorch.callbacks import EarlyStopping, ModelCheckpoint
 
                 callbacks.append(EarlyStopping(
-                    monitor="image_AUROC",
+                    monitor="train_loss",
                     patience=10,
-                    mode="max",
+                    mode="min",
                     min_delta=0.001,
+                    check_on_train_epoch_end=True,
+                    strict=False,
                 ))
                 callbacks.append(ModelCheckpoint(
-                    monitor="image_AUROC",
-                    mode="max",
+                    monitor="train_loss",
+                    mode="min",
                     save_top_k=1,
-                    filename="best-{epoch}-{image_AUROC:.4f}",
+                    filename="best-{epoch}-{train_loss:.4f}",
                 ))
                 logger.info("trainer.callbacks_enabled", model_type=model_type, max_epochs=max_epochs)
             except ImportError:
@@ -2010,7 +2307,12 @@ class ModelTrainer:
         return ckpts[0] if ckpts else None
 
     @staticmethod
-    def _instantiate_model(model_type: str):
+    def _instantiate_model(
+        model_type: str,
+        *,
+        anomaly_config: object | None = None,
+        model_kwargs: dict[str, object] | None = None,
+    ):
         """Instantiate an Anomalib model class by type name."""
         if model_type == "efficient_ad":
             from anomalib.models import EfficientAd
@@ -2024,14 +2326,14 @@ class ModelTrainer:
         elif model_type == "dinomaly2":
             try:
                 from anomalib.models import Dinomaly
-                return Dinomaly()
-            except ImportError:
-                from anomalib.models import Patchcore
-                return Patchcore(
-                    backbone="wide_resnet50_2",
-                    layers=["layer2", "layer3"],
-                    coreset_sampling_ratio=0.1,
-                )
+            except ImportError as exc:
+                raise ImportError(
+                    "Dinomaly 模型在当前 anomalib 版本中不可用，禁止静默替换为 Patchcore。"
+                ) from exc
+            kwargs = _extract_dinomaly_kwargs(anomaly_config)
+            if model_kwargs:
+                kwargs.update(model_kwargs)
+            return Dinomaly(**kwargs)
         else:  # patchcore (default)
             from anomalib.models import Patchcore
             return Patchcore(
@@ -2039,6 +2341,41 @@ class ModelTrainer:
                 layers=["layer2", "layer3"],
                 coreset_sampling_ratio=0.1,
             )
+
+    @staticmethod
+    def _select_calibration_image_paths(
+        calibration_dir: Path,
+        *,
+        expected_camera_id: str | None = None,
+        seed: int = 42,
+    ) -> tuple[list[Path], str]:
+        """Select held-out calibration images without leaking training samples.
+
+        1. Adjacent scene-profile v2/v3 manifest: strictly return ONLY the
+           authoritative ``calibration`` split (never ``train``).
+        2. Legacy non-manifest directory with >= 250 images: return the
+           deterministic 20% held-out validation split matching ``_split_train_val``.
+        3. Small legacy non-manifest directory (< 250 images): return all
+           images in ``calibration_dir`` so callers can warn and preserve
+           legacy small-baseline compatibility.
+        """
+        manifest_samples = _scene_profile_manifest_samples(
+            calibration_dir,
+            expected_camera_id=expected_camera_id,
+        )
+        if manifest_samples is not None:
+            _train_samples, cal_samples = manifest_samples
+            return [sample.path for sample in cal_samples], "scene_profile_manifest"
+
+        all_images = _list_images(calibration_dir)
+        if len(all_images) >= 250:
+            rng = random.Random(seed)
+            shuffled = list(all_images)
+            rng.shuffle(shuffled)
+            split_idx = max(2, int(len(shuffled) * 0.8))
+            return shuffled[split_idx:], "legacy_holdout_20pct"
+
+        return all_images, "legacy_in_sample_fallback"
 
     def reexport_model(
         self,
@@ -2050,6 +2387,10 @@ class ModelTrainer:
         calibration_images: int = 100,
         camera_id: str | None = None,
         zone_id: str | None = None,
+        *,
+        image_threshold: float | None = None,
+        inference_backend: str = "auto",
+        anomaly_config: object | None = None,
     ) -> dict:
         """Re-export a model from its checkpoint, fitting PostProcessor MinMax.
 
@@ -2063,6 +2404,7 @@ class ModelTrainer:
             model_type: Anomalib model type for class instantiation.
             image_size: Input image size used during training.
             calibration_images: Number of images for INT8 calibration.
+            image_threshold: Camera's calibrated image threshold, when enabled.
 
         Returns:
             Dict with status, export_path, and format.
@@ -2085,6 +2427,16 @@ class ModelTrainer:
             return {"status": "error", "error": "未找到 checkpoint (.ckpt) 文件"}
         if self._model_registry is None:
             return {"status": "error", "error": "模型注册服务不可用，不能创建候选版本"}
+        if inference_backend in {"torch-cuda", "torch-cpu"} and export_format != "torch":
+            return {
+                "status": "error",
+                "error": f"{inference_backend} requires torch export; {export_format} is not deployable",
+            }
+        if inference_backend == "openvino" and export_format != "openvino":
+            return {
+                "status": "error",
+                "error": f"openvino backend requires openvino export; got {export_format}",
+            }
 
         # Use explicit IDs if provided, else derive from model_dir path structure:
         # data/models/{camera_id}/{zone_id}
@@ -2103,7 +2455,30 @@ class ModelTrainer:
             # it into the new run so a published source stays untouched.
             derived_checkpoint = run.training_dir / "source.ckpt"
             shutil.copy2(ckpt, derived_checkpoint)
-            model = self._instantiate_model(model_type)
+            saved_meta = _read_model_metadata(
+                source_path if source_path.is_dir() else source_path.parent,
+                source_training_dir,
+            )
+            model_kwargs: dict[str, object] = {}
+            if model_type == "dinomaly2":
+                saved_kwargs = saved_meta.get("model_kwargs")
+                if isinstance(saved_kwargs, dict):
+                    model_kwargs.update(saved_kwargs)
+                else:
+                    if saved_meta.get("dinomaly_encoder_name"):
+                        model_kwargs["encoder_name"] = saved_meta["dinomaly_encoder_name"]
+                    if saved_meta.get("dinomaly_target_layers"):
+                        model_kwargs["target_layers"] = list(saved_meta["dinomaly_target_layers"])
+                model_kwargs.update(_extract_dinomaly_kwargs(anomaly_config))
+
+            if model_kwargs or anomaly_config is not None:
+                model = self._instantiate_model(
+                    model_type,
+                    anomaly_config=anomaly_config,
+                    model_kwargs=model_kwargs or None,
+                )
+            else:
+                model = self._instantiate_model(model_type)
             export_kwargs = {}
             if export_format in {"openvino", "onnx"}:
                 # Force static ONNX graph (dynamic_axes={}) so the resulting
@@ -2128,7 +2503,18 @@ class ModelTrainer:
             artifact = exported_artifact(run.export_dir, export_format, returned)
             if export_format == "openvino":
                 self._assert_openvino_static(run.export_dir)
-            baseline_dir = self._baseline_manager.get_baseline_dir(camera_id, zone_id)
+            _write_model_metadata(
+                (run.training_dir, run.export_dir, artifact.parent),
+                model_type=model_type,
+                image_size=image_size,
+                model_kwargs=model_kwargs or None,
+            )
+            if camera_id.startswith("group:"):
+                baseline_dir = self._baseline_manager.get_group_baseline_dir(
+                    camera_id.removeprefix("group:"), zone_id,
+                )
+            else:
+                baseline_dir = self._baseline_manager.get_baseline_dir(camera_id, zone_id)
             actual_quantization = quantization
             if quantization == "int8" and export_format == "openvino":
                 if not self._quantize_int8(
@@ -2146,23 +2532,51 @@ class ModelTrainer:
             calibration_dir = (
                 baseline_dir / "normal" if (baseline_dir / "normal").is_dir() else baseline_dir
             )
-            if len(_list_images(calibration_dir)) >= 50:
+            cal_images, cal_strategy = self._select_calibration_image_paths(
+                calibration_dir,
+                expected_camera_id=camera_id,
+            )
+            if len(cal_images) >= 50:
                 from argus.alerts.calibration import ConformalCalibrator
                 from argus.anomaly.detector import AnomalibDetector
 
-                detector = AnomalibDetector(model_path=artifact, threshold=0.5, enable_calibration=False)
+                if cal_strategy == "legacy_in_sample_fallback":
+                    logger.warning(
+                        "reexport.calibration_in_sample_fallback",
+                        camera_id=camera_id,
+                        zone_id=zone_id,
+                        image_count=len(cal_images),
+                    )
+                detector = AnomalibDetector(
+                    model_path=artifact,
+                    threshold=0.5,
+                    image_size=(image_size, image_size),
+                    enable_calibration=False,
+                    inference_backend=inference_backend,
+                )
                 if not detector.load():
                     raise RuntimeError("Re-exported model failed calibration load")
                 if getattr(detector, "_minmax_broken", False):
                     raise RuntimeError("Re-exported model still has invalid normalization parameters")
-                scores = self._validate_on_val_set(calibration_dir, detector=detector).get("scores", [])
+                if cal_strategy == "legacy_in_sample_fallback":
+                    scores = self._validate_on_val_set(
+                        calibration_dir, detector=detector,
+                    ).get("scores", [])
+                else:
+                    scores = self._validate_on_val_set(
+                        calibration_dir, detector=detector, image_paths=cal_images,
+                    ).get("scores", [])
                 if len(scores) < 50:
                     raise RuntimeError("Re-exported model produced insufficient calibration scores")
                 calibrator = ConformalCalibrator()
                 score_array = np.asarray(scores)
                 cal_result = calibrator.calibrate(score_array)
                 cal_path = run.training_dir / "calibration.json"
-                calibrator.save(cal_result, cal_path, sorted_scores=np.sort(score_array))
+                calibrator.save(
+                    cal_result, cal_path, sorted_scores=np.sort(score_array),
+                    image_threshold=image_threshold,
+                )
+                _annotate_calibration_topology(cal_path, detector=detector)
                 self._sync_calibration_to_export(cal_path, run.export_dir)
                 calibration_status = "ok"
             source_quality = inherited_baseline_quality(metadata, source_model_path=str(source_path))
@@ -2186,6 +2600,7 @@ class ModelTrainer:
                     "derived_operation": "reexport",
                     "baseline_quality": source_quality,
                     "artifact_manifest": manifest,
+                    **({"model_kwargs": model_kwargs} if model_kwargs else {}),
                 },
                 registered_by="model_reexport",
             )
@@ -2210,6 +2625,10 @@ class ModelTrainer:
         camera_id: str,
         zone_id: str = "default",
         model_type: str = "patchcore",
+        *,
+        image_threshold: float | None = None,
+        image_size: int | None = None,
+        inference_backend: str = "auto",
     ) -> dict:
         """Re-calibrate score normalization using baseline images.
 
@@ -2222,6 +2641,7 @@ class ModelTrainer:
             baseline_dir: Path to baseline images for the camera/zone.
             camera_id: Camera identifier.
             zone_id: Zone identifier.
+            image_threshold: Camera's calibrated image threshold, when enabled.
 
         Returns:
             Dict with status, n_samples, and calibration thresholds.
@@ -2255,9 +2675,42 @@ class ModelTrainer:
                 model_file = candidates[0]
         if model_file is None:
             return {"status": "error", "error": "未找到唯一已导出的模型文件，请指定精确模型路径"}
+        if inference_backend in {"torch-cuda", "torch-cpu"} and model_file.suffix != ".pt":
+            return {
+                "status": "error",
+                "error": f"{inference_backend} requires model.pt, got {model_file.suffix}",
+            }
+        if inference_backend == "openvino" and model_file.suffix != ".xml":
+            return {
+                "status": "error",
+                "error": f"openvino backend requires model.xml, got {model_file.suffix}",
+            }
 
         if not baseline_dir.is_dir():
             return {"status": "error", "error": f"基线目录不存在: {baseline_dir}"}
+
+        calibration_dir = (
+            baseline_dir / "normal" if (baseline_dir / "normal").is_dir() else baseline_dir
+        )
+        try:
+            cal_images, cal_strategy = self._select_calibration_image_paths(
+                calibration_dir,
+                expected_camera_id=camera_id,
+            )
+        except ValueError as exc:
+            return {"status": "error", "error": f"校准集清单校验失败: {exc}"}
+        if len(cal_images) < 50:
+            return {
+                "status": "error",
+                "error": f"基线图片不足: {len(cal_images)} 张校准图 (需要 >= 50)",
+            }
+        if cal_strategy == "legacy_in_sample_fallback":
+            logger.warning(
+                "recalibrate.calibration_in_sample_fallback",
+                camera_id=camera_id,
+                zone_id=zone_id,
+                image_count=len(cal_images),
+            )
 
         try:
             from argus.anomaly.detector import AnomalibDetector
@@ -2279,19 +2732,40 @@ class ModelTrainer:
             checkpoint = self._find_checkpoint(source_training_dir, legacy_only=not metadata)
             if checkpoint is not None:
                 shutil.copy2(checkpoint, run.training_dir / "source.ckpt")
+            saved_meta = _read_model_metadata(
+                derived_artifact.parent,
+                source_training_dir,
+            )
+            resolved_size: tuple[int, int] = (256, 256)
+            if image_size is not None and image_size > 0:
+                resolved_size = (int(image_size), int(image_size))
+            else:
+                raw_meta_size = saved_meta.get("image_size")
+                if isinstance(raw_meta_size, int) and raw_meta_size > 0:
+                    resolved_size = (raw_meta_size, raw_meta_size)
+                elif (
+                    isinstance(raw_meta_size, (list, tuple))
+                    and len(raw_meta_size) == 2
+                    and int(raw_meta_size[0]) > 0
+                    and int(raw_meta_size[1]) > 0
+                ):
+                    resolved_size = (int(raw_meta_size[0]), int(raw_meta_size[1]))
+
             detector = AnomalibDetector(
-                model_path=derived_artifact, threshold=0.5, enable_calibration=False,
+                model_path=derived_artifact,
+                threshold=0.5,
+                image_size=resolved_size,
+                enable_calibration=False,
+                inference_backend=inference_backend,
             )
             if not detector.load():
                 return {"status": "error", "error": "模型加载失败"}
             if getattr(detector, "_minmax_broken", False):
                 return {"status": "error", "error": "归一化参数无效，请先重新导出模型再校准"}
 
-            # Collect anomaly scores from baseline images
+            # Collect anomaly scores from held-out calibration images
             scores = []
-            for img_path in sorted(baseline_dir.iterdir()):
-                if img_path.suffix.lower() not in (".png", ".jpg", ".jpeg"):
-                    continue
+            for img_path in cal_images:
                 frame = cv2.imread(str(img_path))
                 if frame is None:
                     continue
@@ -2316,9 +2790,12 @@ class ModelTrainer:
             cal_result = calibrator.calibrate(cal_scores)
 
             for save_dir in (run.training_dir, run.export_dir):
+                cal_file = save_dir / "calibration.json"
                 calibrator.save(
-                    cal_result, save_dir / "calibration.json", sorted_scores=np.sort(cal_scores),
+                    cal_result, cal_file, sorted_scores=np.sort(cal_scores),
+                    image_threshold=image_threshold,
                 )
+                _annotate_calibration_topology(cal_file, detector=detector)
 
             # Broken normalization is rejected above. In-memory sigmoid
             # fitting does not persist across reload and cannot certify a new

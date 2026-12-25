@@ -6,7 +6,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import structlog
-from sqlalchemy import create_engine, func as sa_func, inspect as sa_inspect, select, text, update
+from sqlalchemy import create_engine, event as sa_event, func as sa_func, inspect as sa_inspect, select, text, update
 from sqlalchemy.orm import Session, sessionmaker
 
 from argus.storage.models import (
@@ -284,35 +284,48 @@ class Database:
             Path(db_path).parent.mkdir(parents=True, exist_ok=True)
 
         self._engine = create_engine(self._database_url, echo=False)
+
+        # Apply per-connection SQLite PRAGMAs on every pooled connection.
+        if self._database_url.startswith("sqlite"):
+            @sa_event.listens_for(self._engine, "connect")
+            def _set_sqlite_pragmas(dbapi_connection, _connection_record):
+                cursor = dbapi_connection.cursor()
+                try:
+                    cursor.execute("PRAGMA busy_timeout=5000")
+                    cursor.execute("PRAGMA synchronous=NORMAL")
+                    cursor.execute("PRAGMA cache_size=-64000")
+                    cursor.execute("PRAGMA temp_store=MEMORY")
+                finally:
+                    cursor.close()
+
         Base.metadata.create_all(self._engine)
         self._session_factory = sessionmaker(bind=self._engine)
 
-        # Enable WAL mode + performance pragmas for SQLite
+        # Enable WAL mode (persistent per-database setting) and verify integrity.
         if self._database_url.startswith("sqlite"):
             with self._engine.connect() as conn:
                 conn.execute(text("PRAGMA journal_mode=WAL"))
-                conn.execute(text("PRAGMA busy_timeout=5000"))
-                conn.execute(text("PRAGMA synchronous=NORMAL"))
-                conn.execute(text("PRAGMA cache_size=-64000"))
-                conn.execute(text("PRAGMA temp_store=MEMORY"))
                 conn.commit()
 
-        # Quick integrity check on startup — validates B-tree structure
-        # without reading all data pages (10-100x faster than full integrity_check)
-        if self._database_url.startswith("sqlite"):
+            # Quick integrity check on startup — validates B-tree structure
+            # without reading all data pages (10-100x faster than full integrity_check).
+            # Fail closed on corruption instead of booting on a damaged database.
             try:
                 with self._engine.connect() as conn:
                     result = conn.execute(text("PRAGMA quick_check")).scalar()
-                    if result != "ok":
-                        logger.error(
-                            "database.integrity_check_failed",
-                            result=result,
-                            msg="Database may be corrupted — attempting backup restore",
-                        )
-                    else:
-                        logger.info("database.integrity_check_passed")
             except Exception as e:
-                logger.error("database.integrity_check_error", error=str(e))
+                logger.critical("database.integrity_check_error", error=str(e))
+                self.close()
+                raise RuntimeError(f"SQLite integrity check failed: {e}") from e
+            if result != "ok":
+                logger.critical(
+                    "database.integrity_check_failed",
+                    result=result,
+                    msg="SQLite database failed PRAGMA quick_check; refusing to boot on a corrupt database",
+                )
+                self.close()
+                raise RuntimeError(f"SQLite database integrity check failed: {result}")
+            logger.info("database.integrity_check_passed")
 
         # Auto-migrate: add missing columns + drop deprecated tables
         self._auto_migrate()

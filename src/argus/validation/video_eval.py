@@ -148,8 +148,12 @@ def _label_for_frame(
 
 def _extract_score(result: Any) -> float:
     if isinstance(result, dict):
+        if result.get("detection_failed") is True:
+            raise ValueError("detector reported detection_failed=True")
         value = result.get("anomaly_score", result.get("score"))
     else:
+        if getattr(result, "detection_failed", False) is True:
+            raise ValueError("detector reported detection_failed=True")
         value = getattr(result, "anomaly_score", None)
     if value is None:
         raise ValueError("detector result does not contain anomaly_score")
@@ -221,25 +225,25 @@ def evaluate_video(
 
     video = Path(video_path)
     cap = cv2.VideoCapture(str(video))
-    if not cap.isOpened():
-        raise FileNotFoundError(f"could not open video: {video}")
-
-    fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0) or 30.0
-    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
-    annotations = (
-        load_video_annotations(annotation_path, fps=fps)
-        if annotation_path is not None
-        else None
-    )
-    positive_ranges = _ranges_from_dicts(annotations["positive_ranges"]) if annotations else []
-    ignore_ranges = _ranges_from_dicts(annotations["ignore_ranges"]) if annotations else []
-    export_root = Path(export_dir) if export_dir is not None else None
-
     frame_records: list[dict] = []
     failed_frames: list[dict] = []
     ignored_frames = 0
     frame_index = 0
     try:
+        if not cap.isOpened():
+            raise FileNotFoundError(f"could not open video: {video}")
+
+        fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0) or 30.0
+        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+        annotations = (
+            load_video_annotations(annotation_path, fps=fps)
+            if annotation_path is not None
+            else None
+        )
+        positive_ranges = _ranges_from_dicts(annotations["positive_ranges"]) if annotations else []
+        ignore_ranges = _ranges_from_dicts(annotations["ignore_ranges"]) if annotations else []
+        export_root = Path(export_dir) if export_dir is not None else None
+
         while True:
             if max_frames is not None and frame_index >= max_frames:
                 break

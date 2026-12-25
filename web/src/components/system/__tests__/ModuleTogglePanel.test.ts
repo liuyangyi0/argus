@@ -1,9 +1,11 @@
 import { enableAutoUnmount, mount, flushPromises } from '@vue/test-utils'
+import { createPinia, setActivePinia } from 'pinia'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { message } from 'ant-design-vue'
 
 import ModuleTogglePanel from '../ModuleTogglePanel.vue'
 import { getModuleStates, toggleModule } from '../../../api'
+import { useAuthStore } from '../../../stores/useAuthStore'
 
 enableAutoUnmount(afterEach)
 
@@ -42,12 +44,31 @@ const switchStub = {
 }
 
 describe('ModuleTogglePanel', () => {
+  let pinia: ReturnType<typeof createPinia>
+
   beforeEach(() => {
+    pinia = createPinia()
+    setActivePinia(pinia)
+    useAuthStore().currentUser = { username: 'engineer', role: 'engineer' }
     vi.mocked(getModuleStates).mockReset()
     vi.mocked(toggleModule).mockReset()
     vi.mocked(message.success).mockReset()
     vi.mocked(message.warning).mockReset()
     vi.mocked(message.error).mockReset()
+  })
+
+  it('disables all module switches for viewer/operator roles', async () => {
+    useAuthStore().currentUser = { username: 'viewer', role: 'viewer' }
+    vi.mocked(getModuleStates).mockResolvedValue({
+      'classifier.enabled': false,
+      'segmenter.enabled': true,
+    })
+    const wrapper = mount(ModuleTogglePanel, {
+      global: { plugins: [pinia], stubs: { 'a-card': cardStub, 'a-switch': switchStub } },
+    })
+    await flushPromises()
+    expect(wrapper.findAll('.module-switch').every(button => button.attributes('disabled') !== undefined)).toBe(true)
+    expect(toggleModule).not.toHaveBeenCalled()
   })
 
   it('keeps unavailable switches disabled and surfaces configuration loading failures', async () => {

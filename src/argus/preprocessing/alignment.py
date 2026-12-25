@@ -141,14 +141,20 @@ class PhaseCorrelator:
             self.set_reference(frame, now=t, pinned=False)
             return frame, (0.0, 0.0)
 
+        # OpenCV can multiply both inputs by the window in place. Only the
+        # reference survives this call and must stay unchanged across frames.
         (dx_small, dy_small), _response = cv2.phaseCorrelate(
-            self._ref_small, small, self._hanning,
+            self._ref_small.copy(), small, self._hanning,
         )
         if not (np.isfinite(dx_small) and np.isfinite(dy_small)):
             return frame, (0.0, 0.0)
 
-        dx = float(dx_small) * self.downsample
-        dy = float(dy_small) * self.downsample
+        # phaseCorrelate measures from N/2, but fftShift puts zero lag
+        # at floor(N/2). At 960x540 / 4 an odd DFT height of 135 would
+        # otherwise give a two-pixel translation even on identical frames.
+        sh, sw = small.shape
+        dx = (float(dx_small) - 0.5 * (cv2.getOptimalDFTSize(sw) % 2)) * (frame.shape[1] / sw)
+        dy = (float(dy_small) - 0.5 * (cv2.getOptimalDFTSize(sh) % 2)) * (frame.shape[0] / sh)
 
         if abs(dx) > self.max_shift_px or abs(dy) > self.max_shift_px:
             logger.debug(

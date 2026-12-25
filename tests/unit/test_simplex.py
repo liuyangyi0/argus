@@ -3,6 +3,7 @@
 import time
 
 import numpy as np
+import pytest
 
 from argus.prefilter.simple_detector import SimplexDetector
 
@@ -77,6 +78,82 @@ class TestSimplexDetector:
         assert {
             region.centroid: region.track_id for region in reconnected.static_regions
         } == first_ids_by_centroid
+
+    def test_missing_31_seconds_cannot_confirm_stationary_object(self):
+        detector = SimplexDetector(min_static_seconds=30)
+        ref = self._make_gray(shape=(100, 100))
+        detector.set_reference(ref)
+        frame = ref.copy()
+        frame[20:60, 20:60] = 0
+        detector.detect(frame, timestamp=10.0)
+        first_id = detector._tracked[0].track_id
+        resumed = detector.detect(frame, timestamp=41.0)
+        assert not resumed.has_detection
+        assert resumed.max_static_seconds == 0
+        assert detector._tracked[0].track_id != first_id
+
+        # Heartbeat-only observations can still meet the configured duration.
+        for t in (46, 51, 56, 61, 66):
+            assert not detector.detect(frame, timestamp=t).has_detection
+        confirmed = detector.detect(frame, timestamp=71)
+        assert confirmed.has_detection
+        assert confirmed.max_static_seconds == 30
+        assert confirmed.static_regions[0].first_seen == 41
+
+    def test_missing_object_breaks_duration_but_brief_reconnect_keeps_id(self):
+        detector = SimplexDetector(min_static_seconds=1)
+        ref = self._make_gray(shape=(100, 100))
+        detector.set_reference(ref)
+        frame = ref.copy()
+        frame[20:60, 20:60] = 0
+        detector.detect(frame, timestamp=0)
+        first = detector.detect(frame, timestamp=1).static_regions[0]
+        assert not detector.detect(ref, timestamp=1.25).has_detection
+        resumed = detector.detect(frame, timestamp=1.5)
+        assert not resumed.has_detection
+        assert resumed.max_static_seconds == 0
+        second = detector.detect(frame, timestamp=2.5).static_regions[0]
+        assert second.track_id == first.track_id
+        assert (first.first_seen, first.last_seen) == (0, 1)
+        assert (second.first_seen, second.last_seen) == (1.5, 2.5)
+
+        detector.detect(ref, timestamp=3)
+        detector.detect(frame, timestamp=4.5)
+        assert detector._tracked[0].track_id != second.track_id
+
+    def test_source_time_boundaries_reset_or_skip_discontinuous_frames(self):
+        detector = SimplexDetector(min_static_seconds=2, max_gap_seconds=2)
+        ref = self._make_gray(shape=(100, 100))
+        detector.set_reference(ref)
+        frame = ref.copy()
+        frame[20:60, 20:60] = 0
+        detector.detect(frame, timestamp=0)
+        first = detector.detect(frame, timestamp=2).static_regions[0]
+        assert not detector.detect(frame, timestamp=2).has_detection
+        assert detector.detect(frame, timestamp=3).static_regions[0].track_id == first.track_id
+        assert not detector.detect(frame, timestamp=5.1).has_detection
+        assert not detector.detect(frame, timestamp=4).has_detection
+        assert detector.detect(frame, timestamp=6).static_regions[0].first_seen == 4
+        assert not detector.detect(frame, timestamp=float("nan")).has_detection
+        assert not detector.detect(frame, timestamp=7).has_detection
+
+    def test_distinct_frames_within_one_monotonic_clock_tick(self, monkeypatch):
+        monkeypatch.setattr("argus.prefilter.simple_detector.time.monotonic", lambda: 4.0)
+        detector = SimplexDetector(min_static_seconds=0)
+        ref = self._make_gray(shape=(100, 100))
+        detector.set_reference(ref)
+        frame = ref.copy()
+        frame[20:60, 20:60] = 0
+        first = detector.detect(frame).static_regions[0]
+        assert not detector.detect(ref).has_detection
+        same_tick = detector.detect(frame)
+        assert same_tick.static_regions[0].track_id == first.track_id
+        assert same_tick.max_static_seconds == 0
+
+    @pytest.mark.parametrize("gap", [0, -1, float("inf"), float("nan")])
+    def test_invalid_sample_gap(self, gap):
+        with pytest.raises(ValueError, match="max_gap_seconds"):
+            SimplexDetector(max_gap_seconds=gap)
 
     def test_reset_and_reference_change_do_not_reuse_track_ids(self):
         detector = SimplexDetector(

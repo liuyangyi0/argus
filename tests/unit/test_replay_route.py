@@ -101,6 +101,12 @@ def replay_media(monkeypatch):
             self.frames = []
             state.encodings.append({"fps": fps, "width": width, "height": height})
 
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
         def write_jpeg_frame(self, jpeg):
             if state.fail_at == "write":
                 raise OSError("simulated frame encoding failure")

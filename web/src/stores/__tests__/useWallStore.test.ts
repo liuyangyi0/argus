@@ -88,6 +88,6 @@ describe('wall store realtime reconciliation', () => {
     stale.resolve({ status: 'healthy' })
     await initial
 
-    expect(store.health.status).toBe('unhealthy')
+    expect(store.health?.status).toBe('unhealthy')
   })
 })

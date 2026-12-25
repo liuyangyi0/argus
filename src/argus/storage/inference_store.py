@@ -37,7 +37,7 @@ class InferenceRecordStore:
         self._queue: Queue[tuple[InferenceRecord, np.ndarray | None]] = Queue(
             maxsize=max_queue
         )
-        self._thread: threading.Thread | None = None  # non-daemon to drain on shutdown
+        self._thread: threading.Thread | None = None
         self._stop = threading.Event()
 
     def start(self) -> None:
@@ -48,7 +48,7 @@ class InferenceRecordStore:
         self._thread = threading.Thread(
             target=self._writer_loop,
             name="inference-store",
-            daemon=False,
+            daemon=True,
         )
         self._thread.start()
         logger.info("inference_store.started", base_dir=str(self._base_dir))
@@ -89,13 +89,21 @@ class InferenceRecordStore:
                     error=str(e),
                 )
 
-        # Drain remaining items on shutdown
-        while not self._queue.empty():
+        # Drain remaining items on shutdown, isolating per-record write errors
+        # so one corrupt/unwritable record never drops subsequent valid records.
+        while True:
             try:
                 record, raw_frame = self._queue.get_nowait()
-                self._write_record(record, raw_frame)
-            except Exception:
+            except Empty:
                 break
+            try:
+                self._write_record(record, raw_frame)
+            except Exception as e:
+                logger.error(
+                    "inference_store.drain_write_failed",
+                    frame_id=getattr(record, "frame_id", None),
+                    error=str(e),
+                )
 
     def _write_record(self, record: InferenceRecord, raw_frame: np.ndarray | None) -> None:
         """Write a single record + optional frame to disk."""

@@ -115,7 +115,7 @@ def test_spatial_persistent_change_suppression_is_explained_per_incident() -> No
 
     with patch(
         "argus.alerts.grader.time.monotonic",
-        side_effect=[1000.0, 1000.0, 1010.0, 1010.0, 1060.0, 1060.0],
+        side_effect=[1000.0, 1010.0, 1060.0],
     ):
         first = grader.evaluate_with_evidence(
             camera_id="cam-01",

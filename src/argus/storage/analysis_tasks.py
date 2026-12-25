@@ -305,12 +305,18 @@ class AnalysisTaskService:
         if path.suffix.lower() != ".onnx":
             raise AnalysisTaskValidationError("only ONNX artifacts are supported")
         try:
-            # Inspect lexical components, not only resolve()'s already-followed target.
-            for component in [path, *path.parents]:
-                stat = component.lstat()
-                if component.is_symlink() or getattr(stat, "st_file_attributes", 0) & 0x400:
-                    raise AnalysisTaskValidationError("model path must not traverse links or junctions")
+            # Resolve the operator-configured trusted root once, then inspect
+            # only lexical components at or below that root so symlinked host
+            # volumes (e.g. /tmp -> /private/tmp, /opt/argus -> /mnt/nvme/argus)
+            # do not break model registration.
             root = self._models_root.resolve(strict=True)
+            path = root / relative_path
+            current = root
+            for part in relative_path.split("/"):
+                current = current / part
+                comp_stat = current.lstat()
+                if current.is_symlink() or getattr(comp_stat, "st_file_attributes", 0) & 0x400:
+                    raise AnalysisTaskValidationError("model path must not traverse links or junctions")
             resolved = path.resolve(strict=True)
             resolved.relative_to(root)
             before = path.stat()

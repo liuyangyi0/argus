@@ -1,9 +1,11 @@
-import { mount } from '@vue/test-utils'
+import { mount, flushPromises } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import AlertsTable from '../AlertsTable.vue'
+import { getAlertGroup } from '../../../api'
 import { useAlertStore } from '../../../stores/useAlertStore'
+import type { AlertSummary } from '../../../types/api'
 
 let pinia: ReturnType<typeof createPinia>
 
@@ -29,8 +31,15 @@ vi.mock('ant-design-vue', () => ({
   Space: { template: '<span><slot /></span>' },
   Typography: { Text: { template: '<span><slot /></span>' } },
   Tooltip: { template: '<span><slot /></span>' },
-  Popover: { template: '<span><slot /><slot name="content" /></span>' },
-  List: { Item: { template: '<span><slot /></span>' }, template: '<span><slot name="renderItem" /></span>' },
+  Popover: {
+    props: ['open'],
+    template: '<span><slot /><div v-if="open" data-test="group-popover"><slot name="content" /></div></span>',
+  },
+  List: {
+    props: ['dataSource'],
+    Item: { template: '<span><slot /></span>' },
+    template: '<div><slot v-for="item in (dataSource || [])" :key="item.alert_id" name="renderItem" :item="item" /></div>',
+  },
   Spin: { template: '<span />' },
   message: { error: vi.fn(), success: vi.fn() },
 }))
@@ -52,6 +61,7 @@ vi.mock('../../common/ResponsiveTable.vue', () => ({
           data-test="alert-row"
           v-bind="customRow(record)"
         >
+          <slot name="bodyCell" :column="{ key: 'severity' }" :record="record" />
           <button type="button" class="nested-control">nested action</button>
         </div>
       </div>
@@ -72,10 +82,17 @@ describe('AlertsTable keyboard interaction', () => {
   it('opens a focused row with Enter or Space without hijacking nested controls', async () => {
     const record = {
       alert_id: 'alert-keyboard-1',
+      timestamp: '2026-05-25T00:00:00Z',
       camera_id: 'cam_01',
-      severity: 'medium',
+      zone_id: 'DEFAULT',
+      severity: 'medium' as const,
       workflow_status: 'new',
       anomaly_score: 0.8,
+      acknowledged: false,
+      false_positive: false,
+      has_recording: false,
+      recording_status: null,
+      notes: '',
     }
     const store = useAlertStore()
     store.alerts = [record]
@@ -97,5 +114,59 @@ describe('AlertsTable keyboard interaction', () => {
 
     await wrapper.get('.nested-control').trigger('keydown', { key: 'Enter' })
     expect(wrapper.emitted('select')).toHaveLength(2)
+  })
+
+  it('discards stale event-group popover responses after switching groups quickly', async () => {
+    let resolveGroupA!: (v: { alerts: AlertSummary[] }) => void
+    vi.mocked(getAlertGroup)
+      .mockReset()
+      .mockImplementationOnce(() => new Promise(resolve => { resolveGroupA = resolve }))
+      .mockResolvedValueOnce({
+        alerts: [{
+          alert_id: 'b-1', timestamp: '2026-05-25T00:00:00Z', camera_id: 'cam_01', zone_id: 'Z1',
+          severity: 'high', workflow_status: 'new', anomaly_score: 0.991, acknowledged: false,
+          false_positive: false, has_recording: false, recording_status: null, notes: '',
+        }],
+      })
+
+    const store = useAlertStore()
+    store.alerts = [
+      {
+        alert_id: 'row-a', timestamp: '2026-05-25T00:00:00Z', camera_id: 'cam_01', zone_id: 'Z1',
+        severity: 'medium', workflow_status: 'new', anomaly_score: 0.6, acknowledged: false,
+        false_positive: false, has_recording: false, recording_status: null, notes: '',
+        event_group_id: 'grp-a', event_group_count: 2,
+      },
+      {
+        alert_id: 'row-b', timestamp: '2026-05-25T00:00:00Z', camera_id: 'cam_01', zone_id: 'Z1',
+        severity: 'high', workflow_status: 'new', anomaly_score: 0.9, acknowledged: false,
+        false_positive: false, has_recording: false, recording_status: null, notes: '',
+        event_group_id: 'grp-b', event_group_count: 3,
+      },
+    ]
+    store.totalAlerts = 2
+
+    const wrapper = mount(AlertsTable, { global: { plugins: [pinia] } })
+    const groupButtons = wrapper.findAll('[role="button"][aria-label*="同组"]')
+    expect(groupButtons).toHaveLength(2)
+
+    await groupButtons[0]!.trigger('click')
+    await groupButtons[1]!.trigger('click')
+    await flushPromises()
+
+    expect(wrapper.get('[data-test="group-popover"]').text()).toContain('0.991')
+
+    resolveGroupA({
+      alerts: [{
+        alert_id: 'a-1', timestamp: '2026-05-25T00:00:00Z', camera_id: 'cam_01', zone_id: 'Z1',
+        severity: 'low', workflow_status: 'new', anomaly_score: 0.123, acknowledged: false,
+        false_positive: false, has_recording: false, recording_status: null, notes: '',
+      }],
+    })
+    await flushPromises()
+
+    expect(wrapper.get('[data-test="group-popover"]').text()).toContain('0.991')
+    expect(wrapper.get('[data-test="group-popover"]').text()).not.toContain('0.123')
+    wrapper.unmount()
   })
 })

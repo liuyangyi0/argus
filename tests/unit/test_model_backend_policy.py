@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+import sys
+from types import SimpleNamespace
+from unittest.mock import Mock
+
 import pytest
 
 from argus.anomaly.detector import AnomalibDetector
@@ -34,6 +38,26 @@ def test_torch_cuda_policy_rejects_missing_cuda(tmp_path, monkeypatch):
 
     assert detector.status.loaded is False
     assert "torch.cuda.is_available" in (detector.status.last_error or "")
+
+
+def test_torch_cuda_rejects_saturated_calibration_without_backend_retry(tmp_path, monkeypatch):
+    model = tmp_path / "model.pt"
+    model.write_bytes(b"placeholder")
+    (tmp_path / "calibration.json").write_text('{"sorted_scores":[1,1]}', encoding="utf-8")
+    factory = Mock(return_value=SimpleNamespace())
+    monkeypatch.setenv("TRUST_REMOTE_CODE", "0")
+    cuda = SimpleNamespace(is_available=lambda: True)
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(cuda=cuda))
+    monkeypatch.setitem(sys.modules, "anomalib.deploy", SimpleNamespace(TorchInferencer=factory))
+    detector = AnomalibDetector(model_path=model, inference_backend="torch-cuda")
+
+    with pytest.raises(RuntimeError, match="calibration saturated"):
+        detector.load()
+
+    factory.assert_called_once_with(path=model, device="cuda")
+    assert not detector.status.loaded and not detector.is_loaded and not detector.is_calibrated
+    assert detector._engine is None
+    assert "calibration saturated" in detector.status.last_error
 
 
 def test_explicit_backend_model_discovery_filters_artifact_format(tmp_path, monkeypatch):

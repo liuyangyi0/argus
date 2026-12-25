@@ -438,31 +438,31 @@ class ReleasePipeline:
 
                 if plan.target_stage == ModelStage.CANARY.value:
                     record.canary_camera_id = plan.canary_camera_id
-                elif plan.target_stage == ModelStage.PRODUCTION.value:
-                    self._retire_current_production(
-                        session,
-                        record.camera_id,
-                        plan.model_version_id,
-                        triggered_by,
-                    )
-                    self._retire_current_canaries(
-                        session,
-                        record.camera_id,
-                        plan.model_version_id,
-                        triggered_by,
-                    )
-                    session.flush()
-                    record.is_active = True
+                else:
                     record.canary_camera_id = None
-                    record.release_evidence_json = plan.release_evidence_json
-                    record.release_evidence_sha256 = plan.release_evidence_sha256
-                    if not record.release_evidence_json or not record.release_evidence_sha256:
-                        raise StageTransitionError(
-                            "Validated production evidence is missing from release plan"
+                    if plan.target_stage == ModelStage.PRODUCTION.value:
+                        self._retire_current_production(
+                            session,
+                            record.camera_id,
+                            plan.model_version_id,
+                            triggered_by,
                         )
-                elif plan.target_stage == ModelStage.RETIRED.value:
-                    record.is_active = False
-                    record.canary_camera_id = None
+                        self._retire_current_canaries(
+                            session,
+                            record.camera_id,
+                            plan.model_version_id,
+                            triggered_by,
+                        )
+                        session.flush()
+                        record.is_active = True
+                        record.release_evidence_json = plan.release_evidence_json
+                        record.release_evidence_sha256 = plan.release_evidence_sha256
+                        if not record.release_evidence_json or not record.release_evidence_sha256:
+                            raise StageTransitionError(
+                                "Validated production evidence is missing from release plan"
+                            )
+                    elif plan.target_stage == ModelStage.RETIRED.value:
+                        record.is_active = False
 
                 session.add(ModelVersionEvent(
                     timestamp=plan.validated_at,
@@ -636,9 +636,10 @@ class ReleasePipeline:
         shadow_version_id: str,
         camera_id: str | None = None,
         days: int = 7,
+        since: datetime | None = None,
     ) -> dict:
         """Get shadow inference comparison statistics."""
-        cutoff = datetime.now(timezone.utc) - timedelta(days=days)
+        cutoff = since if since is not None else datetime.now(timezone.utc) - timedelta(days=days)
 
         with self._session_factory() as session:
             query = (
@@ -650,19 +651,6 @@ class ReleasePipeline:
                 query = query.filter(ShadowInferenceLog.camera_id == camera_id)
 
             logs = list(query.all())
-
-            if not logs:
-                return {
-                    "total_samples": 0,
-                    "shadow_alert_rate": 0.0,
-                    "production_alert_rate": 0.0,
-                    "false_positive_delta": 0,
-                    "alert_rate_delta": 0.0,
-                    "abs_alert_rate_delta": 0.0,
-                    "avg_score_divergence": 0.0,
-                    "avg_shadow_latency_ms": 0.0,
-                }
-
             return self._shadow_stats_from_logs(logs)
 
     def get_shadow_gate_report(
@@ -671,12 +659,39 @@ class ReleasePipeline:
         camera_id: str | None = None,
         days: int = 7,
     ) -> dict:
-        """Return configured shadow-to-canary readiness checks."""
+        """Return configured shadow-to-canary readiness checks.
+
+        Aligns the log query window with ``_validate_shadow_evidence()`` by
+        starting from the model's latest ``to_stage="shadow"`` transition
+        event when one exists (falling back to ``days`` otherwise).
+        """
+        since: datetime | None = None
+        with self._session_factory() as session:
+            shadow_entry = (
+                session.query(ModelVersionEvent)
+                .filter_by(
+                    to_version=shadow_version_id,
+                    to_stage=ModelStage.SHADOW.value,
+                )
+                .order_by(ModelVersionEvent.timestamp.desc())
+                .first()
+            )
+            if shadow_entry is not None:
+                since = shadow_entry.timestamp
+
         stats = self.get_shadow_stats(
             shadow_version_id=shadow_version_id,
             camera_id=camera_id,
             days=days,
+            since=since,
         )
+        alert_delta = stats["abs_alert_rate_delta"]
+        alert_delta_enabled = self._max_shadow_alert_rate_delta < 1.0
+        score_div = stats["avg_score_divergence"]
+        score_div_enabled = self._max_shadow_score_divergence < 1.0
+        avg_latency = stats["avg_shadow_latency_ms"]
+        latency_enabled = self._max_shadow_latency_ms > 0
+
         checks = [
             {
                 "name": "min_shadow_samples",
@@ -689,35 +704,44 @@ class ReleasePipeline:
             {
                 "name": "max_shadow_alert_rate_delta",
                 "label": "Shadow/production alert-rate delta",
-                "value": stats["abs_alert_rate_delta"],
+                "value": alert_delta,
                 "limit": self._max_shadow_alert_rate_delta,
                 "passed": (
-                    stats["abs_alert_rate_delta"]
-                    <= self._max_shadow_alert_rate_delta
+                    not alert_delta_enabled
+                    or (
+                        alert_delta is not None
+                        and alert_delta <= self._max_shadow_alert_rate_delta
+                    )
                 ),
-                "enabled": self._max_shadow_alert_rate_delta < 1.0,
+                "enabled": alert_delta_enabled,
             },
             {
                 "name": "max_shadow_score_divergence",
                 "label": "Average score divergence",
-                "value": stats["avg_score_divergence"],
+                "value": score_div,
                 "limit": self._max_shadow_score_divergence,
                 "passed": (
-                    stats["avg_score_divergence"]
-                    <= self._max_shadow_score_divergence
+                    not score_div_enabled
+                    or (
+                        score_div is not None
+                        and score_div <= self._max_shadow_score_divergence
+                    )
                 ),
-                "enabled": self._max_shadow_score_divergence < 1.0,
+                "enabled": score_div_enabled,
             },
             {
                 "name": "max_shadow_latency_ms",
                 "label": "Average shadow latency",
-                "value": stats["avg_shadow_latency_ms"],
+                "value": avg_latency,
                 "limit": self._max_shadow_latency_ms,
                 "passed": (
-                    self._max_shadow_latency_ms <= 0
-                    or stats["avg_shadow_latency_ms"] <= self._max_shadow_latency_ms
+                    not latency_enabled
+                    or (
+                        avg_latency is not None
+                        and avg_latency <= self._max_shadow_latency_ms
+                    )
                 ),
-                "enabled": self._max_shadow_latency_ms > 0,
+                "enabled": latency_enabled,
             },
         ]
         enabled_checks = [check for check in checks if check["enabled"]]
@@ -859,41 +883,57 @@ class ReleasePipeline:
                 f"{stats['total_samples']} samples "
                 f"(minimum {self._min_shadow_samples})"
             )
-        if stats["abs_alert_rate_delta"] > self._max_shadow_alert_rate_delta:
-            raise StageTransitionError(
-                "Shadow alert-rate delta too high: "
-                f"{stats['abs_alert_rate_delta']:.3f} "
-                f"(maximum {self._max_shadow_alert_rate_delta:.3f})"
-            )
-        if stats["avg_score_divergence"] > self._max_shadow_score_divergence:
-            raise StageTransitionError(
-                "Shadow score divergence too high: "
-                f"{stats['avg_score_divergence']:.3f} "
-                f"(maximum {self._max_shadow_score_divergence:.3f})"
-            )
-        if (
-            self._max_shadow_latency_ms > 0
-            and stats["avg_shadow_latency_ms"] > self._max_shadow_latency_ms
-        ):
-            raise StageTransitionError(
-                "Shadow latency too high: "
-                f"{stats['avg_shadow_latency_ms']:.1f} ms "
-                f"(maximum {self._max_shadow_latency_ms:.1f} ms)"
-            )
+        if self._max_shadow_alert_rate_delta < 1.0:
+            if stats["abs_alert_rate_delta"] is None:
+                raise StageTransitionError(
+                    "Shadow alert-rate delta unavailable: no valid shadow samples"
+                )
+            if stats["abs_alert_rate_delta"] > self._max_shadow_alert_rate_delta:
+                raise StageTransitionError(
+                    "Shadow alert-rate delta too high: "
+                    f"{stats['abs_alert_rate_delta']:.3f} "
+                    f"(maximum {self._max_shadow_alert_rate_delta:.3f})"
+                )
+        if self._max_shadow_score_divergence < 1.0:
+            if stats["avg_score_divergence"] is None:
+                raise StageTransitionError(
+                    "Shadow score divergence unavailable: no comparable production scores"
+                )
+            if stats["avg_score_divergence"] > self._max_shadow_score_divergence:
+                raise StageTransitionError(
+                    "Shadow score divergence too high: "
+                    f"{stats['avg_score_divergence']:.3f} "
+                    f"(maximum {self._max_shadow_score_divergence:.3f})"
+                )
+        if self._max_shadow_latency_ms > 0:
+            if stats["avg_shadow_latency_ms"] is None:
+                raise StageTransitionError(
+                    "Shadow latency unavailable: no latency measurements recorded"
+                )
+            if stats["avg_shadow_latency_ms"] > self._max_shadow_latency_ms:
+                raise StageTransitionError(
+                    "Shadow latency too high: "
+                    f"{stats['avg_shadow_latency_ms']:.1f} ms "
+                    f"(maximum {self._max_shadow_latency_ms:.1f} ms)"
+                )
 
     @staticmethod
     def _shadow_stats_from_logs(logs: list[ShadowInferenceLog]) -> dict:
-        """Compute aggregate shadow-vs-production statistics."""
+        """Compute aggregate shadow-vs-production statistics.
+
+        Metrics with zero valid samples return ``None`` rather than ``0.0`` so
+        enabled shadow gates fail closed instead of silently passing.
+        """
         if not logs:
             return {
                 "total_samples": 0,
                 "shadow_alert_rate": 0.0,
                 "production_alert_rate": 0.0,
                 "false_positive_delta": 0,
-                "alert_rate_delta": 0.0,
-                "abs_alert_rate_delta": 0.0,
-                "avg_score_divergence": 0.0,
-                "avg_shadow_latency_ms": 0.0,
+                "alert_rate_delta": None,
+                "abs_alert_rate_delta": None,
+                "avg_score_divergence": None,
+                "avg_shadow_latency_ms": None,
             }
 
         total = len(logs)
@@ -902,7 +942,7 @@ class ReleasePipeline:
         score_diffs = [
             abs(log.shadow_score - log.production_score)
             for log in logs
-            if log.production_score is not None
+            if log.shadow_score is not None and log.production_score is not None
         ]
         latencies = [log.latency_ms for log in logs if log.latency_ms is not None]
         shadow_rate = shadow_alerts / total
@@ -917,10 +957,10 @@ class ReleasePipeline:
             "alert_rate_delta": alert_rate_delta,
             "abs_alert_rate_delta": abs(alert_rate_delta),
             "avg_score_divergence": (
-                sum(score_diffs) / len(score_diffs) if score_diffs else 0.0
+                sum(score_diffs) / len(score_diffs) if score_diffs else None
             ),
             "avg_shadow_latency_ms": (
-                sum(latencies) / len(latencies) if latencies else 0.0
+                sum(latencies) / len(latencies) if latencies else None
             ),
         }
 

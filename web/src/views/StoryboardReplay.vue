@@ -77,7 +77,7 @@ onUnmounted(() => {
       <div class="topbar-right">
         <button
           class="ibtn ghost"
-          @click="router.push(`/replay/${alertId}`)"
+          @click="router.push(`/replay/${encodeURIComponent(alertId)}`)"
           title="返回单机位"
         >单机位</button>
       </div>

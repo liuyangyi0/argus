@@ -102,6 +102,19 @@ class TestPhaseCorrelatorOutlierSkip:
 
 
 class TestPhaseCorrelatorReferenceRefresh:
+    @pytest.mark.parametrize("pinned", [False, True])
+    def test_repeated_measurements_keep_the_same_reference(self, pinned):
+        pc = PhaseCorrelator(downsample=2, ref_update_interval_s=60.0)
+        reference = _textured_frame()
+        shifted = _shift_frame(reference, dx=2.0, dy=0.0)
+        pc.set_reference(reference, now=0.0, pinned=pinned)
+        # FFT-friendly dimensions exercise OpenCV's in-place windowing path.
+        expected = pc._ref_small.copy()
+        shifts = [pc.align(shifted, now=i / 30)[1] for i in range(60)]
+        np.testing.assert_array_equal(pc._ref_small, expected)
+        assert shifts[0] == pytest.approx((2.0, 0.0), abs=0.5)
+        assert shifts[-1] == pytest.approx(shifts[0], abs=1e-4)
+
     def test_reference_refreshes_after_interval(self):
         pc = PhaseCorrelator(downsample=2, ref_update_interval_s=10.0)
         ref_a = _textured_frame(seed=1)

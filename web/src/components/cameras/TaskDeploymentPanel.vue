@@ -7,6 +7,7 @@ import {
 } from '../../api/taskDeployments'
 import type { TaskConfigurationRestoreRequest, TaskDeploymentRequest } from '../../types/generated-openapi'
 import { extractErrorMessage, toApiError } from '../../utils/error'
+import { randomUUID } from '../../utils/uuid'
 
 const props = defineProps<{ task: AnalysisTask; bundles: Record<string, unknown>[]; bundleId: string }>()
 const emit = defineEmits<{ refresh: [] }>()
@@ -109,7 +110,7 @@ async function send(action: TaskDeploymentRequest['action'], repeat = false) {
   const original = repeat ? retry.value : null
   if (repeat && !original) return
   let body: TaskDeploymentRequest | null = original?.body ?? null
-  const key = original?.key ?? crypto.randomUUID()
+  const key = original?.key ?? randomUUID()
   const token = generation; const taskId = props.task.task_id; const command = ++commandSequence
   invalidateReads()
   sending.value = true; activeAction.value = action; error.value = ''; notice.value = ''
@@ -164,7 +165,7 @@ async function restoreConfiguration(repeat = false) {
   const body: TaskConfigurationRestoreRequest = original?.body ?? {
     bundle_id: props.bundleId, expected_revision: props.task.current_revision,
   }
-  const key = original?.key ?? crypto.randomUUID()
+  const key = original?.key ?? randomUUID()
   const token = generation; const taskId = props.task.task_id; const command = ++commandSequence
   invalidateReads()
   sending.value = true; activeAction.value = 'restore'; error.value = ''; notice.value = ''

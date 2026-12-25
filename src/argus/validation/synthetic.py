@@ -39,7 +39,12 @@ def _random_perspective_transform(
 
     M = cv2.getPerspectiveTransform(src_pts, dst_pts)
     flags = cv2.INTER_LINEAR
-    border_value = (0, 0, 0, 0) if obj.shape[2] == 4 else (0, 0, 0)
+    if obj.ndim == 2:
+        border_value: tuple[int, ...] | int = 0
+    elif obj.shape[2] == 4:
+        border_value = (0, 0, 0, 0)
+    else:
+        border_value = (0, 0, 0)
     result = cv2.warpPerspective(
         obj, M, (w, h), flags=flags,
         borderMode=cv2.BORDER_CONSTANT, borderValue=border_value,
@@ -103,14 +108,19 @@ def _blur_mask_edges(mask: np.ndarray, sigma: float = 2.0) -> np.ndarray:
 def _extract_mask(obj: np.ndarray) -> np.ndarray:
     """Extract a binary foreground mask from an FOE object image.
 
-    Handles both alpha-channel PNGs and white-background images.
+    Handles alpha-channel PNGs, 3-channel BGR, and 2D grayscale images.
     """
+    if obj.ndim == 2:
+        _, mask = cv2.threshold(obj, 240, 255, cv2.THRESH_BINARY_INV)
+        return mask
     if obj.shape[2] == 4:
         return obj[:, :, 3]
-    else:
-        gray = cv2.cvtColor(obj, cv2.COLOR_BGR2GRAY)
-        _, mask = cv2.threshold(gray, 240, 255, cv2.THRESH_BINARY_INV)
+    if obj.shape[2] == 1:
+        _, mask = cv2.threshold(obj[:, :, 0], 240, 255, cv2.THRESH_BINARY_INV)
         return mask
+    gray = cv2.cvtColor(obj, cv2.COLOR_BGR2GRAY)
+    _, mask = cv2.threshold(gray, 240, 255, cv2.THRESH_BINARY_INV)
+    return mask
 
 
 def generate_synthetic(
@@ -143,7 +153,7 @@ def generate_synthetic(
         Number of images actually generated.
     """
     rng = np.random.default_rng(seed)
-    random.seed(seed)
+    py_rng = random.Random(seed)
 
     baseline_images = sorted(
         list(baseline_dir.glob("*.png")) + list(baseline_dir.glob("*.jpg"))
@@ -175,13 +185,20 @@ def generate_synthetic(
     generated = 0
     for i in iterator:
         # Random baseline and object
-        bg_path = random.choice(baseline_images)
-        obj_path = random.choice(object_images)
+        bg_path = py_rng.choice(baseline_images)
+        obj_path = py_rng.choice(object_images)
 
         bg = cv2.imread(str(bg_path))
         obj = cv2.imread(str(obj_path), cv2.IMREAD_UNCHANGED)
         if bg is None or obj is None:
             continue
+
+        if bg.ndim == 2:
+            bg = cv2.cvtColor(bg, cv2.COLOR_GRAY2BGR)
+        if obj.ndim == 2:
+            obj = cv2.cvtColor(obj, cv2.COLOR_GRAY2BGR)
+        elif obj.ndim == 3 and obj.shape[2] == 1:
+            obj = cv2.cvtColor(obj[:, :, 0], cv2.COLOR_GRAY2BGR)
 
         h, w = bg.shape[:2]
 

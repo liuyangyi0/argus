@@ -103,22 +103,45 @@ class TrajectoryAnalyzer:
             return None
 
         # Normalise timestamps to start at 0
-        t0 = points[0].timestamp
-        ts = np.array([p.timestamp - t0 for p in points])
-        xs = np.array([p.x_mm for p in points])
-        ys = np.array([p.y_mm for p in points])
-        zs = np.array([p.z_mm for p in points])
+        t0 = float(points[0].timestamp)
+        ts = np.array([p.timestamp - t0 for p in points], dtype=np.float64)
+        xs = np.array([p.x_mm for p in points], dtype=np.float64)
+        ys = np.array([p.y_mm for p in points], dtype=np.float64)
+        zs = np.array([p.z_mm for p in points], dtype=np.float64)
+
+        if not (
+            np.all(np.isfinite(ts))
+            and np.all(np.isfinite(xs))
+            and np.all(np.isfinite(ys))
+            and np.all(np.isfinite(zs))
+        ):
+            return None
+
+        # Reject zero-duration or constant-Z (planar) trajectories — e.g.
+        # single-camera pixel_to_world() projections onto Z=pool_surface_z_mm —
+        # which lack vertical observability and would fabricate phantom release
+        # heights.
+        if float(np.ptp(ts)) <= 1e-9:
+            return None
+        z_ss_tot = float(np.sum((zs - np.mean(zs)) ** 2))
+        if z_ss_tot <= 1e-6 or float(np.ptp(zs)) <= 1e-3:
+            logger.debug(
+                "trajectory.rejected_constant_z",
+                points=len(points),
+                z_ptp_mm=float(np.ptp(zs)),
+            )
+            return None
 
         # Fit free-fall model
-        ff_fit = self._fit_freefall(ts, xs, ys, zs)
+        ff_fit = self._fit_freefall(ts, xs, ys, zs, t0=t0)
 
         # Fit projectile model (parabolic, no drag)
-        proj_fit = self._fit_projectile(ts, xs, ys, zs)
+        proj_fit = self._fit_projectile(ts, xs, ys, zs, t0=t0)
 
         # Fit drag-corrected model if enabled (for small objects where drag matters)
         drag_fit = None
         if self._use_drag and len(ts) >= 6:
-            drag_fit = self._fit_drag_projectile(ts, xs, ys, zs)
+            drag_fit = self._fit_drag_projectile(ts, xs, ys, zs, t0=t0)
 
         # Select the model with highest R²
         best = ff_fit
@@ -155,6 +178,7 @@ class TrajectoryAnalyzer:
         xs: np.ndarray,
         ys: np.ndarray,
         zs: np.ndarray,
+        t0: float = 0.0,
     ) -> TrajectoryFit | None:
         """Fit a pure free-fall model (no horizontal velocity)."""
         if len(ts) < 3:
@@ -182,8 +206,8 @@ class TrajectoryAnalyzer:
         if x_range > 200 or y_range > 200:  # >200mm horizontal → likely projectile
             r_squared *= 0.5  # penalise
 
-        # Origin at t=0
-        origin = TrajectoryPoint(timestamp=0.0, x_mm=x0, y_mm=y0, z_mm=z0)
+        # Origin at t=t0
+        origin = TrajectoryPoint(timestamp=t0, x_mm=x0, y_mm=y0, z_mm=z0)
 
         # Landing: solve z0 - 0.5*g*t² = pool_z → t = sqrt(2*(z0-pool_z)/(g*1000))
         dz = z0 - self._pool_z
@@ -191,9 +215,9 @@ class TrajectoryAnalyzer:
         if dz > 1e-6 and g_scaled > 1e-6:
             t_land = math.sqrt(2.0 * dz / g_scaled)
         else:
-            t_land = ts[-1]
+            t_land = float(ts[-1])
         landing = TrajectoryPoint(
-            timestamp=t_land,
+            timestamp=t0 + t_land,
             x_mm=x0,
             y_mm=y0,
             z_mm=self._pool_z,
@@ -218,6 +242,7 @@ class TrajectoryAnalyzer:
         xs: np.ndarray,
         ys: np.ndarray,
         zs: np.ndarray,
+        t0: float = 0.0,
     ) -> TrajectoryFit | None:
         """Fit a 3-D projectile model.
 
@@ -263,8 +288,8 @@ class TrajectoryAnalyzer:
         ss_tot = float(np.sum((zs - np.mean(zs)) ** 2))
         r_squared = 1.0 - ss_res / ss_tot if ss_tot > 1e-9 else 0.0
 
-        # Origin at t=0
-        origin = TrajectoryPoint(timestamp=0.0, x_mm=x0, y_mm=y0, z_mm=z0)
+        # Origin at t=t0
+        origin = TrajectoryPoint(timestamp=t0, x_mm=x0, y_mm=y0, z_mm=z0)
 
         # Landing: solve z0 + vz*t - 0.5*g*1000*t² = pool_z
         # Quadratic: -0.5*g*1000*t² + vz*t + (z0 - pool_z) = 0
@@ -277,14 +302,20 @@ class TrajectoryAnalyzer:
             sqrt_disc = math.sqrt(disc)
             t1 = (-b_coeff + sqrt_disc) / (2 * a_coeff)
             t2 = (-b_coeff - sqrt_disc) / (2 * a_coeff)
-            # Select smallest positive root (first impact)
-            positive_roots = [t for t in [t1, t2] if t > 0]
-            t_land = min(positive_roots) if positive_roots else ts[-1]
+            positive_roots = [t for t in (t1, t2) if t > 0]
+            if positive_roots:
+                # Under downward gravity (a_coeff < 0), the larger positive root
+                # is the downward impact crossing (z'(t) <= 0); the smaller root
+                # is an upward exit when launched below pool_z.
+                t_land = max(positive_roots) if a_coeff < 0 else min(positive_roots)
+            else:
+                t_land = float(ts[-1])
         else:
-            t_land = ts[-1]
+            t_land = float(ts[-1])
 
+        t_land = max(float(t_land), 0.0)
         landing = TrajectoryPoint(
-            timestamp=max(t_land, 0.0),
+            timestamp=t0 + t_land,
             x_mm=x0 + vx * t_land,
             y_mm=y0 + vy * t_land,
             z_mm=self._pool_z,
@@ -310,6 +341,7 @@ class TrajectoryAnalyzer:
         xs: np.ndarray,
         ys: np.ndarray,
         zs: np.ndarray,
+        t0: float = 0.0,
     ) -> TrajectoryFit | None:
         """Fit drag-corrected projectile for small objects where air resistance matters.
 
@@ -367,18 +399,21 @@ class TrajectoryAnalyzer:
         residuals = np.sqrt((xs - x_pred) ** 2 + (ys - y_pred) ** 2 + (zs - z_pred) ** 2)
         mean_res = float(np.mean(residuals))
 
-        origin = TrajectoryPoint(timestamp=0.0, x_mm=x0, y_mm=y0, z_mm=z0_fit)
+        origin = TrajectoryPoint(timestamp=t0, x_mm=x0, y_mm=y0, z_mm=float(z0_fit))
 
         # Landing: numerically solve z_drag(t) = pool_z
         from scipy.optimize import brentq
         try:
-            t_land = brentq(lambda t: z_drag(np.array([t]), z0_fit, vz0_fit, k_fit)[0] - self._pool_z,
-                            0.001, 30.0)
+            t_land = float(brentq(
+                lambda t: z_drag(np.array([t]), z0_fit, vz0_fit, k_fit)[0] - self._pool_z,
+                0.001,
+                30.0,
+            ))
         except ValueError:
-            t_land = ts[-1]
+            t_land = float(ts[-1])
 
         landing = TrajectoryPoint(
-            timestamp=t_land,
+            timestamp=t0 + t_land,
             x_mm=x0 + vx * t_land,
             y_mm=y0 + vy * t_land,
             z_mm=self._pool_z,
@@ -389,8 +424,8 @@ class TrajectoryAnalyzer:
             r_squared=max(r_squared, 0.0),
             origin=origin,
             landing=landing,
-            initial_velocity_ms=(vx / 1000.0, vy / 1000.0, vz0_fit / 1000.0),
-            drag_coefficient=k_fit,
+            initial_velocity_ms=(vx / 1000.0, vy / 1000.0, float(vz0_fit) / 1000.0),
+            drag_coefficient=float(k_fit),
             mean_residual_mm=mean_res,
         )
 
@@ -400,6 +435,11 @@ def trajectory_points_from_pixel_history(
     calibration: CameraCalibration,
 ) -> list[TrajectoryPoint]:
     """Convert pixel-space trajectory history to world-coordinate TrajectoryPoints.
+
+    Note: single-camera ``pixel_to_world()`` projects onto the constant
+    ``pool_surface_z_mm`` plane, producing planar points with zero Z variance.
+    ``TrajectoryAnalyzer.fit_trajectory()`` requires 3-D vertical variation
+    (e.g. from multi-camera triangulation) and rejects constant-Z inputs.
 
     Parameters
     ----------

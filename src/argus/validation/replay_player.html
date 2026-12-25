@@ -1,0 +1,391 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; media-src 'self' file:; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>Argus · 录像复核</title>
+<style>
+:root {
+  --ink:#152c39; --sub:#516776; --line:#dbe3e7; --accent:#006c62; --tint:#e6f5f2;
+  font:14px/1.55 system-ui,"Microsoft YaHei",sans-serif;
+  color:var(--ink); background:#f3f6f7; font-variant-numeric:tabular-nums;
+}
+* {box-sizing:border-box}
+body, h1, h2, p, dl, dd {margin:0}
+button, select {font:inherit; color:inherit; background:white; border:1px solid var(--line); border-radius:6px; padding:6px 11px; cursor:pointer}
+button:hover, select:hover {background:#f3f8f8}
+:focus-visible {outline:3px solid #49abda; outline-offset:-3px}
+button:disabled {cursor:default; opacity:.55}
+button[aria-pressed="true"], #play {color:white; background:var(--accent); border-color:var(--accent)}
+header {background:#132e3b; color:white}
+main, .bar {max-width:1500px; margin:auto; padding:0 clamp(12px,3vw,48px)}
+.bar, .row, .heading, .tools, #tabs, #legend, dl {display:flex; align-items:center; flex-wrap:wrap; gap:8px}
+.row, .bar {justify-content:space-between}
+.bar {min-height:48px; padding-block:9px; font-size:13px}
+.bar strong {letter-spacing:.12em; margin-right:14px; color:#8ee0d4}
+a {color:inherit}
+.bar a {margin-left:15px; text-decoration:none; color:#e3eff2}
+#highlight {font-weight:600; color:#8ee0d4}
+#missing {color:#91400e; margin-top:6px}
+.bar a:hover {text-decoration:underline}
+main {padding-block:18px 32px}
+h1 {font-size:clamp(20px,2vw,25px); line-height:1.35}
+h2 {font-size:16px}
+.heading {gap:12px; margin-bottom:6px}
+#mode {color:var(--accent); font-size:13px; font-weight:600}
+#note, #sampling, #tip, #details, #count {color:var(--sub); overflow-wrap:anywhere}
+#sources {padding:14px 0}
+dl {gap:7px 17px}
+dl div {display:flex; align-items:baseline; gap:5px}
+dt, #tip, #sampling, #count, #legend {font-size:13px; color:var(--sub)}
+dd {font-weight:650; font-size:16px}
+.grid {display:grid; grid-template-columns:minmax(0, 2.2fr) minmax(335px, 1fr); gap:16px}
+.panel {background:white; border:1px solid var(--line); border-radius:10px; overflow:hidden; min-width:0}
+video {display:block; width:100%; aspect-ratio:auto 1920/1176; background:#081217; object-fit:contain; cursor:pointer}
+#player:fullscreen {display:flex; flex-direction:column; justify-content:center; background:#081217; border:none}
+#player:fullscreen video {min-height:0; flex:1}
+#player:fullscreen #selected {display:none}
+#warning {padding:12px; color:#94211d; background:#fff2f0}
+.tools {padding:6px 14px 12px; gap:6px; background:white}
+#timeline {accent-color:var(--accent); width:100%; cursor:pointer; margin:0; height:18px}
+.tools button, .tools select {font-size:13px; min-height:34px}
+#play {min-width:68px}
+#position {margin-left:auto; font:13px/1.6 Consolas,monospace}
+#selected {padding:12px 15px; border-top:1px solid var(--line); min-height:80px; overflow-wrap:anywhere}
+#selected strong {margin-right:9px}
+#details {margin-top:4px}
+aside {display:flex; flex-direction:column; height:0; min-height:100%}
+aside > .row {padding:13px 14px; border-bottom:1px solid var(--line)}
+#filter {font-size:13px}
+#list {overflow:auto; scrollbar-width:thin; scrollbar-color:#a2b3bd transparent}
+.event {display:block; width:100%; text-align:left; border:0; border-radius:0; border-bottom:1px solid var(--line); padding:12px 15px; overflow-wrap:anywhere}
+.event[aria-current="true"] {background:var(--tint); box-shadow:inset 4px 0 var(--accent)}
+.event time {font:14px Consolas,monospace}
+.event code {margin-right:auto; color:var(--sub)}
+.event b {display:block; margin-top:5px; font-weight:550}
+.badge {padding:2px 7px; border-radius:5px; font-size:12px; font-weight:600; background:#edf1f4; color:#475865}
+.miss {color:#a62d27; background:#ffe5e2}
+.suspect {color:#91400e; background:#ffead3}
+.hit {color:#006457; background:#cef0e5}
+.partial {color:#765210; background:#fcf1c8}
+.empty {padding:20px; color:var(--sub)}
+#legend {gap:6px 18px; padding-block:14px 4px}
+#legend span {display:inline-flex; align-items:center; gap:6px}
+#legend span::before {content:""; width:12px; height:9px; border:2px solid; border-radius:2px}
+.orange::before {color:#f08316}
+.blue::before {color:#2577e3}
+.green::before {color:#13a466}
+.red::before {color:#e13933}
+.purple::before {color:#9945da}
+#tip {margin-top:4px}
+@media(max-width:900px) {
+  .grid {grid-template-columns:minmax(0,1fr)}
+  aside {height:auto; min-height:0}
+  #list {max-height:340px}
+  #position {margin-left:0}
+}
+@media(max-width:560px) {
+  .bar a {margin:0 12px 0 0}
+  main {padding-top:12px}
+  #tabs {gap:5px}
+  button, select {padding-inline:8px}
+  .tools {padding:10px; gap:5px}
+  #position {width:100%; text-align:center}
+  #tip {display:none}
+}
+</style>
+</head>
+<body>
+<header>
+  <div class="bar">
+    <div><strong>ARGUS</strong>本地录像复核</div>
+    <nav aria-label="结果文件">
+      <a id="highlight" href="highlights.mp4" target="_blank" rel="noopener" hidden>未匹配与疑似误报短片 ↗</a>
+      <a href="report.md" download>报告 MD</a>
+      <a href="events.csv" download>事件 CSV</a>
+      <a href="review.json" download>明细 JSON</a>
+    </nav>
+  </div>
+</header>
+<main>
+  <div class="heading"><h1 id="title"></h1><span id="mode"></span></div>
+  <p id="note"></p>
+  <p id="missing" role="status" hidden>链接中的录像或案例不存在，已显示默认内容。</p>
+  <div class="row" id="sources">
+    <nav id="tabs" aria-label="选择录像"></nav>
+    <dl id="metrics"></dl>
+  </div>
+  <div class="grid">
+    <section class="panel" id="player" aria-label="录像播放器">
+      <video muted playsinline preload="auto" tabindex="0" aria-label="带框录像，点击播放或暂停"></video>
+      <div id="warning" role="alert" hidden>录像无法播放。请确认 MP4 与本页放在同一文件夹，并使用支持该编码的浏览器打开。</div>
+      <div class="tools">
+        <input type="range" id="timeline" min="0" step="1" value="0" aria-label="按帧定位">
+        <button id="play">播放</button>
+        <button id="prev" title="方向左键">上一帧</button>
+        <button id="next" title="方向右键">下一帧</button>
+        <select id="speed" aria-label="播放速度">
+          <option value="0.25">0.25×</option>
+          <option value="0.5">0.5×</option>
+          <option value="1" selected>1×</option>
+          <option value="2">2×</option>
+        </select>
+        <button id="loop" aria-pressed="false">循环本例</button>
+        <button id="full">全屏</button>
+        <span id="position"></span>
+      </div>
+      <div id="selected">
+        <strong id="caseTitle"></strong><span id="caseStatus"></span>
+        <p id="details"></p>
+      </div>
+    </section>
+    <aside class="panel" aria-label="复核案例">
+      <div class="row">
+        <h2>案例时间点 <span id="count"></span></h2>
+        <select id="filter" aria-label="筛选案例"></select>
+      </div>
+      <div id="list"></div>
+    </aside>
+  </div>
+  <div id="legend" aria-label="框颜色说明"></div>
+  <p id="sampling"></p>
+  <p id="tip">暂停时选择案例可查看定位帧，首次播放从定位点前 1 秒开始。空格键播放或暂停，左右方向键逐帧查看。帧号从 F 0 开始。</p>
+</main>
+<script>
+"use strict";
+const review = __REPLAY_JSON__;
+for (const item of review.clips) {
+  if (item.unlabeled_cases) item.cases.push(...item.unlabeled_cases);
+}
+const $ = id => document.getElementById(id);
+const video = document.querySelector("video");
+const candidate = review.mode === "candidate";
+const statuses = candidate
+  ? {miss:"候选漏检", suspect:"疑似误报", partial:"部分匹配", unknown:"待核实", hit:"候选命中"}
+  : {miss:"告警漏报", suspect:"疑似误报", partial:"部分匹配", unknown:"待核实", hit:"告警命中"};
+const colors = candidate
+  ? {orange:"原候选", blue:"复核保留或补充", green:"已匹配的粗框", red:"位置未匹配的粗框", purple:"与反光相容"}
+  : {blue:"最终告警"};
+let clip, selected, loop = false, pendingTime = 0, animation, playFromLead = false;
+const tabs = new Map();
+const buttons = new Map();
+
+function make(tag, text, style) {
+  const el = document.createElement(tag);
+  el.textContent = text;
+  if (style) el.className = style;
+  return el;
+}
+
+function clock(seconds) {
+  const ms = Math.round(seconds * 1000);
+  const pad = (number, digits = 2) => String(number).padStart(digits, "0");
+  return pad(Math.floor(ms / 60000)) + ":" + pad(Math.floor(ms / 1000) % 60) + "." + pad(ms % 1000, 3);
+}
+
+function frame(seconds = video.currentTime) {
+  return Math.min(clip.frames - 1, Math.floor(seconds * clip.fps + 0.0001));
+}
+
+function midpoint(index) {
+  return (Math.min(clip.frames - 1, Math.max(0, index)) + 0.5) / clip.fps;
+}
+
+function showPosition() {
+  $("timeline").value = frame();
+  $("position").textContent = clock(frame() / clip.fps) + " / " + clock(clip.duration) + " · F " + frame();
+}
+
+function seek(seconds) {
+  pendingTime = Math.max(0, Math.min(seconds, midpoint(clip.frames - 1)));
+  if (video.readyState >= 1) video.currentTime = pendingTime;
+}
+
+function step(by) {
+  video.pause();
+  playFromLead = false;
+  seek(midpoint(frame() + by));
+}
+
+function play() {
+  if (playFromLead) {
+    playFromLead = false;
+    seek(lead());
+  }
+  video.play().catch(error => {
+    if (error.name !== "AbortError") $("warning").hidden = false;
+  });
+}
+
+function setLoop(enabled) {
+  loop = Boolean(enabled && selected);
+  $("loop").setAttribute("aria-pressed", String(loop));
+}
+
+function lead() {
+  return Math.max(0, selected.at - 1);
+}
+
+function end() {
+  return Math.min(clip.duration, Math.max(selected.end, selected.at) + 1);
+}
+
+function update() {
+  if (video.paused) return;
+  if (loop && !video.seeking && (video.currentTime >= end() || video.currentTime < lead() - 0.01)) {
+    seek(lead());
+  }
+  showPosition();
+  animation = requestAnimationFrame(update);
+}
+
+function choose(item, autoplay) {
+  video.pause();
+  selected = item;
+  playFromLead = Boolean(item);
+  $("missing").hidden = true;
+  const hash = "#" + clip.id + (item ? "/" + encodeURIComponent(item.id) : "");
+  if (location.hash !== hash) history.replaceState(null, "", hash);
+  for (const [entry, button] of buttons) button.setAttribute("aria-current", String(entry === item));
+  $("loop").disabled = !item;
+  if (!item) setLoop(false);
+  $("caseTitle").textContent = item ? item.title : "整段录像";
+  $("caseStatus").textContent = item ? statuses[item.status] : "";
+  $("caseStatus").className = item ? "badge " + item.status : "";
+  $("details").textContent = item
+    ? item.id + " · F " + frame(item.at) + " · " + clock(item.start) + " – " + clock(item.end) + "　" + item.note
+    : "没有符合条件的案例，可使用播放条查看录像。";
+  if (autoplay) play();
+  else seek(item ? midpoint(frame(item.at)) : 0);
+}
+
+function showCases(preferred) {
+  const filter = $("filter").value;
+  const cases = clip.cases.filter(item => !filter || item.status === filter);
+  $("count").textContent = cases.length + " / " + clip.cases.length;
+  $("list").replaceChildren();
+  buttons.clear();
+  for (const item of cases) {
+    const button = make("button", "", "event");
+    const row = make("span", "", "row");
+    row.append(make("time", clock(item.at)), make("code", item.id), make("span", statuses[item.status], "badge " + item.status));
+    button.append(row, make("b", item.title));
+    button.addEventListener("click", event => {
+      choose(item, !video.paused);
+      if (event.detail > 0) video.focus({preventScroll:true});
+    });
+    buttons.set(item, button);
+    $("list").append(button);
+  }
+  if (!cases.length) $("list").append(make("p", "暂无案例", "empty"));
+  const first = preferred || cases.find(item => item.status === "miss") || cases[0];
+  choose(first, false);
+  $("list").scrollTop = first ? buttons.get(first).offsetTop - $("list").firstElementChild.offsetTop : 0;
+}
+
+function openClip(next, preferred) {
+  video.pause();
+  clip = next;
+  setLoop(false);
+  $("timeline").max = clip.frames - 1;
+  $("warning").hidden = true;
+  for (const [entry, button] of tabs) button.setAttribute("aria-pressed", String(entry === clip));
+  $("metrics").replaceChildren();
+  for (const {label, value} of clip.metrics) {
+    const pair = document.createElement("div");
+    pair.append(make("dt", label), make("dd", value));
+    $("metrics").append(pair);
+  }
+  $("sampling").textContent = candidate && ["static", "normal"].includes(clip.id)
+    ? (clip.id === "normal" ? "快速检测逐帧运行。" : "") + "静态检测每 6 帧采样一次，静态框在录像中保持 0.2 秒。"
+    : "";
+  $("filter").replaceChildren(new Option("全部案例", ""));
+  for (const [status, label] of Object.entries(statuses)) {
+    const count = clip.cases.filter(item => item.status === status).length;
+    if (count) $("filter").add(new Option(label + " (" + count + ")", status));
+  }
+  video.src = clip.video;
+  video.load();
+  showCases(preferred);
+}
+
+function openHash() {
+  const [clipId, caseId] = location.hash.slice(1).split("/");
+  const requested = review.clips.find(item => item.id === clipId);
+  const fallback = review.clips.find(item => item.id === "fast") || review.clips[0];
+  const item = requested?.cases.find(entry => encodeURIComponent(entry.id) === caseId);
+  openClip(requested || fallback, item);
+  $("missing").hidden = !((clipId && !requested) || (caseId && !item));
+}
+
+video.addEventListener("loadedmetadata", () => {
+  video.playbackRate = Number($("speed").value);
+  seek(pendingTime);
+  showPosition();
+});
+video.addEventListener("error", () => { $("warning").hidden = false; });
+video.addEventListener("seeked", showPosition);
+video.addEventListener("play", () => {
+  $("play").textContent = "暂停";
+  cancelAnimationFrame(animation);
+  update();
+});
+video.addEventListener("pause", () => {
+  $("play").textContent = "播放";
+  cancelAnimationFrame(animation);
+  showPosition();
+});
+video.addEventListener("ended", () => {
+  if (loop) {
+    seek(lead());
+    play();
+  }
+});
+$("speed").onchange = () => { video.playbackRate = Number($("speed").value); };
+$("play").onclick = () => video.paused ? play() : video.pause();
+video.onclick = () => $("play").click();
+$("timeline").oninput = () => {
+  setLoop(false);
+  playFromLead = false;
+  seek(midpoint(Number($("timeline").value)));
+  showPosition();
+};
+$("full").hidden = !document.fullscreenEnabled;
+$("full").onclick = () => document.fullscreenElement ? document.exitFullscreen() : $("player").requestFullscreen();
+document.addEventListener("fullscreenchange", () => {
+  $("full").textContent = document.fullscreenElement ? "退出全屏" : "全屏";
+});
+$("prev").onclick = () => step(-1);
+$("next").onclick = () => step(1);
+$("loop").onclick = () => {
+  setLoop(!loop);
+  if (loop && (video.currentTime < lead() || video.currentTime >= end())) seek(lead());
+};
+$("filter").onchange = () => { setLoop(false); showCases(); };
+document.addEventListener("keydown", event => {
+  if (event.target.matches("input, select, a") || event.altKey || event.metaKey || event.ctrlKey) return;
+  if (event.key === "ArrowLeft") step(-1);
+  else if (event.key === "ArrowRight") step(1);
+  else if (event.code === "Space" && event.target.tagName !== "BUTTON") $("play").click();
+  else return;
+  event.preventDefault();
+});
+
+document.title = "Argus · " + review.title;
+$("title").textContent = review.title;
+$("mode").textContent = candidate ? "候选复核 · 不含最终告警" : "最终告警复核";
+$("note").textContent = review.note;
+$("highlight").hidden = review.highlight !== "highlights.mp4";
+for (const [color, label] of Object.entries(colors)) $("legend").append(make("span", label, color));
+for (const item of review.clips) {
+  const tab = make("button", item.title);
+  tab.onclick = () => openClip(item);
+  $("tabs").append(tab);
+  tabs.set(item, tab);
+}
+window.addEventListener("hashchange", openHash);
+openHash();
+</script>
+</body>
+</html>

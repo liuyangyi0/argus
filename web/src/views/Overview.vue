@@ -68,16 +68,22 @@ useWebSocket<AnomalyDegradationWsPayload>({
     // Backend payload shape: {type, component, camera_id, reason, started_at, ...}
     if (!data || typeof data !== 'object') return
     if (data.type === 'entered' && data.component === 'anomaly') {
-      anomalyDegradation.value = {
+      const existing = anomalyDegradation.value?.cameras ?? []
+      const camId = data.camera_id ?? ''
+      const nextCamera = {
+        camera_id: camId,
         degraded: true,
         reason: data.reason ?? null,
         since: data.started_at ?? null,
-        cameras: [{
-          camera_id: data.camera_id ?? '',
-          degraded: true,
-          reason: data.reason ?? null,
-          since: data.started_at ?? null,
-        }],
+      }
+      const mergedCameras = camId
+        ? [...existing.filter((c) => c.camera_id !== camId), nextCamera]
+        : [...existing, nextCamera]
+      anomalyDegradation.value = {
+        degraded: true,
+        reason: data.reason ?? anomalyDegradation.value?.reason ?? null,
+        since: anomalyDegradation.value?.since ?? data.started_at ?? null,
+        cameras: mergedCameras,
       }
     } else if (data.type === 'recovered' && data.component === 'anomaly') {
       // Re-query to pick up other cameras still degraded; recovery for one
@@ -325,7 +331,7 @@ function sparklineFill(values: number[]): string {
             <div class="mk-sep"></div>
             <div class="mk-item">
               <svg fill="none" stroke="currentColor" viewBox="0 0 24 24"><path d="m22 8-6 4 6 4V8Z"/><rect x="2" y="6" width="14" height="12" rx="2"/></svg>
-              <span class="mk-text">摄像头: <strong :style="connectedCount < totalCameras ? 'color:var(--amber)' : ''">{{ connectedCount }}/{{ totalCameras || 1 }}</strong></span>
+              <span class="mk-text">摄像头: <strong :style="connectedCount < totalCameras ? 'color:var(--amber)' : ''">{{ connectedCount }}/{{ totalCameras }}</strong></span>
             </div>
             <div class="mk-sep"></div>
             <div class="mk-item">
@@ -473,7 +479,7 @@ function sparklineFill(values: number[]): string {
               <div class="a-marker"></div>
             </div>
             <div class="a-num">{{ ((item.alert.anomaly_score ?? 0) * 100).toFixed(0) }}<small>分</small></div>
-            <button class="a-btn" @click="$router.push(`/alerts?id=${item.alert.alert_id}`)">查看详情 →</button>
+            <button class="a-btn" @click="$router.push(`/alerts?id=${encodeURIComponent(item.alert.alert_id)}`)">查看详情 →</button>
           </div>
         </template>
         
@@ -669,7 +675,7 @@ main{flex:1;display:flex;flex-direction:column;min-width:0;gap:12px}
 }
 .feed-bg::after{content:"";position:absolute;inset:0;background:repeating-linear-gradient(0deg,rgba(255,255,255,.05) 0 1px,transparent 1px 4px)}
 .feed-video{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;z-index:1}
-.feed-ov{position:absolute;inset:0;padding:14px;display:flex;flex-direction:column;justify-content:space-between;z-index:2}
+.feed-ov{position:absolute;inset:0;padding:14px;display:flex;flex-direction:column;justify-content:space-between;z-index:2;pointer-events:none}
 .chip{
   display:inline-flex;align-items:center;gap:6px;
   padding:5px 10px;border-radius:8px;font-size:10.5px;font-weight:600;

@@ -5,6 +5,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import AlertDetailPanel from '../AlertDetailPanel.vue'
 import { useAlertStore } from '../../../stores/useAlertStore'
 import { useAuthStore } from '../../../stores/useAuthStore'
+import type { AlertSummary } from '../../../types/api'
 
 const routerPush = vi.hoisted(() => vi.fn())
 const downloadEvidencePackage = vi.hoisted(() => vi.fn())
@@ -100,7 +101,8 @@ vi.mock('../../ReplayPlayer.vue', () => ({
 vi.mock('../../AnnotationOverlay.vue', () => ({
   default: {
     name: 'AnnotationOverlay',
-    template: '<div data-test="annotation-overlay" />',
+    props: ['width', 'height', 'alertId', 'cameraId'],
+    template: '<div data-test="annotation-overlay" :data-width="width" :data-height="height" />',
   },
 }))
 
@@ -111,7 +113,7 @@ vi.mock('../../ImageCompareSlider.vue', () => ({
   },
 }))
 
-function alertWithRecording() {
+function alertWithRecording(): AlertSummary {
   return {
     alert_id: 'live-with-evidence',
     timestamp: '2026-05-25T00:00:00Z',
@@ -521,5 +523,52 @@ describe('AlertDetailPanel replay entry', () => {
     expect(wrapper.text()).toContain('确认真实')
     expect(wrapper.text()).toContain('标记误报')
     expect(wrapper.text()).toContain('删除告警')
+  })
+
+  it('hides replay player, multi-cam replay, and evidence export from viewer accounts', () => {
+    const store = useAlertStore()
+    store.selectedAlert = {
+      ...alertWithRecording(),
+      snapshot_path: '',
+      correlation_partner: 'cam_02',
+    }
+    const auth = useAuthStore()
+    auth.currentUser = { username: 'viewer', role: 'viewer' }
+
+    const wrapper = mount(AlertDetailPanel, {
+      global: { plugins: [pinia] },
+    })
+
+    expect(wrapper.find('[data-test="replay-player"]').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('查看录像')
+    expect(wrapper.text()).not.toContain('多机位回放')
+    expect(wrapper.text()).not.toContain('打开回放')
+    expect(wrapper.find('button[aria-label*="证据包"]').exists()).toBe(false)
+    expect(wrapper.text()).toContain('无快照或录像数据')
+  })
+
+  it('passes natural image dimensions rather than CSS display pixels to AnnotationOverlay', async () => {
+    const store = useAlertStore()
+    store.selectedAlert = alertWithRecording()
+    const auth = useAuthStore()
+    auth.currentUser = { username: 'operator', role: 'operator' }
+
+    const wrapper = mount(AlertDetailPanel, {
+      global: { plugins: [pinia] },
+    })
+
+    const img = wrapper.get('img.alert-detail-img').element as HTMLImageElement
+    Object.defineProperty(img, 'naturalWidth', { value: 1920, configurable: true })
+    Object.defineProperty(img, 'naturalHeight', { value: 1080, configurable: true })
+    Object.defineProperty(img, 'clientWidth', { value: 480, configurable: true })
+    Object.defineProperty(img, 'clientHeight', { value: 270, configurable: true })
+    await wrapper.get('img.alert-detail-img').trigger('load')
+
+    const annotateBtn = wrapper.findAll('button').find(b => b.text().includes('标注画框'))!
+    await annotateBtn.trigger('click')
+
+    const overlay = wrapper.get('[data-test="annotation-overlay"]')
+    expect(overlay.attributes('data-width')).toBe('1920')
+    expect(overlay.attributes('data-height')).toBe('1080')
   })
 })

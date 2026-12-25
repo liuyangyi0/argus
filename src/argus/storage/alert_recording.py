@@ -15,6 +15,7 @@ import os
 import shutil
 import threading
 import time
+from collections import OrderedDict
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -76,6 +77,20 @@ class RecordingAvailability:
     status: str | None
     unavailable_reason: str | None = None
     video_path: Path | None = None
+
+
+def _validate_id(value: str, *, field_name: str = "id") -> str:
+    """Reject empty, path-traversal, or separator characters in IDs."""
+    if (
+        not isinstance(value, str)
+        or not value
+        or value in {".", ".."}
+        or "/" in value
+        or "\\" in value
+        or "\x00" in value
+    ):
+        raise ValueError(f"Invalid {field_name}: {value!r}")
+    return value
 
 
 def _find_video_file(rec_dir: Path) -> Path | None:
@@ -226,6 +241,8 @@ def _recording_frame_identity(recording: SolidifiedRecording) -> dict | None:
 class AlertRecordingStore:
     """Manages solidified alert recordings on disk as H.264 MP4 video."""
 
+    _PATH_CACHE_MAX_SIZE = 1024
+
     def __init__(
         self,
         archive_dir: str = "data/recordings",
@@ -235,7 +252,34 @@ class AlertRecordingStore:
         self._archive_dir = Path(archive_dir)
         self._video_crf = video_crf
         self._video_preset = video_preset
-        self._path_cache: dict[str, Path] = {}  # alert_id -> rec_dir (O(1) lookup)
+        self._path_cache: OrderedDict[str, Path] = OrderedDict()  # alert_id -> rec_dir (bounded LRU)
+        self._path_cache_lock = threading.Lock()
+
+    def _is_within_archive(self, candidate: Path) -> bool:
+        try:
+            archive_root = self._archive_dir.resolve()
+            resolved = candidate.resolve()
+            return resolved != archive_root and resolved.is_relative_to(archive_root)
+        except OSError:
+            return False
+
+    def _cache_get(self, alert_id: str) -> Path | None:
+        with self._path_cache_lock:
+            cached = self._path_cache.get(alert_id)
+            if cached is not None:
+                self._path_cache.move_to_end(alert_id)
+            return cached
+
+    def _cache_put(self, alert_id: str, path: Path) -> None:
+        with self._path_cache_lock:
+            self._path_cache[alert_id] = path
+            self._path_cache.move_to_end(alert_id)
+            while len(self._path_cache) > self._PATH_CACHE_MAX_SIZE:
+                self._path_cache.popitem(last=False)
+
+    def _cache_pop(self, alert_id: str) -> None:
+        with self._path_cache_lock:
+            self._path_cache.pop(alert_id, None)
 
     def repair_all(self) -> int:
         """Re-encode recordings with broken PTS timestamps.
@@ -256,16 +300,21 @@ class AlertRecordingStore:
                 for alert_dir in camera_dir.iterdir():
                     if not alert_dir.is_dir():
                         continue
-                    video_path = _find_video_file(alert_dir)
-                    if video_path is None:
-                        continue
-                    meta_path = alert_dir / "metadata.json"
-                    if not meta_path.exists():
-                        continue
                     with _alert_lock(self._archive_dir, alert_dir.name):
+                        meta_path = alert_dir / "metadata.json"
+                        if not meta_path.exists():
+                            continue
                         try:
                             meta = json.loads(meta_path.read_text(encoding="utf-8"))
                             if meta.get("pts_repaired"):
+                                continue
+                            # Never re-encode an in-progress recording (pre.mp4):
+                            # finalization replaces the directory and builds
+                            # recording.mp4 once the post-trigger window closes.
+                            if meta.get("status") == RecordingStatus.RECORDING.value:
+                                continue
+                            video_path = alert_dir / "recording.mp4"
+                            if not video_path.exists():
                                 continue
                             fps = meta.get("fps", 15)
                             if repair_video_timestamps(
@@ -298,13 +347,18 @@ class AlertRecordingStore:
 
     def _save_locked(self, recording: SolidifiedRecording) -> tuple[str, int]:
         """Persist a recording while its per-alert mutation lock is held."""
+        camera_id = _validate_id(recording.camera_id, field_name="camera_id")
+        alert_id = _validate_id(recording.alert_id, field_name="alert_id")
+
         date_str = datetime.fromtimestamp(
             recording.trigger_timestamp, tz=timezone.utc
         ).strftime("%Y-%m-%d")
 
-        camera_dir = self._archive_dir / date_str / recording.camera_id
-        rec_dir = camera_dir / recording.alert_id
-        tmp_dir = camera_dir / f".{recording.alert_id}.tmp-{time.time_ns()}"
+        camera_dir = self._archive_dir / date_str / camera_id
+        rec_dir = camera_dir / alert_id
+        if not self._is_within_archive(rec_dir):
+            raise ValueError(f"Recording path escapes archive directory: {rec_dir}")
+        tmp_dir = camera_dir / f".{alert_id}.tmp-{time.time_ns()}"
         backup_dir: Path | None = None
 
         # Determine video filename based on recording status
@@ -321,8 +375,8 @@ class AlertRecordingStore:
 
         # Write metadata
         metadata = {
-            "alert_id": recording.alert_id,
-            "camera_id": recording.camera_id,
+            "alert_id": alert_id,
+            "camera_id": camera_id,
             "severity": recording.severity,
             "trigger_timestamp": recording.trigger_timestamp,
             "trigger_frame_index": recording.trigger_frame_index,
@@ -354,17 +408,17 @@ class AlertRecordingStore:
 
             # Encode frames to H.264 MP4
             if recording.frames:
-                encoder = Mp4Encoder(
+                with Mp4Encoder(
                     video_path,
                     fps=recording.fps,
                     width=width,
                     height=height,
                     crf=self._video_crf,
                     preset=self._video_preset,
-                )
-                for snap in recording.frames:
-                    encoder.write_jpeg_frame(snap.frame_jpeg)
-                file_size = encoder.finalize()
+                ) as encoder:
+                    for snap in recording.frames:
+                        encoder.write_jpeg_frame(snap.frame_jpeg)
+                    file_size = encoder.finalize()
 
             # Write heatmap overlays as JPEG sequence (sparse, used for Canvas overlay)
             has_heatmaps = any(snap.heatmap_raw is not None for snap in recording.frames)
@@ -382,7 +436,7 @@ class AlertRecordingStore:
 
             if rec_dir.exists():
                 backup_dir = camera_dir / (
-                    f".{recording.alert_id}.previous-{time.time_ns()}"
+                    f".{alert_id}.previous-{time.time_ns()}"
                 )
                 rec_dir.rename(backup_dir)
             try:
@@ -399,10 +453,10 @@ class AlertRecordingStore:
                 shutil.rmtree(backup_dir, ignore_errors=True)
         except Exception:
             shutil.rmtree(tmp_dir, ignore_errors=True)
-            self._path_cache.pop(recording.alert_id, None)
+            self._cache_pop(alert_id)
             raise
 
-        self._path_cache[recording.alert_id] = rec_dir
+        self._cache_put(alert_id, rec_dir)
 
         logger.info(
             "alert_recording.saved",
@@ -459,55 +513,17 @@ class AlertRecordingStore:
             return False
 
         metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+        original_signals_text = signals_path.read_text(encoding="utf-8")
+        existing_signals = json.loads(original_signals_text)
         existing_count = metadata["frame_count"]
         width = metadata.get("width", 1280)
         height = metadata.get("height", 720)
         fps = metadata.get("fps", 15)
 
-        # Encode post-trigger frames to post.mp4
-        if post_frames:
-            encoder = Mp4Encoder(
-                post_path,
-                fps=fps,
-                width=width,
-                height=height,
-                crf=self._video_crf,
-                preset=self._video_preset,
-            )
-            for snap in post_frames:
-                encoder.write_jpeg_frame(snap.frame_jpeg)
-            encoder.finalize()
-
-        # Concatenate pre.mp4 + post.mp4 -> recording.mp4
-        if pre_path.exists() and post_path.exists():
-            file_size = concat_mp4(
-                pre_path, post_path, final_path,
-                crf=self._video_crf, preset=self._video_preset,
-            )
-            pre_path.unlink()
-            post_path.unlink()
-        elif pre_path.exists():
-            pre_path.rename(final_path)
-            file_size = final_path.stat().st_size
-        else:
-            logger.warning("alert_recording.no_pre_mp4", alert_id=alert_id)
-            return False
-
-        # Append heatmaps (continue numbering from existing_count)
         has_heatmaps = any(snap.heatmap_raw is not None for snap in post_frames)
-        if has_heatmaps:
-            heatmaps_dir = rec_dir / "heatmaps"
-            heatmaps_dir.mkdir(parents=True, exist_ok=True)
-            for i, snap in enumerate(post_frames):
-                if snap.heatmap_raw is not None:
-                    heatmap_bytes = _encode_heatmap_jpeg(snap.heatmap_raw)
-                    if heatmap_bytes:
-                        (heatmaps_dir / f"{existing_count + i:06d}.jpg").write_bytes(
-                            heatmap_bytes
-                        )
 
-        # Update signals
-        existing_signals = json.loads(signals_path.read_text(encoding="utf-8"))
+        # Build and validate updated signals & metadata BEFORE touching video
+        # artifacts so serialization failures never destroy pre.mp4.
         post_signals = self._build_signals(post_frames)
         if "frame_numbers" not in existing_signals:
             existing_signals["frame_numbers"] = list(range(existing_count))
@@ -550,7 +566,7 @@ class AlertRecordingStore:
         for tid, pts in post_traj.items():
             existing_traj.setdefault(tid, []).extend(pts)
 
-        # Update metadata
+        # Prepare updated metadata
         metadata["frame_count"] = existing_count + len(post_frames)
         metadata["end_timestamp"] = (
             post_frames[-1].timestamp if post_frames else metadata["end_timestamp"]
@@ -562,10 +578,74 @@ class AlertRecordingStore:
             last_identity = _frame_identity_dict(post_frames[-1])
             if last_identity is not None:
                 frame_identity["last"] = last_identity
+
         signals_json = _json_dumps(existing_signals)
         metadata_json = _json_dumps(metadata)
-        _atomic_write_text(signals_path, signals_json)
-        _atomic_write_text(metadata_path, metadata_json)
+
+        # Write recording.mp4 -> heatmaps -> signals.json -> metadata.json;
+        # unlink pre.mp4 / post.mp4 ONLY AFTER all writes succeed.
+        signals_written = False
+        tmp_final_path = rec_dir / f".recording.tmp-{time.time_ns()}.mp4"
+        try:
+            if post_frames:
+                with Mp4Encoder(
+                    post_path,
+                    fps=fps,
+                    width=width,
+                    height=height,
+                    crf=self._video_crf,
+                    preset=self._video_preset,
+                ) as encoder:
+                    for snap in post_frames:
+                        encoder.write_jpeg_frame(snap.frame_jpeg)
+                    encoder.finalize()
+
+                file_size = concat_mp4(
+                    pre_path, post_path, tmp_final_path,
+                    crf=self._video_crf, preset=self._video_preset,
+                )
+                os.replace(tmp_final_path, final_path)
+            else:
+                try:
+                    os.link(pre_path, tmp_final_path)
+                except OSError:
+                    shutil.copy2(pre_path, tmp_final_path)
+                os.replace(tmp_final_path, final_path)
+                file_size = final_path.stat().st_size
+
+            # Append heatmaps (continue numbering from existing_count)
+            if has_heatmaps:
+                heatmaps_dir = rec_dir / "heatmaps"
+                heatmaps_dir.mkdir(parents=True, exist_ok=True)
+                for i, snap in enumerate(post_frames):
+                    if snap.heatmap_raw is not None:
+                        heatmap_bytes = _encode_heatmap_jpeg(snap.heatmap_raw)
+                        if heatmap_bytes:
+                            (heatmaps_dir / f"{existing_count + i:06d}.jpg").write_bytes(
+                                heatmap_bytes
+                            )
+
+            _atomic_write_text(signals_path, signals_json)
+            signals_written = True
+            _atomic_write_text(metadata_path, metadata_json)
+        except Exception:
+            tmp_final_path.unlink(missing_ok=True)
+            post_path.unlink(missing_ok=True)
+            final_path.unlink(missing_ok=True)
+            if signals_written:
+                try:
+                    _atomic_write_text(signals_path, original_signals_text)
+                except Exception:
+                    logger.warning(
+                        "alert_recording.signals_rollback_failed",
+                        alert_id=alert_id,
+                        exc_info=True,
+                    )
+            raise
+
+        # All writes succeeded — safe to clean up pre.mp4 and temp post.mp4
+        pre_path.unlink(missing_ok=True)
+        post_path.unlink(missing_ok=True)
 
         logger.info(
             "alert_recording.post_frames_appended",
@@ -653,30 +733,33 @@ class AlertRecordingStore:
 
     def load_frame(self, alert_id: str, index: int) -> bytes | None:
         """Extract a single JPEG frame by index from the MP4 video."""
-        rec_dir = self._find_recording_dir(alert_id)
-        if rec_dir is None:
-            return None
-        video_path = self._get_video_file(rec_dir)
-        if video_path is None:
-            return None
-        return extract_frame_jpeg(video_path, index)
+        with _alert_lock(self._archive_dir, alert_id):
+            rec_dir = self._find_recording_dir(alert_id)
+            if rec_dir is None:
+                return None
+            video_path = self._get_video_file(rec_dir)
+            if video_path is None:
+                return None
+            return extract_frame_jpeg(video_path, index)
 
     def load_heatmap_frame(self, alert_id: str, index: int) -> bytes | None:
         """Load a single heatmap overlay JPEG by index."""
-        rec_dir = self._find_recording_dir(alert_id)
-        if rec_dir is None:
-            return None
-        heatmap_path = rec_dir / "heatmaps" / f"{index:06d}.jpg"
-        if not heatmap_path.exists():
-            return None
-        return heatmap_path.read_bytes()
+        with _alert_lock(self._archive_dir, alert_id):
+            rec_dir = self._find_recording_dir(alert_id)
+            if rec_dir is None:
+                return None
+            heatmap_path = rec_dir / "heatmaps" / f"{index:06d}.jpg"
+            if not heatmap_path.exists():
+                return None
+            return heatmap_path.read_bytes()
 
     def get_video_path(self, alert_id: str) -> Path | None:
         """Return the path to the MP4 video file for direct streaming."""
-        rec_dir = self._find_recording_dir(alert_id)
-        if rec_dir is None:
-            return None
-        return self._get_video_file(rec_dir)
+        with _alert_lock(self._archive_dir, alert_id):
+            rec_dir = self._find_recording_dir(alert_id)
+            if rec_dir is None:
+                return None
+            return self._get_video_file(rec_dir)
 
     @property
     def archive_dir(self) -> Path:
@@ -788,86 +871,94 @@ class AlertRecordingStore:
 
         count = 0
         for mp4_path in self._archive_dir.rglob("*.mp4"):
-            # Check if moov is already at the front
-            try:
-                with open(mp4_path, "rb") as f:
-                    data = f.read(64)
-            except OSError:
+            if mp4_path.name.startswith(".") or mp4_path.name.endswith((".tmp.mp4", ".faststart.mp4")):
                 continue
-            if len(data) < 16:
-                continue
-            ftyp_size = int.from_bytes(data[0:4], "big")
-            pos = ftyp_size
-            # Skip 'free' boxes after ftyp
-            while pos + 8 <= len(data):
-                box_type = data[pos + 4: pos + 8]
-                box_size = int.from_bytes(data[pos: pos + 4], "big")
-                if box_type == b"free":
-                    pos += box_size
+            alert_id = mp4_path.parent.name
+            with _alert_lock(self._archive_dir, alert_id):
+                # Check if moov is already at the front
+                try:
+                    with open(mp4_path, "rb") as f:
+                        data = f.read(64)
+                except OSError:
                     continue
-                break
-            if pos + 8 <= len(data) and data[pos + 4: pos + 8] == b"moov":
-                continue  # already faststart, skip
+                if len(data) < 16:
+                    continue
+                ftyp_size = int.from_bytes(data[0:4], "big")
+                if ftyp_size < 8:
+                    continue
+                pos = ftyp_size
+                # Skip 'free' boxes after ftyp
+                while pos + 8 <= len(data):
+                    box_type = data[pos + 4: pos + 8]
+                    box_size = int.from_bytes(data[pos: pos + 4], "big")
+                    if box_size < 8:
+                        break
+                    if box_type == b"free":
+                        pos += box_size
+                        continue
+                    break
+                if pos + 8 <= len(data) and data[pos + 4: pos + 8] == b"moov":
+                    continue  # already faststart, skip
 
-            # Re-mux with faststart
-            tmp_path = mp4_path.with_suffix(".tmp.mp4")
-            inp = None
-            out = None
-            try:
-                inp = av.open(str(mp4_path))
-                in_stream = inp.streams.video[0]
-                fps = int(in_stream.average_rate) if in_stream.average_rate else 15
-                out = av.open(
-                    str(tmp_path), mode="w",
-                    options={"movflags": "+faststart"},
-                )
-                out_stream = out.add_stream("libx264", rate=fps)
-                out_stream.width = in_stream.width
-                out_stream.height = in_stream.height
-                out_stream.pix_fmt = "yuv420p"
-                out_stream.options = {
-                    "crf": str(self._video_crf),
-                    "preset": self._video_preset,
-                    "profile": "baseline",
-                }
-                out_stream.gop_size = fps
-
-                idx = 0
-                for frame in inp.decode(in_stream):
-                    frame.pts = idx
-                    for pkt in out_stream.encode(frame):
-                        out.mux(pkt)
-                    idx += 1
-                for pkt in out_stream.encode():
-                    out.mux(pkt)
-                out.close()
-                out = None
-                inp.close()
+                # Re-mux with faststart
+                tmp_path = mp4_path.with_suffix(".tmp.mp4")
                 inp = None
+                out = None
+                try:
+                    inp = av.open(str(mp4_path))
+                    in_stream = inp.streams.video[0]
+                    fps = max(1, int(in_stream.average_rate)) if in_stream.average_rate else 15
+                    out = av.open(
+                        str(tmp_path), mode="w",
+                        options={"movflags": "+faststart"},
+                    )
+                    out_stream = out.add_stream("libx264", rate=fps)
+                    out_stream.width = in_stream.width
+                    out_stream.height = in_stream.height
+                    out_stream.pix_fmt = "yuv420p"
+                    out_stream.options = {
+                        "crf": str(self._video_crf),
+                        "preset": self._video_preset,
+                        "profile": "baseline",
+                    }
+                    out_stream.gop_size = fps
 
-                # Atomically publish the re-indexed artifact. If replacement
-                # fails, the original video remains intact.
-                os.replace(tmp_path, mp4_path)
-                count += 1
-                logger.info("alert_recording.reindex_moov", path=str(mp4_path))
-            except Exception as e:
-                logger.warning("alert_recording.reindex_moov_failed", path=str(mp4_path), error=str(e))
-            finally:
-                if out is not None:
-                    try:
-                        out.close()
-                    except Exception:
-                        logger.debug("alert_recording.output_close_failed", exc_info=True)
-                if inp is not None:
-                    try:
-                        inp.close()
-                    except Exception:
-                        logger.debug("alert_recording.input_close_failed", exc_info=True)
-                if tmp_path.exists() and mp4_path.exists():
-                    try:
-                        tmp_path.unlink()
-                    except Exception:
-                        logger.debug("alert_recording.temp_cleanup_failed", exc_info=True)
+                    idx = 0
+                    for frame in inp.decode(in_stream):
+                        frame.pts = idx
+                        for pkt in out_stream.encode(frame):
+                            out.mux(pkt)
+                        idx += 1
+                    for pkt in out_stream.encode():
+                        out.mux(pkt)
+                    out.close()
+                    out = None
+                    inp.close()
+                    inp = None
+
+                    # Atomically publish the re-indexed artifact. If replacement
+                    # fails, the original video remains intact.
+                    os.replace(tmp_path, mp4_path)
+                    count += 1
+                    logger.info("alert_recording.reindex_moov", path=str(mp4_path))
+                except Exception as e:
+                    logger.warning("alert_recording.reindex_moov_failed", path=str(mp4_path), error=str(e))
+                finally:
+                    if out is not None:
+                        try:
+                            out.close()
+                        except Exception:
+                            logger.debug("alert_recording.output_close_failed", exc_info=True)
+                    if inp is not None:
+                        try:
+                            inp.close()
+                        except Exception:
+                            logger.debug("alert_recording.input_close_failed", exc_info=True)
+                    if tmp_path.exists() and mp4_path.exists():
+                        try:
+                            tmp_path.unlink()
+                        except Exception:
+                            logger.debug("alert_recording.temp_cleanup_failed", exc_info=True)
 
         if count > 0:
             logger.info("alert_recording.reindex_moov_done", count=count)
@@ -875,12 +966,17 @@ class AlertRecordingStore:
 
     def delete_recording(self, alert_id: str) -> bool:
         """Delete the recording directory for an alert. Returns True if it existed."""
+        try:
+            _validate_id(alert_id, field_name="alert_id")
+        except ValueError:
+            logger.warning("alert_recording.delete_invalid_id", alert_id=alert_id)
+            return False
         with _alert_lock(self._archive_dir, alert_id):
             rec_dir = self._find_recording_dir(alert_id)
-            if rec_dir is None:
+            if rec_dir is None or not self._is_within_archive(rec_dir):
                 return False
             shutil.rmtree(rec_dir, ignore_errors=True)
-            self._path_cache.pop(alert_id, None)
+            self._cache_pop(alert_id)
             return True
 
     def cleanup_old(self, max_age_days: int = 30) -> int:
@@ -915,8 +1011,8 @@ class AlertRecordingStore:
                 for rec_dir in camera_dir.iterdir():
                     if not rec_dir.is_dir():
                         continue
-                    self._archive_recording(rec_dir)
-                    archived += 1
+                    if self._archive_recording(rec_dir):
+                        archived += 1
 
             if not any(date_dir.iterdir()):
                 date_dir.rmdir()
@@ -938,9 +1034,16 @@ class AlertRecordingStore:
 
     def _find_recording_dir(self, alert_id: str) -> Path | None:
         """Find the recording directory for an alert_id."""
-        cached = self._path_cache.get(alert_id)
-        if cached is not None and cached.is_dir():
-            return cached
+        try:
+            _validate_id(alert_id, field_name="alert_id")
+        except ValueError:
+            return None
+
+        cached = self._cache_get(alert_id)
+        if cached is not None:
+            if cached.is_dir() and self._is_within_archive(cached):
+                return cached
+            self._cache_pop(alert_id)
 
         if not self._archive_dir.exists():
             return None
@@ -951,8 +1054,8 @@ class AlertRecordingStore:
                 if not camera_dir.is_dir():
                     continue
                 candidate = camera_dir / alert_id
-                if candidate.is_dir():
-                    self._path_cache[alert_id] = candidate
+                if candidate.is_dir() and self._is_within_archive(candidate):
+                    self._cache_put(alert_id, candidate)
                     return candidate
         return None
 
@@ -989,18 +1092,21 @@ class AlertRecordingStore:
         }
         return signals
 
-    def _archive_recording(self, rec_dir: Path) -> None:
+    def _archive_recording(self, rec_dir: Path) -> bool:
         """Downsample a recording for archival: extract trigger frame, delete video."""
         with _alert_lock(self._archive_dir, rec_dir.name):
-            self._archive_recording_locked(rec_dir)
+            return self._archive_recording_locked(rec_dir)
 
     @staticmethod
-    def _archive_recording_locked(rec_dir: Path) -> None:
+    def _archive_recording_locked(rec_dir: Path) -> bool:
         meta_path = rec_dir / "metadata.json"
         if not meta_path.exists():
-            return
+            return False
 
         metadata = json.loads(meta_path.read_text(encoding="utf-8"))
+        if metadata.get("status") == RecordingStatus.ARCHIVED.value:
+            return False
+
         trigger_idx = metadata.get("trigger_frame_index", 0)
 
         # Extract trigger frame from video before deleting
@@ -1023,3 +1129,4 @@ class AlertRecordingStore:
         metadata["status"] = RecordingStatus.ARCHIVED.value
         metadata["video_file"] = None
         _atomic_write_json(meta_path, metadata)
+        return True

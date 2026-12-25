@@ -25,9 +25,11 @@ hardware.
 from __future__ import annotations
 
 import argparse
+import asyncio
 import json
 import os
 import queue
+import secrets
 import shutil
 import subprocess
 import sys
@@ -45,8 +47,10 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from argus.config.loader import load_config, save_config
+from argus.dashboard.auth import hash_password
 from argus.runtime.dev_video import DEV_VIDEO_MOTIONS, create_dev_video
 from argus.runtime.dev_training import write_dev_openvino_ir
+from argus.storage.database import Database
 from scripts.smoke_dashboard_routes import (
     DashboardSmokeFailure,
     _dump_dom_with_browser,
@@ -54,6 +58,7 @@ from scripts.smoke_dashboard_routes import (
     _free_port,
     _tail,
     _wait_for_camera,
+    _wait_for_cdp_page,
 )
 
 
@@ -352,9 +357,17 @@ def _cleanup_go2rtc_api_port(api_port: int | None) -> None:
 
 
 class _AlertWebSocketListener:
-    def __init__(self, *, base_url: str, timeout_s: float = 10.0) -> None:
+    def __init__(
+        self,
+        *,
+        base_url: str,
+        timeout_s: float = 10.0,
+        session_cookie: str | None = None,
+    ) -> None:
+        self._base_url = base_url.rstrip("/")
         self._url = _websocket_url(base_url)
         self._timeout_s = timeout_s
+        self._session_cookie = session_cookie
         self._messages: queue.Queue[dict[str, Any]] = queue.Queue()
         self._errors: queue.Queue[str] = queue.Queue()
         self._connected = threading.Event()
@@ -389,7 +402,16 @@ class _AlertWebSocketListener:
         try:
             from websockets.sync.client import connect
 
-            with connect(self._url, open_timeout=self._timeout_s, close_timeout=1.0) as websocket:
+            connect_kwargs: dict[str, Any] = {
+                "open_timeout": self._timeout_s,
+                "close_timeout": 1.0,
+            }
+            if self._session_cookie:
+                connect_kwargs["additional_headers"] = {
+                    "Cookie": f"argus_session={self._session_cookie}",
+                    "Origin": self._base_url,
+                }
+            with connect(self._url, **connect_kwargs) as websocket:
                 self._connection = websocket
                 websocket.send(json.dumps({"action": "subscribe", "topics": ["alerts"]}))
                 self._connected.set()
@@ -498,6 +520,8 @@ def _prepare_runtime_config(
 
     config.dashboard.host = "127.0.0.1"
     config.dashboard.port = port
+    config.auth.enabled = True
+    config.auth.api_token = secrets.token_hex(24)
     config.dashboard.go2rtc_enabled = bool(go2rtc_enabled)
     if config.dashboard.go2rtc_enabled:
         config.dashboard.go2rtc_api_port = _free_port()
@@ -1118,6 +1142,17 @@ def _seed_model_registry(*, work_dir: Path, database_url: str, camera_id: str) -
 
         stage_ids: dict[str, str] = {}
 
+        # Withdraw any previously seeded shadow/canary slots for this camera so
+        # repeated seeding respects single-slot release invariants.
+        for existing in registry.list_models(camera_id=camera_id):
+            if existing.stage in {ModelStage.SHADOW.value, ModelStage.CANARY.value}:
+                release_pipeline.transition(
+                    model_version_id=existing.model_version_id,
+                    target_stage=ModelStage.RETIRED.value,
+                    triggered_by="smoke-fixture",
+                    reason="clear prior smoke runtime slot",
+                )
+
         def register(name: str) -> str:
             return registry.register(
                 _model_artifact_dir(work_dir, camera_id, f"{seed_tag}-{name}"),
@@ -1128,14 +1163,6 @@ def _seed_model_registry(*, work_dir: Path, database_url: str, camera_id: str) -
             )
 
         stage_ids["candidate"] = register("candidate")
-
-        shadow_id = register("shadow")
-        release_pipeline.transition(
-            model_version_id=shadow_id,
-            target_stage=ModelStage.SHADOW.value,
-            triggered_by="smoke-fixture",
-        )
-        stage_ids["shadow"] = shadow_id
 
         canary_id = register("canary")
         release_pipeline.transition(
@@ -1150,6 +1177,14 @@ def _seed_model_registry(*, work_dir: Path, database_url: str, camera_id: str) -
             canary_camera_id=camera_id,
         )
         stage_ids["canary"] = canary_id
+
+        shadow_id = register("shadow")
+        release_pipeline.transition(
+            model_version_id=shadow_id,
+            target_stage=ModelStage.SHADOW.value,
+            triggered_by="smoke-fixture",
+        )
+        stage_ids["shadow"] = shadow_id
 
         return stage_ids
     finally:
@@ -1525,7 +1560,7 @@ def _exercise_model_release_apis(
                 timeout=operation_timeout,
             ),
             label="legacy model rollback",
-            message_fragment="回滚入口已安全关闭",
+            message_fragment="旧回滚命令已禁用",
         ),
         "reload": _expect_legacy_model_command_closed(
             client.post(
@@ -1847,6 +1882,148 @@ def _objective_checklist(
     ]
 
 
+async def _read_dom_via_cdp_with_session(
+    page_ws_url: str,
+    *,
+    url: str,
+    base_url: str,
+    session_cookie: str,
+    timeout_s: float,
+    virtual_time_ms: int,
+) -> str:
+    import websockets
+
+    next_id = 0
+    async with websockets.connect(page_ws_url, max_size=16 * 1024 * 1024) as ws:
+        async def command(method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+            nonlocal next_id
+            next_id += 1
+            command_id = next_id
+            await ws.send(json.dumps({
+                "id": command_id,
+                "method": method,
+                "params": params or {},
+            }))
+            while True:
+                message = json.loads(await asyncio.wait_for(ws.recv(), timeout=timeout_s))
+                if message.get("id") == command_id:
+                    if "error" in message:
+                        raise RuntimeError(message["error"])
+                    return message.get("result") or {}
+
+        await command("Page.enable")
+        await command("Runtime.enable")
+        await command("Network.enable")
+        await command("Network.setCookie", {
+            "name": "argus_session",
+            "value": session_cookie,
+            "url": base_url,
+            "path": "/",
+            "httpOnly": True,
+        })
+        await command("Network.setBlockedURLs", {
+            "urls": [
+                "*/api/cameras/*/stream*",
+                "*/api/replay/*/stream*",
+                "*/api/streaming/*",
+            ],
+        })
+        await command("Page.navigate", {"url": url})
+
+        load_deadline = time.monotonic() + min(timeout_s, 15.0)
+        while time.monotonic() < load_deadline:
+            try:
+                message = json.loads(await asyncio.wait_for(ws.recv(), timeout=0.5))
+            except asyncio.TimeoutError:
+                break
+            if message.get("method") == "Page.loadEventFired":
+                break
+
+        await asyncio.sleep(max(0.5, min(virtual_time_ms / 1000.0, 12.0)))
+        try:
+            await command("Page.stopLoading")
+        except Exception:
+            pass
+        result = await command(
+            "Runtime.evaluate",
+            {
+                "expression": "document.documentElement.outerHTML",
+                "returnByValue": True,
+            },
+        )
+        value = (result.get("result") or {}).get("value")
+        if not isinstance(value, str) or not value:
+            raise RuntimeError("CDP returned an empty DOM")
+        return value
+
+
+def _dump_dom_with_browser_session(
+    *,
+    browser_path: str,
+    url: str,
+    base_url: str,
+    session_cookie: str,
+    user_data_dir: Path,
+    timeout_s: float,
+    virtual_time_ms: int,
+) -> str:
+    last_exc: Exception | None = None
+    for attempt in range(2):
+        attempt_dir = user_data_dir / f"cdp-auth-{attempt}-{time.monotonic_ns()}"
+        attempt_dir.mkdir(parents=True, exist_ok=True)
+        debug_port = _free_port()
+        cmd = [
+            browser_path,
+            "--headless=new",
+            "--disable-gpu",
+            "--disable-dev-shm-usage",
+            "--disable-background-networking",
+            "--disable-extensions",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--blink-settings=imagesEnabled=false",
+            "--remote-debugging-address=127.0.0.1",
+            f"--remote-debugging-port={debug_port}",
+            "--remote-allow-origins=*",
+            f"--user-data-dir={attempt_dir}",
+            "about:blank",
+        ]
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        try:
+            page_ws_url = _wait_for_cdp_page(debug_port, timeout_s=min(timeout_s, 30.0))
+            return asyncio.run(_read_dom_via_cdp_with_session(
+                page_ws_url,
+                url=url,
+                base_url=base_url,
+                session_cookie=session_cookie,
+                timeout_s=timeout_s,
+                virtual_time_ms=virtual_time_ms,
+            ))
+        except Exception as exc:
+            last_exc = exc
+            if attempt == 0:
+                time.sleep(0.5)
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=5)
+    assert last_exc is not None
+    raise DashboardSmokeFailure(
+        f"browser CDP DOM dump failed for {url}: {type(last_exc).__name__}: {last_exc}"
+    ) from last_exc
+
+
 def _check_business_browser_dom(
     args: argparse.Namespace,
     *,
@@ -1856,6 +2033,7 @@ def _check_business_browser_dom(
     camera_id: str,
     alert_semantics: dict[str, Any] | None = None,
     additional_pages: dict[str, list[str]] | None = None,
+    session_cookie: str | None = None,
 ) -> dict[str, Any]:
     if args.browser == "off":
         return {"status": "off", "routes_checked": []}
@@ -1886,13 +2064,24 @@ def _check_business_browser_dom(
         last_error: DashboardSmokeFailure | None = None
         for attempt in range(3):
             try:
-                dom = _dump_dom_with_browser(
-                    browser_path=browser_path,
-                    url=f"{base_url}{route}",
-                    user_data_dir=profile_dir,
-                    timeout_s=args.browser_timeout,
-                    virtual_time_ms=args.browser_virtual_time_ms * (attempt + 1),
-                )
+                if session_cookie:
+                    dom = _dump_dom_with_browser_session(
+                        browser_path=browser_path,
+                        url=f"{base_url}{route}",
+                        base_url=base_url,
+                        session_cookie=session_cookie,
+                        user_data_dir=profile_dir,
+                        timeout_s=args.browser_timeout,
+                        virtual_time_ms=args.browser_virtual_time_ms * (attempt + 1),
+                    )
+                else:
+                    dom = _dump_dom_with_browser(
+                        browser_path=browser_path,
+                        url=f"{base_url}{route}",
+                        user_data_dir=profile_dir,
+                        timeout_s=args.browser_timeout,
+                        virtual_time_ms=args.browser_virtual_time_ms * (attempt + 1),
+                    )
             except DashboardSmokeFailure as exc:
                 last_error = exc
                 if attempt == 2:
@@ -2082,6 +2271,21 @@ def run_dashboard_business_smoke(args: argparse.Namespace) -> dict[str, Any]:
                 image_size=args.training_image_size,
             )
 
+        smoke_admin_user = "smoke_admin"
+        smoke_admin_password = secrets.token_urlsafe(18)
+        seed_db = Database(database_url=f"sqlite:///{work_dir / 'argus.db'}")
+        seed_db.initialize()
+        try:
+            if seed_db.get_user(smoke_admin_user) is None:
+                seed_db.create_user(
+                    smoke_admin_user,
+                    hash_password(smoke_admin_password),
+                    "admin",
+                    "Smoke Admin",
+                )
+        finally:
+            seed_db.close()
+
         with (
             stdout_path.open("w", encoding="utf-8") as stdout,
             stderr_path.open("w", encoding="utf-8") as stderr,
@@ -2096,6 +2300,27 @@ def run_dashboard_business_smoke(args: argparse.Namespace) -> dict[str, Any]:
             )
 
             with httpx.Client(base_url=base_url, follow_redirects=False) as client:
+                _wait_for(
+                    "dashboard health",
+                    lambda: client.get("/api/system/health", timeout=2).status_code == 200,
+                    timeout_s=min(args.timeout, 45.0),
+                    interval_s=0.3,
+                    process=proc,
+                )
+                login_resp = client.post(
+                    "/login",
+                    data={
+                        "username": smoke_admin_user,
+                        "password": smoke_admin_password,
+                    },
+                    timeout=10,
+                )
+                session_cookie = client.cookies.get("argus_session")
+                if login_resp.status_code != 302 or not session_cookie:
+                    raise DashboardBusinessSmokeFailure(
+                        f"smoke admin login failed: HTTP {login_resp.status_code}"
+                    )
+
                 camera_row = _wait_for_camera(
                     client,
                     camera_id=camera_id,
@@ -2119,7 +2344,10 @@ def run_dashboard_business_smoke(args: argparse.Namespace) -> dict[str, Any]:
                         timeout_s=min(args.timeout, 45.0),
                         process=proc,
                     )
-                with _AlertWebSocketListener(base_url=base_url) as realtime_listener:
+                with _AlertWebSocketListener(
+                    base_url=base_url,
+                    session_cookie=session_cookie,
+                ) as realtime_listener:
                     preexisting_alert_ids = {
                         str(alert.get("alert_id"))
                         for alert in _recent_alerts(client, camera_id=camera_id, limit=50)
@@ -2244,6 +2472,7 @@ def run_dashboard_business_smoke(args: argparse.Namespace) -> dict[str, Any]:
                         model_ids=model_ids,
                         trained_version_id=training_export_result["model_version_id"],
                     ),
+                    session_cookie=session_cookie,
                 )
                 objective_checklist = _objective_checklist(
                     camera_id=camera_id,

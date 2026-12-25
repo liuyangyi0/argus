@@ -6,7 +6,10 @@ now carry only ``name / owner / phone`` as a contact-card entry.
 
 from __future__ import annotations
 
+import asyncio
+
 from fastapi import APIRouter, Query, Request
+from sqlalchemy.exc import IntegrityError
 
 from argus.dashboard.api_response import (
     api_conflict,
@@ -16,7 +19,7 @@ from argus.dashboard.api_response import (
     api_unavailable,
     api_validation_error,
 )
-from argus.dashboard.auth import require_role
+from argus.dashboard.auth import require_permission, require_role
 
 router = APIRouter()
 
@@ -64,14 +67,14 @@ def _audit(request: Request, action: str, target_id: str, detail: str) -> None:
 
 
 @router.get("/json")
-async def regions_json(
+def regions_json(
     request: Request,
     name: str | None = Query(None),
     owner: str | None = Query(None),
     phone: str | None = Query(None),
 ):
     """JSON API: list regions with optional filters."""
-    if not require_role(request, "admin"):
+    if not require_permission(request, "read_cameras"):
         return api_forbidden("权限不足")
 
     db = request.app.state.db
@@ -96,19 +99,32 @@ async def create_region_json(request: Request):
     if not db:
         return api_unavailable("数据库不可用")
 
-    body = await request.json()
+    try:
+        body = await request.json()
+    except Exception:
+        return api_validation_error("无效的 JSON 请求")
     payload, error = _normalize_region_payload(body)
     if error:
         return api_validation_error(error)
 
-    assert payload is not None
-    exists = db.get_region_by_name(payload["name"])
-    if exists is not None:
-        return api_conflict(f"区域 {payload['name']} 已存在")
+    if payload is None:
+        return api_validation_error("请求体无效")
 
-    region = db.create_region(**payload)
-    _audit(request, "create_region", str(region.id), f"新增区域 {region.name}")
-    return api_success({"region": _region_to_dict(region)})
+    def _create_region():
+        exists = db.get_region_by_name(payload["name"])
+        if exists is not None:
+            return "conflict", None
+        try:
+            region = db.create_region(**payload)
+        except IntegrityError:
+            return "conflict", None
+        _audit(request, "create_region", str(region.id), f"新增区域 {region.name}")
+        return "ok", _region_to_dict(region)
+
+    status, region_dict = await asyncio.to_thread(_create_region)
+    if status == "conflict":
+        return api_conflict(f"区域 {payload['name']} 已存在")
+    return api_success({"region": region_dict})
 
 
 @router.put("/{region_id}/json")
@@ -121,29 +137,43 @@ async def update_region_json(request: Request, region_id: int):
     if not db:
         return api_unavailable("数据库不可用")
 
-    region = db.get_region(region_id)
-    if region is None:
-        return api_not_found("区域不存在")
-
-    body = await request.json()
+    try:
+        body = await request.json()
+    except Exception:
+        return api_validation_error("无效的 JSON 请求")
     payload, error = _normalize_region_payload(body)
     if error:
         return api_validation_error(error)
+    if payload is None:
+        return api_validation_error("请求体无效")
 
-    assert payload is not None
-    exists = db.get_region_by_name(payload["name"])
-    if exists is not None and exists.id != region_id:
+    def _update_region():
+        region = db.get_region(region_id)
+        if region is None:
+            return "not_found", None
+        exists = db.get_region_by_name(payload["name"])
+        if exists is not None and exists.id != region_id:
+            return "conflict", None
+        try:
+            db.update_region(region_id, **payload)
+        except IntegrityError:
+            return "conflict", None
+        updated = db.get_region(region_id)
+        if updated is None:
+            return "not_found", None
+        _audit(request, "update_region", str(region_id), f"编辑区域 {updated.name}")
+        return "ok", _region_to_dict(updated)
+
+    status, region_dict = await asyncio.to_thread(_update_region)
+    if status == "not_found":
+        return api_not_found("区域不存在")
+    if status == "conflict":
         return api_conflict(f"区域 {payload['name']} 已存在")
-
-    db.update_region(region_id, **payload)
-    updated = db.get_region(region_id)
-    assert updated is not None
-    _audit(request, "update_region", str(region_id), f"编辑区域 {updated.name}")
-    return api_success({"region": _region_to_dict(updated)})
+    return api_success({"region": region_dict})
 
 
 @router.delete("/{region_id}/json")
-async def delete_region_json(request: Request, region_id: int):
+def delete_region_json(request: Request, region_id: int):
     """JSON API: delete a region entry."""
     if not require_role(request, "admin"):
         return api_forbidden("权限不足")

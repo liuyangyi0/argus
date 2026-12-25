@@ -31,6 +31,7 @@ import json
 import os
 import platform
 import re
+import secrets
 import shutil
 import socket
 import subprocess
@@ -53,6 +54,7 @@ from argus.capture.manager import CameraManager
 from argus.config.loader import load_config
 from argus.core.health import HealthMonitor
 from argus.dashboard.app import create_app
+from argus.dashboard.auth import hash_password
 from argus.runtime.dev_video import DEV_VIDEO_MOTIONS, create_dev_video
 from argus.streaming.preview_gateway import PreviewGateway
 from argus.storage.alert_recording import AlertRecordingStore
@@ -977,7 +979,8 @@ def _prepare_config(
         config.dashboard.go2rtc_api_port = _free_port()
         config.dashboard.go2rtc_rtsp_port = _free_port()
         config.dashboard.go2rtc_webrtc_port = _free_port()
-    config.auth.enabled = False
+    config.auth.enabled = True
+    config.auth.api_token = secrets.token_hex(24)
 
     config.storage.database_url = f"sqlite:///{work_dir / 'argus.db'}"
     config.storage.baselines_dir = work_dir / "baselines"
@@ -1574,7 +1577,7 @@ def _run_models_and_system_smoke(
         "rollback": _expect_legacy_model_command_closed(
             client.post(f"/api/models/{version_id}/rollback"),
             label="legacy model rollback",
-            message_fragment="回滚入口已安全关闭",
+            message_fragment="旧回滚命令已禁用",
         ),
         "reload": _expect_legacy_model_command_closed(
             client.post(
@@ -2012,6 +2015,15 @@ def run_smoke(args: argparse.Namespace) -> dict[str, Any]:
 
         database = Database(database_url=config.storage.database_url)
         database.initialize()
+        smoke_admin_user = "smoke_admin"
+        smoke_admin_password = secrets.token_urlsafe(18)
+        if database.get_user(smoke_admin_user) is None:
+            database.create_user(
+                smoke_admin_user,
+                hash_password(smoke_admin_password),
+                "admin",
+                "Smoke Admin",
+            )
         recording_store = AlertRecordingStore(
             archive_dir=str(work_dir / "recordings")
         )
@@ -2052,6 +2064,15 @@ def run_smoke(args: argparse.Namespace) -> dict[str, Any]:
         client = TestClient(app)
         client.__enter__()
         client_entered = True
+        login_resp = client.post(
+            "/login",
+            data={"username": smoke_admin_user, "password": smoke_admin_password},
+            follow_redirects=False,
+        )
+        if login_resp.status_code != 302 or not client.cookies.get("argus_session"):
+            raise SmokeFailure(
+                f"smoke admin login failed: HTTP {login_resp.status_code}"
+            )
 
         if args.expect_no_alert:
             camera_flow = _run_camera_no_alert(

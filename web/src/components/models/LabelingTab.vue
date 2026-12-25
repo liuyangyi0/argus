@@ -13,10 +13,15 @@ import {
   triggerRetrain, getLabelingImage,
 } from '../../api/labeling'
 import { getTrainingHistory } from '../../api/training'
+import { useAuthStore } from '../../stores/useAuthStore'
 import type { TrainingRecord } from '../../types/api'
 import { extractErrorMessage } from '../../utils/error'
 
 const props = defineProps<{ cameras: Array<{ camera_id: string; name?: string }> }>()
+const auth = useAuthStore()
+const canLabel = computed(() => auth.hasRole(['admin', 'operator', 'engineer']))
+const canTriggerRetrain = computed(() => auth.hasRole(['admin', 'engineer']))
+const currentActor = computed(() => auth.currentUser?.username || undefined)
 
 const loading = ref(false)
 const statsLoading = ref(false)
@@ -114,8 +119,12 @@ async function loadStats() {
 }
 
 async function handleLabel(entryId: number, label: 'normal' | 'anomaly') {
+  if (!canLabel.value) return
   try {
-    await labelEntry(entryId, { label, labeled_by: 'operator' })
+    await labelEntry(
+      entryId,
+      currentActor.value ? { label, labeled_by: currentActor.value } : { label },
+    )
     message.success(label === 'normal' ? '已标记为正常' : '已标记为异常')
     // Remove from list
     entries.value = entries.value.filter((e) => e.id !== entryId)
@@ -127,6 +136,7 @@ async function handleLabel(entryId: number, label: 'normal' | 'anomaly') {
 }
 
 async function handleSkip(entryId: number) {
+  if (!canLabel.value) return
   try {
     await skipEntry(entryId)
     entries.value = entries.value.filter((e) => e.id !== entryId)
@@ -143,11 +153,12 @@ function showPreview(record: any) {
 }
 
 async function handleTriggerRetrain() {
+  if (!canTriggerRetrain.value) return
   retrainLoading.value = true
   try {
     const result = await triggerRetrain({
       camera_id: selectedCamera.value,
-      triggered_by: 'operator',
+      ...(currentActor.value ? { triggered_by: currentActor.value } : {}),
     })
     message.success(`训练任务已创建: ${result.job_id}，需要工程师确认`)
     loadStats()
@@ -269,7 +280,7 @@ onMounted(() => {
         刷新
       </Button>
 
-      <Tooltip :title="retrainTooltip">
+      <Tooltip v-if="canTriggerRetrain" :title="retrainTooltip">
         <Button
           type="primary"
           :disabled="!canRetrain"
@@ -334,7 +345,7 @@ onMounted(() => {
 
         <!-- Actions -->
         <template v-if="column.key === 'actions'">
-          <Space>
+          <Space v-if="canLabel">
             <Tooltip title="标记为正常 (加入基线)">
               <Button size="small" type="primary" @click="handleLabel(record.id, 'normal')">
                 <template #icon><CheckOutlined /></template>
@@ -386,7 +397,7 @@ onMounted(() => {
             <Statistic title="帧号" :value="previewEntry.frame_number" />
           </Col>
         </Row>
-        <Space style="margin-top: 16px">
+        <Space v-if="canLabel" style="margin-top: 16px">
           <Button type="primary" size="large" @click="handleLabel(previewEntry.id, 'normal')">
             <template #icon><CheckOutlined /></template>
             正常 (加入基线)

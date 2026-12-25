@@ -12,6 +12,7 @@ Backward-compatible aliases maintained for existing code.
 from __future__ import annotations
 
 import threading
+import weakref
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -47,31 +48,64 @@ _DEFAULT_CLASSES = [0]
 
 # DET-012: Shared YOLO model registry — one model instance across all pipelines
 _shared_yolo_registry: dict[str, Any] = {}
+_shared_yolo_locks: dict[str, threading.Lock] = {}
+_external_model_locks: weakref.WeakKeyDictionary[Any, threading.Lock] = (
+    weakref.WeakKeyDictionary()
+)
 _registry_lock = threading.Lock()
 
 
-def get_shared_yolo(model_name: str) -> Any:
-    """Get or create a shared YOLO model instance. Thread-safe.
+def _create_yolo_instance(model_name: str) -> Any:
+    """Instantiate a YOLO model and move it to CUDA when available."""
+    from ultralytics import YOLO
+
+    model = YOLO(model_name)
+    try:
+        import torch
+        if torch.cuda.is_available():
+            model.to("cuda:0")
+            logger.info("yolo.shared_loaded", model=model_name, device="cuda:0")
+        else:
+            logger.info("yolo.shared_loaded", model=model_name, device="cpu")
+    except ImportError:
+        logger.info("yolo.shared_loaded", model=model_name, device="cpu")
+    return model
+
+
+def get_shared_yolo(model_name: str, *, shared: bool = True) -> Any:
+    """Get or create a YOLO model instance. Thread-safe.
 
     Automatically places the model on CUDA when available to avoid
     the 5-10x inference slowdown of CPU execution.
+
+    When ``shared=True`` (default), returns the cached singleton instance for
+    ``model_name``. When ``shared=False``, instantiates and returns a dedicated
+    model instance not stored in ``_shared_yolo_registry`` (required for
+    stateful BoT-SORT tracking so multi-camera tracker state never interleaves).
     """
+    if not shared:
+        return _create_yolo_instance(model_name)
     with _registry_lock:
         if model_name not in _shared_yolo_registry:
-            from ultralytics import YOLO
-
-            model = YOLO(model_name)
-            try:
-                import torch
-                if torch.cuda.is_available():
-                    model.to("cuda:0")
-                    logger.info("yolo.shared_loaded", model=model_name, device="cuda:0")
-                else:
-                    logger.info("yolo.shared_loaded", model=model_name, device="cpu")
-            except ImportError:
-                logger.info("yolo.shared_loaded", model=model_name, device="cpu")
-            _shared_yolo_registry[model_name] = model
+            _shared_yolo_registry[model_name] = _create_yolo_instance(model_name)
+        _shared_yolo_locks.setdefault(model_name, threading.Lock())
         return _shared_yolo_registry[model_name]
+
+
+def get_shared_yolo_lock(model_name: str, model: Any | None = None) -> threading.Lock:
+    """Return the per-model inference lock guarding a shared YOLO instance."""
+    with _registry_lock:
+        if model is not None:
+            if _shared_yolo_registry.get(model_name) is model:
+                return _shared_yolo_locks.setdefault(model_name, threading.Lock())
+            for reg_name, reg_model in _shared_yolo_registry.items():
+                if reg_model is model:
+                    return _shared_yolo_locks.setdefault(reg_name, threading.Lock())
+            try:
+                return _external_model_locks.setdefault(model, threading.Lock())
+            except TypeError:
+                pass
+        return _shared_yolo_locks.setdefault(model_name, threading.Lock())
 
 
 @dataclass
@@ -140,6 +174,7 @@ class YOLOObjectDetector:
         self._model = None
         self._model_name = model_name
         self._shared_model = shared_model
+        self._model_lock: threading.Lock = threading.Lock()
         self._available: bool | None = None  # None = not yet attempted
         self._sahi_enabled = sahi_enabled
         self._sahi_slice_size = sahi_slice_size
@@ -159,10 +194,23 @@ class YOLOObjectDetector:
         if self._available is not None:
             return
         try:
-            if self._shared_model is not None:
+            if self.enable_tracking:
+                # Never reuse a shared YOLO instance when tracking is enabled:
+                # BoT-SORT stores per-stream tracker state on the model object.
+                if self._shared_model is not None:
+                    logger.debug(
+                        "yolo.tracking_dedicated_model",
+                        model=self._model_name,
+                        msg="Ignoring shared_model when enable_tracking=True to isolate tracker state",
+                    )
+                self._model = get_shared_yolo(self._model_name, shared=False)
+                self._model_lock = threading.Lock()
+            elif self._shared_model is not None:
                 self._model = self._shared_model
+                self._model_lock = get_shared_yolo_lock(self._model_name, self._model)
             else:
                 self._model = get_shared_yolo(self._model_name)
+                self._model_lock = get_shared_yolo_lock(self._model_name, self._model)
             self._available = True
             logger.info(
                 "yolo.loaded",
@@ -233,7 +281,7 @@ class YOLOObjectDetector:
             return objects
         except Exception as e:
             logger.warning("yolo.sahi_error", error=str(e), error_type=type(e).__name__)
-            return []
+            raise
 
     def detect(self, frame: np.ndarray) -> ObjectDetectionResult:
         """Detect objects in the frame.
@@ -249,29 +297,33 @@ class YOLOObjectDetector:
         try:
             # SAHI sliced inference for small/distant objects
             if self._sahi_enabled:
-                objects = self._detect_sahi(frame)
+                with self._model_lock:
+                    objects = self._detect_sahi(frame)
             else:
                 # YOLO-002: Use tracking if enabled, otherwise standard predict
-                if self.enable_tracking:
-                    results = self._model.track(
-                        frame,
-                        classes=self.classes_to_detect,
-                        conf=self.confidence,
-                        persist=True,
-                        verbose=False,
-                    )
-                else:
-                    results = self._model.predict(
-                        frame,
-                        classes=self.classes_to_detect,
-                        conf=self.confidence,
-                        verbose=False,
-                    )
+                with self._model_lock:
+                    if self.enable_tracking:
+                        results = self._model.track(
+                            frame,
+                            classes=self.classes_to_detect,
+                            conf=self.confidence,
+                            persist=True,
+                            verbose=False,
+                        )
+                    else:
+                        results = self._model.predict(
+                            frame,
+                            classes=self.classes_to_detect,
+                            conf=self.confidence,
+                            verbose=False,
+                        )
 
                 objects = []
                 if results and results[0].boxes is not None:
                     for box in results[0].boxes:
-                        x1, y1, x2, y2 = box.xyxy[0].cpu().numpy().astype(int)
+                        x1, y1, x2, y2 = (
+                            int(v) for v in box.xyxy[0].cpu().numpy().astype(int)
+                        )
                         conf = float(box.conf[0])
                         class_id = int(box.cls[0])
                         class_name = COCO_CLASS_NAMES.get(class_id, f"class_{class_id}")
@@ -345,17 +397,20 @@ class YOLOObjectDetector:
 
         self._ensure_model()
         if not self._available:
-            empty = PersonFilterResult(persons=[], has_persons=False, filter_available=False)
-            return [empty] * len(frames)
+            return [
+                PersonFilterResult(persons=[], has_persons=False, filter_available=False)
+                for _ in frames
+            ]
 
         # Batch predict
         try:
-            batch_results = self._model.predict(
-                frames,
-                classes=self.classes_to_detect,
-                conf=self.confidence,
-                verbose=False,
-            )
+            with self._model_lock:
+                batch_results = self._model.predict(
+                    frames,
+                    classes=self.classes_to_detect,
+                    conf=self.confidence,
+                    verbose=False,
+                )
         except Exception:
             # Fallback to sequential
             return [self.detect(frame) for frame in frames]
@@ -365,7 +420,9 @@ class YOLOObjectDetector:
             objects = []
             if i < len(batch_results) and batch_results[i].boxes is not None:
                 for box in batch_results[i].boxes:
-                    x1, y1, x2, y2 = box.xyxy[0].cpu().numpy().astype(int)
+                    x1, y1, x2, y2 = (
+                        int(v) for v in box.xyxy[0].cpu().numpy().astype(int)
+                    )
                     conf = float(box.conf[0])
                     class_id = int(box.cls[0])
                     class_name = COCO_CLASS_NAMES.get(class_id, f"class_{class_id}")
@@ -405,6 +462,7 @@ class YOLOObjectDetector:
                 masked_frame=masked_frame,
             ))
 
+        self.status.mark_inference_success()
         return results_out
 
 

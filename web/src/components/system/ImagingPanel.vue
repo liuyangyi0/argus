@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import {
   Card, Tag, Switch, Button, Space, Typography, message, Alert,
 } from 'ant-design-vue'
@@ -10,10 +10,14 @@ import {
   toggleModule,
   type ImagingConfigPayload,
 } from '../../api'
+import { useAuthStore } from '../../stores/useAuthStore'
 import { extractErrorMessage } from '../../utils/error'
 import { notifyModuleToggleResult } from '../../utils/moduleToggleFeedback'
 
 defineOptions({ name: 'ImagingPanel' })
+
+const auth = useAuthStore()
+const canManage = computed(() => auth.hasRole(['admin', 'engineer']))
 
 const cfg = ref<ImagingConfigPayload | null>(null)
 const loading = ref(false)
@@ -34,7 +38,7 @@ async function load() {
 }
 
 async function handleToggle(checked: string | number | boolean) {
-  if (!cfg.value) return
+  if (!canManage.value || !cfg.value) return
   const next = Boolean(checked)
   toggling.value = true
   try {
@@ -50,7 +54,7 @@ async function handleToggle(checked: string | number | boolean) {
 }
 
 async function handlePolarizationToggle(checked: string | number | boolean) {
-  if (!cfg.value) return
+  if (!canManage.value || !cfg.value) return
   const next = Boolean(checked)
   toggling.value = true
   try {
@@ -97,6 +101,7 @@ onMounted(load)
         <Switch
           :checked="cfg?.enabled"
           :loading="toggling"
+          :disabled="!canManage || loading"
           checked-children="ON"
           un-checked-children="OFF"
           @change="handleToggle"
@@ -149,7 +154,7 @@ onMounted(load)
           <Switch
             :checked="cfg.polarization_processing"
             :loading="toggling"
-            :disabled="!cfg.enabled"
+            :disabled="!canManage || !cfg.enabled"
             size="small"
             @change="handlePolarizationToggle"
           />

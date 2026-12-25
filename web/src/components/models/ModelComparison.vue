@@ -23,10 +23,13 @@ import {
 import { STAGE_MAP } from '../../composables/useModelState'
 import { extractErrorMessage } from '../../utils/error'
 import { useThemeStore } from '../../stores/theme'
+import { useAuthStore } from '../../stores/useAuthStore'
 
 use([CanvasRenderer, LineChart, BarChart, GridComponent, TooltipComponent, LegendComponent, DataZoomComponent, MarkLineComponent])
 
 const themeStore = useThemeStore()
+const auth = useAuthStore()
+const canRunLiveCompare = computed(() => auth.hasRole(['admin', 'engineer']))
 
 const props = defineProps<{
   cameras: any[]
@@ -36,26 +39,27 @@ const route = useRoute()
 
 // ── Selection state ──
 const selectedCamera = ref<string>('')
+const shadowModels = ref<any[]>([])
+const selectedShadow = ref<string>('')
+const loadingModels = ref(false)
+const pendingQueryShadow = ref<string | null>(
+  typeof route.query.shadow === 'string' && route.query.shadow ? route.query.shadow : null,
+)
+
+// Apply requested query shadow once the shadow model list arrives
+watch(shadowModels, (models) => {
+  if (!pendingQueryShadow.value) return
+  if (models.some((m: any) => m.model_version_id === pendingQueryShadow.value)) {
+    selectedShadow.value = pendingQueryShadow.value
+  }
+  pendingQueryShadow.value = null
+})
 
 // Pre-fill from query params (linked from ModelTable "A/B 详细对比")
 onMounted(() => {
   const qCamera = route.query.camera as string | undefined
-  const qShadow = route.query.shadow as string | undefined
   if (qCamera) selectedCamera.value = qCamera
-  // Shadow will be set after model list loads via the watch on selectedCamera,
-  // but if a specific shadow is requested, override after models load.
-  if (qShadow) {
-    const unwatch = watch(shadowModels, (models) => {
-      if (models.some((m: any) => m.model_version_id === qShadow)) {
-        selectedShadow.value = qShadow
-      }
-      unwatch()
-    })
-  }
 })
-const shadowModels = ref<any[]>([])
-const selectedShadow = ref<string>('')
-const loadingModels = ref(false)
 
 // ── Data state ──
 const shadowReport = ref<any>(null)
@@ -77,8 +81,10 @@ const heatmapOpacity = ref(60)
 // ── Aggregated loading ──
 const isAnyLoading = computed(() => loadingReport.value || loadingScores.value || loadingDistribution.value)
 
-// ── Refresh deduplication ──
-let refreshInProgress = false
+// ── Request-sequence guards ──
+let modelsRequestSeq = 0
+let dataRequestSeq = 0
+let liveRequestSeq = 0
 
 // ── Auto-refresh ──
 const autoRefresh = ref(false)
@@ -92,11 +98,15 @@ watch(autoRefresh, (on) => {
 })
 
 onUnmounted(() => {
+  modelsRequestSeq++
+  dataRequestSeq++
+  liveRequestSeq++
   if (refreshTimer) clearInterval(refreshTimer)
 })
 
 // Auto-load shadow models when camera changes
 watch(selectedCamera, async (camId) => {
+  const seq = ++modelsRequestSeq
   if (!camId) {
     shadowModels.value = []
     selectedShadow.value = ''
@@ -105,14 +115,16 @@ watch(selectedCamera, async (camId) => {
   loadingModels.value = true
   try {
     const res = await getModelRegistry(camId)
+    if (seq !== modelsRequestSeq) return
     shadowModels.value = (res.models || []).filter(
       (m: any) => m.stage === 'shadow' || m.stage === 'canary'
     )
     selectedShadow.value = shadowModels.value.length > 0 ? shadowModels.value[0].model_version_id : ''
   } catch (e: any) {
-    message.error('获取模型列表失败')
+    if (seq !== modelsRequestSeq) return
+    message.error(extractErrorMessage(e, '获取模型列表失败'))
   } finally {
-    loadingModels.value = false
+    if (seq === modelsRequestSeq) loadingModels.value = false
   }
 })
 
@@ -125,27 +137,30 @@ watch(selectedShadow, () => {
 
 async function loadAllData() {
   if (!selectedShadow.value) return
-  if (refreshInProgress) return  // deduplicate concurrent refreshes
-  refreshInProgress = true
-  try {
-    await Promise.allSettled([loadReport(), loadScores(), loadDistribution()])
-  } finally {
-    refreshInProgress = false
-  }
+  const seq = ++dataRequestSeq
+  await Promise.allSettled([loadReport(seq), loadScores(seq), loadDistribution(seq)])
 }
 
-async function loadReport() {
+async function loadReport(seq: number) {
   loadingReport.value = true
   try {
-    shadowReport.value = await getShadowReport(selectedShadow.value, {
+    const result = await getShadowReport(selectedShadow.value, {
       camera_id: selectedCamera.value || undefined,
       days: daysRange.value,
     })
-  } catch (e) { message.error(extractErrorMessage(e, '加载影子报告失败')); shadowReport.value = null }
-  finally { loadingReport.value = false }
+    if (seq !== dataRequestSeq) return
+    shadowReport.value = result
+  } catch (e) {
+    if (seq !== dataRequestSeq) return
+    message.error(extractErrorMessage(e, '加载影子报告失败'))
+    shadowReport.value = null
+  }
+  finally {
+    if (seq === dataRequestSeq) loadingReport.value = false
+  }
 }
 
-async function loadScores() {
+async function loadScores(seq: number) {
   loadingScores.value = true
   try {
     const res = await getABScores(selectedShadow.value, {
@@ -153,35 +168,55 @@ async function loadScores() {
       days: daysRange.value,
       limit: 500,
     })
+    if (seq !== dataRequestSeq) return
     abScores.value = res.scores || []
-  } catch (e) { message.error(extractErrorMessage(e, '加载评分数据失败')); abScores.value = [] }
-  finally { loadingScores.value = false }
+  } catch (e) {
+    if (seq !== dataRequestSeq) return
+    message.error(extractErrorMessage(e, '加载评分数据失败'))
+    abScores.value = []
+  }
+  finally {
+    if (seq === dataRequestSeq) loadingScores.value = false
+  }
 }
 
-async function loadDistribution() {
+async function loadDistribution(seq: number) {
   loadingDistribution.value = true
   try {
-    abDistribution.value = await getABDistribution(selectedShadow.value, {
+    const result = await getABDistribution(selectedShadow.value, {
       camera_id: selectedCamera.value || undefined,
       days: daysRange.value,
     })
-  } catch (e) { message.error(extractErrorMessage(e, '加载分布数据失败')); abDistribution.value = null }
-  finally { loadingDistribution.value = false }
+    if (seq !== dataRequestSeq) return
+    abDistribution.value = result
+  } catch (e) {
+    if (seq !== dataRequestSeq) return
+    message.error(extractErrorMessage(e, '加载分布数据失败'))
+    abDistribution.value = null
+  }
+  finally {
+    if (seq === dataRequestSeq) loadingDistribution.value = false
+  }
 }
 
 async function runLiveCompare() {
+  if (!canRunLiveCompare.value) return
   if (!selectedCamera.value || !selectedShadow.value) {
     message.warning('请选择摄像头和影子模型')
     return
   }
+  const seq = ++liveRequestSeq
   loadingLive.value = true
   liveResult.value = null
   try {
-    liveResult.value = await runABLiveCompare(selectedCamera.value, selectedShadow.value)
+    const result = await runABLiveCompare(selectedCamera.value, selectedShadow.value)
+    if (seq !== liveRequestSeq) return
+    liveResult.value = result
   } catch (e: any) {
+    if (seq !== liveRequestSeq) return
     message.error(extractErrorMessage(e, '实时对比失败'))
   } finally {
-    loadingLive.value = false
+    if (seq === liveRequestSeq) loadingLive.value = false
   }
 }
 
@@ -387,7 +422,7 @@ const fpDeltaColor = computed(() => fpDelta.value > 0 ? '#e5484d' : fpDelta.valu
             <template #icon><ReloadOutlined /></template>
             刷新
           </Button>
-          <Button :disabled="!selectedShadow" :loading="loadingLive" @click="runLiveCompare">
+          <Button v-if="canRunLiveCompare" :disabled="!selectedShadow" :loading="loadingLive" @click="runLiveCompare">
             <template #icon><CameraOutlined /></template>
             抓帧对比
           </Button>
@@ -501,7 +536,7 @@ const fpDeltaColor = computed(() => fpDelta.value > 0 ? '#e5484d' : fpDelta.valu
       </Card>
 
       <!-- Live A/B heatmap comparison -->
-      <Card size="small" style="margin-bottom: 16px">
+      <Card v-if="canRunLiveCompare" size="small" style="margin-bottom: 16px">
         <template #title>
           <div style="display: flex; justify-content: space-between; align-items: center">
             <Space>

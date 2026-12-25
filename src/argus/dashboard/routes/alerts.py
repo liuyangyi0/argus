@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import csv
+from html import escape as html_escape
 import io
 import json
 import zipfile
@@ -15,6 +17,12 @@ import structlog
 from fastapi import APIRouter, Query, Request
 from fastapi.responses import HTMLResponse, Response, StreamingResponse
 
+from argus.dashboard._security import (
+    has_symlink_between,
+    is_link_or_reparse,
+    is_safe_segment,
+    sanitize_csv_cell,
+)
 from argus.dashboard.api_contracts import (
     AlertBulkMutationResponse,
     AlertIdListRequest,
@@ -47,17 +55,34 @@ router = APIRouter()
 _TIMESTAMP_FMT = "%Y-%m-%d %H:%M:%S"
 _CANDIDATE_EVIDENCE_LIMIT = 6
 _CANDIDATE_TRIGGER_WINDOW = 2
+_MAX_ANNOTATIONS_COUNT = 200
+_MAX_ANNOTATIONS_BYTES = 256 * 1024
 
 
 def _cleanup_alert_images(
     alert_id: str,
     image_paths: list[str],
     recording_store: AlertRecordingStore | None,
+    alerts_dir: Path | None = None,
 ) -> None:
-    """Remove on-disk image files and recording directory tied to a deleted alert."""
+    """Remove on-disk image files (strictly contained in alerts_dir) and recording directory."""
+    safe_root = Path(alerts_dir) if alerts_dir is not None else None
     for path_str in image_paths:
+        if not path_str:
+            continue
+        p = Path(path_str)
+        if safe_root is not None:
+            if not _is_safe_path(path_str, safe_root):
+                logger.warning("alerts.image_delete_outside_root", alert_id=alert_id, path=path_str)
+                continue
+            try:
+                if has_symlink_between(p, safe_root) or (p.exists() and is_link_or_reparse(p)):
+                    logger.warning("alerts.image_delete_symlink_rejected", alert_id=alert_id, path=path_str)
+                    continue
+            except OSError:
+                continue
         try:
-            Path(path_str).unlink(missing_ok=True)
+            p.unlink(missing_ok=True)
         except OSError:
             logger.debug("alerts.image_delete_failed", path=path_str, exc_info=True)
 
@@ -336,7 +361,7 @@ def _get_candidate_evidence_summary(
 
 
 @router.get("/{alert_id}/detail")
-async def alert_detail(request: Request, alert_id: str):
+def alert_detail(request: Request, alert_id: str):
     """Get single alert detail as JSON."""
     db = request.app.state.db
     if not db:
@@ -400,6 +425,9 @@ async def alert_detail(request: Request, alert_id: str):
 @router.get("/{alert_id}/evidence.zip")
 def export_evidence_package(request: Request, alert_id: str):
     """Download a self-contained evidence package for one alert."""
+    if not require_permission(request, "view_replay"):
+        return api_forbidden("权限不足")
+
     db = request.app.state.db
     if not db:
         return api_unavailable("数据库不可用")
@@ -478,11 +506,14 @@ def export_evidence_package(request: Request, alert_id: str):
         )
 
     buf.seek(0)
+    safe_alert_id = "".join(
+        ch for ch in alert_id if ch.isalnum() or ch in ("-", "_")
+    ) or "alert"
     return StreamingResponse(
         buf,
         media_type="application/zip",
         headers={
-            "Content-Disposition": f'attachment; filename="{alert_id}_evidence.zip"',
+            "Content-Disposition": f'attachment; filename="{safe_alert_id}_evidence.zip"',
         },
     )
 
@@ -594,19 +625,39 @@ async def alert_workflow_transition(
     elif category:
         notes = f"[{category}]"
 
-    # Fetch alert to check severity
-    alert = db.get_alert(alert_id)
-    if alert is None:
+    def _apply_transition():
+        # Fetch alert to check severity
+        alert = db.get_alert(alert_id)
+        if alert is None:
+            return "not_found", None
+
+        severity = alert.severity
+        quick_actions = {"acknowledged", "false_positive"}
+
+        # UX v2 §5.1: Severity-based handling enforcement
+        if severity == "high" and new_status in quick_actions and not from_detail_view:
+            return "high_forbidden", None
+
+        if severity == "medium" and new_status in quick_actions and not confirmed:
+            return "medium_confirm", severity
+
+        # Execute the transition
+        success = db.update_alert_workflow(
+            alert_id, new_status, notes=notes or None, assigned_to=assigned_to or None,
+        )
+        if not success:
+            return "failed", None
+
+        # Submit to feedback queue if applicable
+        _submit_workflow_feedback(request, alert_id, new_status, category, notes)
+        return "ok", severity
+
+    outcome, severity = await asyncio.to_thread(_apply_transition)
+    if outcome == "not_found":
         return api_not_found("告警不存在")
-
-    severity = alert.severity
-    quick_actions = {"acknowledged", "false_positive"}
-
-    # UX v2 §5.1: Severity-based handling enforcement
-    if severity == "high" and new_status in quick_actions and not from_detail_view:
+    if outcome == "high_forbidden":
         return api_forbidden("HIGH 级告警必须进入详情页处理")
-
-    if severity == "medium" and new_status in quick_actions and not confirmed:
+    if outcome == "medium_confirm":
         return api_error(
             ErrorCode.VALIDATION_ERROR,
             "MEDIUM 级告警需要确认后处理",
@@ -618,21 +669,17 @@ async def alert_workflow_transition(
                 "next_actions": ["acknowledged", "false_positive", "investigating"],
             },
         )
-
-    # Execute the transition
-    success = db.update_alert_workflow(
-        alert_id, new_status, notes=notes or None, assigned_to=assigned_to or None,
-    )
-    if not success:
+    if outcome == "failed":
         return api_internal_error("状态转换失败")
 
-    # Submit to feedback queue if applicable
-    _submit_workflow_feedback(request, alert_id, new_status, category, notes)
-
-    # Determine handling metadata from canonical mapping
+    # Determine handling metadata from canonical mapping (guard against legacy DB values)
     from argus.alerts.grader import HANDLING_POLICIES
     from argus.config.schema import AlertSeverity as _Sev
-    handling_policy = HANDLING_POLICIES.get(_Sev(severity), "quick")
+    try:
+        sev_enum = _Sev(severity)
+    except ValueError:
+        sev_enum = None
+    handling_policy = HANDLING_POLICIES.get(sev_enum, "quick") if sev_enum is not None else "quick"
 
     _next_actions_map = {
         "new": ["acknowledged", "investigating", "false_positive"],
@@ -670,24 +717,27 @@ async def bulk_acknowledge(request: Request, body: AlertIdListRequest):
         return api_unavailable("数据库不可用")
 
     alert_ids = body.alert_ids
-
     acknowledged_by = current_username(request)
-    count = 0
-    for aid in alert_ids:
-        if db.acknowledge_alert(aid, acknowledged_by):
-            count += 1
-
     audit = getattr(request.app.state, "audit_logger", None)
     client_ip = request.client.host if request.client else ""
-    if audit:
-        audit.log(
-            user=current_username(request),
-            action="bulk_acknowledge",
-            target_type="alert",
-            target_id=",".join(alert_ids[:10]),
-            detail=f"批量确认 {count} 条告警",
-            ip_address=client_ip,
-        )
+
+    def _run_bulk_ack() -> int:
+        count = 0
+        for aid in alert_ids:
+            if db.acknowledge_alert(aid, acknowledged_by):
+                count += 1
+        if audit:
+            audit.log(
+                user=acknowledged_by,
+                action="bulk_acknowledge",
+                target_type="alert",
+                target_id=",".join(alert_ids[:10]),
+                detail=f"批量确认 {count} 条告警",
+                ip_address=client_ip,
+            )
+        return count
+
+    count = await asyncio.to_thread(_run_bulk_ack)
 
     return api_typed_success(
         {"count": count, "message": f"已确认 {count} 条告警"},
@@ -709,23 +759,28 @@ async def bulk_false_positive(request: Request, body: AlertIdListRequest):
         return api_unavailable("数据库不可用")
 
     alert_ids = body.alert_ids
-
-    count = 0
-    for aid in alert_ids:
-        if db.mark_false_positive(aid):
-            count += 1
-
+    actor = current_username(request)
     audit = getattr(request.app.state, "audit_logger", None)
     client_ip = request.client.host if request.client else ""
-    if audit:
-        audit.log(
-            user=current_username(request),
-            action="bulk_false_positive",
-            target_type="alert",
-            target_id=",".join(alert_ids[:10]),
-            detail=f"批量标记 {count} 条为误报",
-            ip_address=client_ip,
-        )
+
+    def _run_bulk_fp() -> int:
+        count = 0
+        for aid in alert_ids:
+            if db.mark_false_positive(aid):
+                count += 1
+                _submit_workflow_feedback(request, aid, "false_positive")
+        if audit:
+            audit.log(
+                user=actor,
+                action="bulk_false_positive",
+                target_type="alert",
+                target_id=",".join(alert_ids[:10]),
+                detail=f"批量标记 {count} 条为误报",
+                ip_address=client_ip,
+            )
+        return count
+
+    count = await asyncio.to_thread(_run_bulk_fp)
 
     return api_typed_success(
         {"count": count, "message": f"已标记 {count} 条为误报"},
@@ -747,26 +802,31 @@ async def bulk_delete(request: Request, body: AlertIdListRequest):
         return api_unavailable("数据库不可用")
 
     alert_ids = body.alert_ids
-
+    alerts_dir = Path(getattr(request.app.state, "alerts_dir", "data/alerts"))
     recording_store = getattr(request.app.state, "recording_store", None)
-    count = 0
-    for aid in alert_ids:
-        success, image_paths = db.delete_alert(aid)
-        if success:
-            count += 1
-            _cleanup_alert_images(aid, image_paths, recording_store)
-
+    actor = current_username(request)
     audit = getattr(request.app.state, "audit_logger", None)
     client_ip = request.client.host if request.client else ""
-    if audit:
-        audit.log(
-            user=current_username(request),
-            action="bulk_delete",
-            target_type="alert",
-            target_id=",".join(alert_ids[:10]),
-            detail=f"批量删除 {count} 条告警",
-            ip_address=client_ip,
-        )
+
+    def _run_bulk_delete() -> int:
+        count = 0
+        for aid in alert_ids:
+            success, image_paths = db.delete_alert(aid)
+            if success:
+                count += 1
+                _cleanup_alert_images(aid, image_paths, recording_store, alerts_dir=alerts_dir)
+        if audit:
+            audit.log(
+                user=actor,
+                action="bulk_delete",
+                target_type="alert",
+                target_id=",".join(alert_ids[:10]),
+                detail=f"批量删除 {count} 条告警",
+                ip_address=client_ip,
+            )
+        return count
+
+    count = await asyncio.to_thread(_run_bulk_delete)
 
     return api_typed_success(
         {"count": count, "message": f"已删除 {count} 条告警"},
@@ -828,11 +888,15 @@ def export_csv(
     for a in alerts:
         ts = a.timestamp.strftime(_TIMESTAMP_FMT) if a.timestamp else ""
         writer.writerow([
-            a.alert_id, ts, a.camera_id, a.zone_id,
-            a.severity, f"{a.anomaly_score:.4f}",
+            sanitize_csv_cell(a.alert_id),
+            sanitize_csv_cell(ts),
+            sanitize_csv_cell(a.camera_id),
+            sanitize_csv_cell(a.zone_id),
+            sanitize_csv_cell(a.severity),
+            f"{a.anomaly_score:.4f}",
             "是" if a.acknowledged else "否",
             "是" if a.false_positive else "否",
-            a.notes or "",
+            sanitize_csv_cell(a.notes or ""),
         ])
 
     content = output.getvalue()
@@ -859,26 +923,33 @@ def export_pdf_report(
     severity_cn = {"high": "高", "medium": "中", "low": "低", "info": "提示"}
     from datetime import datetime as dt
 
-    rows_html = ""
+    rows_parts: list[str] = []
     for i, a in enumerate(alerts, 1):
-        ts = a.timestamp.strftime(_TIMESTAMP_FMT) if a.timestamp else ""
-        sev = severity_cn.get(a.severity, a.severity)
-        status = "已确认" if a.acknowledged else ("误报" if a.false_positive else "待处理")
-        rows_html += f"""<tr>
-            <td>{i}</td><td>{ts}</td><td>{a.camera_id}</td>
-            <td>{a.zone_id}</td><td>{sev}</td>
-            <td>{a.anomaly_score:.4f}</td><td>{status}</td>
-            <td>{a.notes or ''}</td>
-        </tr>"""
+        ts = html_escape(a.timestamp.strftime(_TIMESTAMP_FMT) if a.timestamp else "", quote=True)
+        cam = html_escape(str(a.camera_id or ""), quote=True)
+        zone = html_escape(str(a.zone_id or ""), quote=True)
+        sev = html_escape(str(severity_cn.get(a.severity, a.severity) or ""), quote=True)
+        status = html_escape(
+            "已确认" if a.acknowledged else ("误报" if a.false_positive else "待处理"),
+            quote=True,
+        )
+        notes = html_escape(str(a.notes or ""), quote=True)
+        rows_parts.append(
+            f"<tr><td>{i}</td><td>{ts}</td><td>{cam}</td>"
+            f"<td>{zone}</td><td>{sev}</td>"
+            f"<td>{a.anomaly_score:.4f}</td><td>{status}</td>"
+            f"<td>{notes}</td></tr>"
+        )
+    rows_html = "".join(rows_parts)
 
-    now = dt.now().strftime("%Y-%m-%d %H:%M")
+    now = html_escape(dt.now().strftime("%Y-%m-%d %H:%M"), quote=True)
     filter_desc = ""
     if camera_id:
-        filter_desc += f" | 摄像头: {camera_id}"
+        filter_desc += f" | 摄像头: {html_escape(str(camera_id), quote=True)}"
     if severity:
-        filter_desc += f" | 严重度: {severity_cn.get(severity, severity)}"
+        filter_desc += f" | 严重度: {html_escape(str(severity_cn.get(severity, severity)), quote=True)}"
 
-    html = f"""<!DOCTYPE html>
+    html_doc = f"""<!DOCTYPE html>
 <html><head><meta charset="utf-8"><title>Argus 告警报告</title>
 <style>
   body {{ font-family: 'Microsoft YaHei', sans-serif; padding: 20px; color: #333; }}
@@ -896,10 +967,12 @@ def export_pdf_report(
 <tr><th>#</th><th>时间</th><th>摄像头</th><th>区域</th><th>严重度</th><th>异常分数</th><th>状态</th><th>备注</th></tr>
 {rows_html}
 </table>
-<script>window.print()</script>
 </body></html>"""
 
-    return HTMLResponse(content=html)
+    return HTMLResponse(
+        content=html_doc,
+        headers={"Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'"},
+    )
 
 
 # ── Single alert operations ──
@@ -1053,8 +1126,9 @@ def delete_alert(request: Request, alert_id: str):
     if not success:
         return api_not_found("告警不存在")
 
+    alerts_dir = Path(getattr(request.app.state, "alerts_dir", "data/alerts"))
     recording_store = getattr(request.app.state, "recording_store", None)
-    _cleanup_alert_images(alert_id, image_paths, recording_store)
+    _cleanup_alert_images(alert_id, image_paths, recording_store, alerts_dir=alerts_dir)
 
     audit = getattr(request.app.state, "audit_logger", None)
     client_ip = request.client.host if request.client else ""
@@ -1154,24 +1228,59 @@ def _add_fp_snapshot_to_baseline(request: Request, alert_id: str) -> None:
     if alert is None or not alert.snapshot_path:
         return
 
+    alerts_dir = Path(getattr(request.app.state, "alerts_dir", "data/alerts"))
+    if not _is_safe_path(alert.snapshot_path, alerts_dir):
+        log.warning("fp_feedback.snapshot_outside_alerts_dir", alert_id=alert_id)
+        return
+
     snapshot = Path(alert.snapshot_path)
-    if not snapshot.exists():
+    try:
+        if has_symlink_between(snapshot, alerts_dir) or is_link_or_reparse(snapshot):
+            log.warning("fp_feedback.snapshot_symlink_rejected", alert_id=alert_id)
+            return
+    except OSError:
+        return
+    if not snapshot.is_file():
         log.warning("fp_feedback.snapshot_missing", alert_id=alert_id, path=str(snapshot))
         return
 
-    # Get baseline manager
+    camera_id = alert.camera_id
+    zone_id = getattr(alert, "zone_id", "default") or "default"
+    if not (is_safe_segment(camera_id) and is_safe_segment(zone_id) and is_safe_segment(alert_id)):
+        log.warning(
+            "fp_feedback.unsafe_segment",
+            alert_id=alert_id,
+            camera_id=camera_id,
+            zone_id=zone_id,
+        )
+        return
+
+    # Get baseline manager (wired with lifecycle when available)
+    lifecycle = getattr(request.app.state, "baseline_lifecycle", None)
     baseline_mgr = getattr(request.app.state, "baseline_manager", None)
     if baseline_mgr is None:
         config = getattr(request.app.state, "config", None)
         if config is None:
             return
         from argus.anomaly.baseline import BaselineManager
-        baseline_mgr = BaselineManager(baselines_dir=str(config.storage.baselines_dir))
-
-    camera_id = alert.camera_id
-    zone_id = getattr(alert, "zone_id", "default") or "default"
+        baseline_mgr = BaselineManager(
+            baselines_dir=str(config.storage.baselines_dir),
+            lifecycle=lifecycle,
+        )
 
     baseline_dir = baseline_mgr.get_baseline_dir(camera_id, zone_id)
+    if lifecycle is not None:
+        rec = lifecycle.get_version(camera_id, zone_id, baseline_dir.name)
+        if rec is not None and rec.state in {"active", "retired"}:
+            log.warning(
+                "fp_feedback.immutable_baseline_skipped",
+                alert_id=alert_id,
+                camera_id=camera_id,
+                zone_id=zone_id,
+                version=baseline_dir.name,
+                state=rec.state,
+            )
+            return
     baseline_dir.mkdir(parents=True, exist_ok=True)
 
     # Generate a unique filename based on alert id to avoid collisions
@@ -1212,25 +1321,49 @@ async def save_annotations(request: Request, alert_id: str):
     Used by the Canvas annotation overlay for marking anomalies/false positives.
     Body: {"annotations": [{"x":int,"y":int,"width":int,"height":int,"label":str}]}
     """
+    if not require_permission(request, "handle_alerts"):
+        return api_forbidden("权限不足")
+
+    if not is_safe_segment(alert_id):
+        return api_validation_error("无效的告警 ID")
+
     db = request.app.state.db
     if not db:
         return api_unavailable("数据库不可用")
 
-    alert = db.get_alert(alert_id)
+    alert = await asyncio.to_thread(db.get_alert, alert_id)
     if not alert:
         return api_not_found("告警不存在")
 
-    body = await request.json()
-    annotations = body.get("annotations", [])
+    try:
+        body = await request.json()
+    except Exception:
+        return api_validation_error("无效的 JSON 请求")
+    if not isinstance(body, dict):
+        return api_validation_error("JSON 请求必须是对象")
 
-    # Store annotations as JSON in alert metadata directory
+    annotations = body.get("annotations", [])
+    if not isinstance(annotations, list):
+        return api_validation_error("annotations 必须是列表")
+    if len(annotations) > _MAX_ANNOTATIONS_COUNT:
+        return api_validation_error(f"annotations 数量不能超过 {_MAX_ANNOTATIONS_COUNT}")
+
+    serialized = json.dumps({"alert_id": alert_id, "annotations": annotations})
+    if len(serialized.encode("utf-8")) > _MAX_ANNOTATIONS_BYTES:
+        return api_validation_error("annotations 数据过大，上限 256 KB")
+
+    # Store annotations as JSON in alert metadata directory (with path containment)
     alerts_dir = Path(getattr(request.app.state, "alerts_dir", "data/alerts"))
     anno_path = alerts_dir / alert_id / "annotations.json"
-    anno_path.parent.mkdir(parents=True, exist_ok=True)
+    if not _is_safe_path(str(anno_path), alerts_dir):
+        return api_validation_error("告警标注路径无效")
 
-    import json
-    with open(anno_path, "w") as f:
-        json.dump({"alert_id": alert_id, "annotations": annotations}, f)
+    def _write_annotations() -> None:
+        anno_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(anno_path, "w", encoding="utf-8") as f:
+            f.write(serialized)
+
+    await asyncio.to_thread(_write_annotations)
 
     return api_success({"alert_id": alert_id, "count": len(annotations)})
 

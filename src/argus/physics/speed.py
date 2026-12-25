@@ -89,13 +89,24 @@ class PixelSpeedEstimator:
         # Real-world speed: prefer calibration, fall back to pixel_scale
         speed_ms: float | None = None
         if self._calibration is not None and hasattr(self._calibration, "pixel_distance_to_mm"):
-            # Phase 2: use full calibration for accurate m/s
-            cx, cy = track.centroid_x, track.centroid_y
-            dx_frame, dy_frame = track.velocity
-            dist_mm = self._calibration.pixel_distance_to_mm(
-                cx, cy, cx + dx_frame, cy + dy_frame,
-            )
-            speed_ms = dist_mm * self._fps / 1000.0  # mm/frame * fps → m/s
+            # Phase 2: use full calibration for accurate m/s, matching
+            # smoothed velocity (vx, vy) when smoothed=True.
+            if smoothed:
+                cx, cy = history[-1][1], history[-1][2]
+                dt_step = 1.0 / self._fps
+                dx_step = vx * dt_step
+                dy_step = vy * dt_step
+                dist_mm = self._calibration.pixel_distance_to_mm(
+                    cx, cy, cx + dx_step, cy + dy_step,
+                )
+                speed_ms = dist_mm / dt_step / 1000.0
+            else:
+                cx, cy = track.centroid_x, track.centroid_y
+                dx_frame, dy_frame = track.velocity
+                dist_mm = self._calibration.pixel_distance_to_mm(
+                    cx, cy, cx + dx_frame, cy + dy_frame,
+                )
+                speed_ms = dist_mm * self._fps / 1000.0  # mm/frame * fps → m/s
         elif self._pixel_scale is not None and self._pixel_scale > 0:
             speed_ms = speed_px * self._pixel_scale / 1000.0  # mm→m
 
@@ -150,19 +161,24 @@ class PixelSpeedEstimator:
     def _check_freefall_acceleration(
         self,
         history: list[tuple[float, float, float]],
-        pixel_scale: float | None,
+        pixel_scale: float | None = None,
     ) -> bool:
         """Check whether vertical acceleration matches gravity.
 
-        Needs at least 3 trajectory points and a pixel scale to convert
-        pixel acceleration into m/s².  Returns ``False`` when calibration
-        is unavailable.
+        Needs at least 3 trajectory points and either a camera calibration
+        (``self._calibration``) or a positive ``pixel_scale`` to convert
+        vertical pixel acceleration into m/s².  Returns ``False`` when neither
+        is available.
         """
-
-        if pixel_scale is None or pixel_scale <= 0 or len(history) < 3:
+        has_calibration = (
+            self._calibration is not None
+            and hasattr(self._calibration, "pixel_distance_to_mm")
+        )
+        has_scale = pixel_scale is not None and pixel_scale > 0
+        if (not has_calibration and not has_scale) or len(history) < 3:
             return False
 
-        # Compute acceleration from 3 evenly-spaced recent points
+        # Compute acceleration from 3 recent points
         n = len(history)
         p0 = history[max(0, n - 3)]
         p1 = history[max(0, n - 2)]
@@ -173,14 +189,40 @@ class PixelSpeedEstimator:
         if dt1 <= 0 or dt2 <= 0:
             return False
 
-        vy1 = (p1[2] - p0[2]) / dt1  # px/sec
-        vy2 = (p2[2] - p1[2]) / dt2
         dt_avg = (dt1 + dt2) / 2.0
         if dt_avg <= 0:
             return False
 
-        accel_px = (vy2 - vy1) / dt_avg  # px/sec²
-        accel_ms2 = accel_px * pixel_scale / 1000.0  # m/s²
+        if has_calibration:
+            dy1_px = p1[2] - p0[2]
+            dy2_px = p2[2] - p1[2]
+            try:
+                dy1_mm = (
+                    math.copysign(
+                        self._calibration.pixel_distance_to_mm(p0[1], p0[2], p0[1], p1[2]),
+                        dy1_px,
+                    )
+                    if dy1_px != 0.0
+                    else 0.0
+                )
+                dy2_mm = (
+                    math.copysign(
+                        self._calibration.pixel_distance_to_mm(p1[1], p1[2], p1[1], p2[2]),
+                        dy2_px,
+                    )
+                    if dy2_px != 0.0
+                    else 0.0
+                )
+            except ValueError:
+                return False
+            vy1_mms = dy1_mm / dt1
+            vy2_mms = dy2_mm / dt2
+            accel_ms2 = ((vy2_mms - vy1_mms) / dt_avg) / 1000.0
+        else:
+            vy1 = (p1[2] - p0[2]) / dt1  # px/sec
+            vy2 = (p2[2] - p1[2]) / dt2
+            accel_px = (vy2 - vy1) / dt_avg  # px/sec²
+            accel_ms2 = accel_px * pixel_scale / 1000.0  # m/s²
 
         # Match gravity within ±30 %
         g = 9.81

@@ -34,7 +34,7 @@ export interface BackupInfo {
   name?: string
   created?: string
   size_mb?: number
-  has_database?: boolean
+  has_db?: boolean
   has_configs?: boolean
   has_models?: boolean
   [key: string]: unknown
@@ -276,6 +276,18 @@ export interface ThresholdUpdate {
   high_threshold?: number
 }
 
+export interface DetectionParamsConfig {
+  anomaly_threshold: number
+  sev_info: number
+  sev_low: number
+  sev_medium: number
+  sev_high: number
+  temp_gap: number
+  temp_overlap: number
+  supp_zone: number
+  supp_cam: number
+}
+
 export interface DetectionParamsUpdate {
   anomaly_threshold?: number
   sev_info?: number
@@ -287,6 +299,12 @@ export interface DetectionParamsUpdate {
   supp_zone?: number
 }
 
+export interface NotificationsConfig {
+  webhook_enabled: boolean
+  webhook_url: string
+  webhook_timeout: number
+}
+
 export interface NotificationUpdate {
   webhook_enabled?: boolean
   webhook_url?: string
@@ -296,18 +314,27 @@ export interface NotificationUpdate {
 export const saveConfig = () => api.post('/config/save').then(u)
 export const updateThresholds = (data: ThresholdUpdate) =>
   api.post('/config/thresholds', data).then(u)
+export const getDetectionParams = () =>
+  api
+    .get<ApiResponse<DetectionParamsConfig>>('/config/detection-params')
+    .then(unwrap)
 export const updateDetectionParams = (data: DetectionParamsUpdate) =>
   api
     .post<ApiResponse<DetectionParamsResponse>>('/config/detection-params', data)
     .then(unwrap)
 export const reloadModel = (data: { camera_id: string; model_path: string }) =>
   api.post('/config/reload-model', data).then(u)
-export const clearLock = (cameraId: string) => api.post(`/config/clear-lock/${cameraId}`).then(u)
+export const clearLock = (cameraId: string) =>
+  api.post(`/config/clear-lock/${encodeURIComponent(cameraId)}`).then(u)
 export const restartCamera = (cameraId: string) =>
-  api.post(`/config/camera/${cameraId}/restart`).then(u)
+  api.post(`/config/camera/${encodeURIComponent(cameraId)}/restart`).then(u)
 
 // ── Webhook ──
 // Email/SMS/template surface was removed in 2026-05; only webhook remains.
+export const getNotifications = () =>
+  api
+    .get<ApiResponse<NotificationsConfig>>('/config/notifications')
+    .then(unwrap)
 export const updateNotifications = (data: NotificationUpdate) =>
   api.post('/config/notifications', data).then(u)
 export const testWebhook = () => api.post('/config/test-webhook').then(u)
@@ -322,4 +349,5 @@ export const restoreBackup = (name: string) => {
   form.append('backup_name', name)
   return api.post('/backup/restore', form).then(u)
 }
-export const deleteBackup = (name: string) => api.delete(`/backup/${name}`).then(u)
+export const deleteBackup = (name: string) =>
+  api.delete(`/backup/${encodeURIComponent(name)}`).then(u)

@@ -33,25 +33,36 @@ export const useErrorStore = defineStore('errors', () => {
     errors.value.filter(e => !e.read).length
   )
 
-  function pushError(payload: any) {
-    if (!payload || typeof payload !== 'object') return
-    const now = Date.now()
-    const evt: SystemError = {
-      severity: (payload.severity || 'error') as ErrorSeverity,
-      source: String(payload.source || 'unknown'),
-      code: String(payload.code || 'unknown'),
-      message: String(payload.message || ''),
-      context: (payload.context && typeof payload.context === 'object') ? payload.context : {},
-      timestamp: String(payload.timestamp || new Date().toISOString()),
-      id: `${now}-${Math.random().toString(36).slice(2, 8)}`,
-      read: false,
-      receivedAt: now,
-    }
-    errors.value.unshift(evt)
-    if (errors.value.length > MAX_KEEP) {
-      errors.value.length = MAX_KEEP
-    }
+const VALID_SEVERITIES = new Set<ErrorSeverity>(['info', 'warning', 'error', 'critical'])
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value && typeof value === 'object' && !Array.isArray(value))
+}
+
+function pushError(payload: unknown) {
+  if (!isRecord(payload)) return
+  const now = Date.now()
+  const rawSeverity = payload.severity
+  const severity: ErrorSeverity =
+    typeof rawSeverity === 'string' && VALID_SEVERITIES.has(rawSeverity as ErrorSeverity)
+      ? (rawSeverity as ErrorSeverity)
+      : 'error'
+  const evt: SystemError = {
+    severity,
+    source: String(payload.source || 'unknown'),
+    code: String(payload.code || 'unknown'),
+    message: String(payload.message || ''),
+    context: isRecord(payload.context) ? payload.context : {},
+    timestamp: String(payload.timestamp || new Date().toISOString()),
+    id: `${now}-${Math.random().toString(36).slice(2, 8)}`,
+    read: false,
+    receivedAt: now,
   }
+  errors.value.unshift(evt)
+  if (errors.value.length > MAX_KEEP) {
+    errors.value.length = MAX_KEEP
+  }
+}
 
   function markAllRead() {
     errors.value.forEach(e => { e.read = true })

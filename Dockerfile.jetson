@@ -124,6 +124,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libavcodec58 \
     libavformat58 \
     libswscale5 \
+    ffmpeg \
     libv4l-0 \
     v4l-utils \
     wget \
@@ -149,27 +150,42 @@ RUN ln -sf /usr/local/bin/python3.11 /usr/local/bin/python3 \
 ENV PATH="/usr/local/cuda/bin:/usr/local/bin:${PATH}"
 ENV LD_LIBRARY_PATH="/usr/local/cuda/lib64:/usr/lib/aarch64-linux-gnu/tegra:${LD_LIBRARY_PATH}"
 
-# Install PyTorch wheels from builder
+# Install PyTorch wheels from builder and pin them so project installation cannot overwrite CUDA builds
 COPY --from=builder /wheels/ /tmp/wheels/
-RUN pip3.11 install --no-cache-dir /tmp/wheels/*.whl && rm -rf /tmp/wheels
+RUN pip3.11 install --no-cache-dir /tmp/wheels/*.whl \
+    && pip3.11 freeze | grep -E '^(torch|torchvision)(==| @)' > /tmp/torch-constraints.txt \
+    && rm -rf /tmp/wheels
 
 WORKDIR /app
 
-# Copy project and install dependencies
+# Create non-root runtime user
+RUN groupadd --gid 10001 argus \
+    && useradd --uid 10001 --gid argus --create-home argus
+
+# Copy project and install dependencies without clobbering source-built CUDA PyTorch
 COPY pyproject.toml .
 COPY src/ src/
-RUN pip3.11 install --no-cache-dir -e "."
+RUN pip3.11 install --no-cache-dir -c /tmp/torch-constraints.txt -e "." \
+    && rm -f /tmp/torch-constraints.txt
 
 COPY --from=frontend /web/dist /app/web/dist
 COPY --from=streaming /usr/local/bin/go2rtc /usr/local/bin/go2rtc
-ENV ARGUS__DASHBOARD__FRONTEND_DIST_DIR=/app/web/dist
+ENV ARGUS__DASHBOARD__FRONTEND_DIST_DIR=/app/web/dist \
+    ARGUS__DASHBOARD__HOST=0.0.0.0 \
+    ARGUS__AUTH__ENABLED=true
 
-# Copy configs and data dirs
-COPY configs/ configs/
+# Copy configs and data dirs owned by non-root argus user
+COPY --chown=argus:argus configs/ configs/
 # Model weights are deployment data and must be supplied through a private mount.
-RUN mkdir -p data/baselines data/models data/exports data/db data/alerts data/logs data/recordings data/backbones data/foe_objects data/model_packages data/inference_records data/validation
+RUN mkdir -p data/baselines data/models data/exports data/db data/alerts data/logs data/recordings data/backbones data/foe_objects data/model_packages data/inference_records data/validation \
+    && chown -R argus:argus /app/data /app/configs
 
-EXPOSE 8080 1984 8554
+USER argus
+
+EXPOSE 8080
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
+    CMD python3.11 -c "import httpx; r=httpx.get('http://127.0.0.1:8080/api/system/health', timeout=3); r.raise_for_status()" || exit 1
 
 ENTRYPOINT ["python3.11", "-m", "argus"]
 CMD ["--config", "configs/default.yaml"]

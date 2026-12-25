@@ -12,7 +12,7 @@ import math
 import random
 import threading
 import time
-from collections import defaultdict
+from collections import defaultdict, deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
@@ -47,6 +47,22 @@ HANDLING_POLICIES: dict[AlertSeverity, str] = {
 # fast-path fire. "Person" intrusions still require CUSUM corroboration because
 # a transient person walk-through is expected behaviour in many zones.
 _EARLY_WARNING_IGNORED_DETECTION_CLASSES: frozenset[str] = frozenset({"person"})
+
+# Synthetic classical-CV channel payloads cannot self-corroborate early warning
+# when require_detection_or_classifier=True.
+_EARLY_WARNING_SYNTHETIC_CLASSES: frozenset[str] = frozenset({
+    "simplex_static",
+    "static_foreign",
+    "visible_water_leak",
+    "visible_plume",
+})
+
+_SEVERITY_RANK: dict[AlertSeverity, int] = {
+    AlertSeverity.INFO: 1,
+    AlertSeverity.LOW: 2,
+    AlertSeverity.MEDIUM: 3,
+    AlertSeverity.HIGH: 4,
+}
 
 
 class AlertCategory(str, Enum):
@@ -180,6 +196,8 @@ class _AnomalyTracker:
     first_seen: float = 0.0
     last_seen: float = 0.0
     max_score: float = 0.0
+    historical_peak: float = 0.0
+    recent_scores: deque[tuple[float, float]] = field(default_factory=deque)
     prev_anomaly_mask: np.ndarray | None = None
 
 
@@ -193,6 +211,7 @@ class _SpatialAlert:
     bbox: tuple[float, float, float, float] | None
     incident_key: str | None
     timestamp: float
+    severity: AlertSeverity = AlertSeverity.INFO
 
 
 _SPATIAL_DEDUP_DETECTION_TYPES: frozenset[str] = frozenset({
@@ -204,6 +223,7 @@ _SPATIAL_DEDUP_DETECTION_TYPES: frozenset[str] = frozenset({
     DetectionType.PLUME.value,
 })
 _SPATIAL_DEDUP_IOU_THRESHOLD = 0.30
+_HIGH_IOU_DEDUP_THRESHOLD = 0.80
 
 
 class AlertGrader:
@@ -227,16 +247,25 @@ class AlertGrader:
         self._config = config
         self._node_id = node_id
         self._sensor_fusion = sensor_fusion
+        # Per-grader threshold copy — never mutate shared AlertConfig.severity_thresholds
+        self._effective_thresholds: SeverityThresholds = config.severity_thresholds.model_copy()
+        self._thresholds_overridden: bool = False
         self._trackers: dict[str, _AnomalyTracker] = defaultdict(_AnomalyTracker)
-        self._last_alerts: dict[str, float] = {}  # zone_key -> last alert timestamp
-        self._last_camera_alerts: dict[str, float] = {}  # camera_id -> last alert timestamp
+        # zone/tracker key -> (last_alert_timestamp, last_emitted_severity)
+        self._last_alerts: dict[str, tuple[float, AlertSeverity] | float] = {}
+        self._last_camera_alerts: dict[str, tuple[float, AlertSeverity] | float] = {}
         self._recent_spatial_alerts: list[_SpatialAlert] = []
-        # Alert aggregation: zone_key -> (event_group_id, first_alert_time, count)
+        # Alert aggregation: group_key -> (event_group_id, first_alert_time, count)
         self._event_groups: dict[str, tuple[str, float, int]] = {}
+        # group_key -> (zone_key, tracking_type, bbox)
+        self._event_group_meta: dict[
+            str, tuple[str, str, tuple[float, float, float, float] | None]
+        ] = {}
         self._aggregation_window = getattr(config, "aggregation_window_seconds", 300.0)  # 5 min
         # Random offset avoids ID collisions across process restarts
         self._alert_counter = random.randint(1000, 9999)
         self._tracker_lock = threading.Lock()
+        self._thread_local = threading.local()
         self._eval_count = 0
         self._prune_interval = 1000  # auto-prune every N evaluations
 
@@ -247,15 +276,126 @@ class AlertGrader:
             calibrator = ConformalCalibrator()
             cal = calibrator.load(calibration_path)
             if cal:
-                self._config.severity_thresholds = SeverityThresholds(
+                clamped = self._clamp_severity_thresholds(
                     info=cal.info_threshold,
                     low=cal.low_threshold,
                     medium=cal.medium_threshold,
                     high=cal.high_threshold,
                 )
-                logger.info("grader.using_calibrated_thresholds", thresholds=str(cal))
+                if clamped is not None:
+                    self._effective_thresholds = clamped
+                    self._thresholds_overridden = True
+                    logger.info(
+                        "grader.using_calibrated_thresholds",
+                        thresholds=str(cal),
+                        effective=clamped.model_dump(),
+                    )
+                else:
+                    logger.warning(
+                        "grader.invalid_calibrated_thresholds",
+                        path=str(calibration_path),
+                        thresholds=str(cal),
+                    )
             else:
                 logger.warning("grader.calibration_not_found", path=str(calibration_path))
+
+    @staticmethod
+    def _clamp_severity_thresholds(
+        *,
+        info: float,
+        low: float,
+        medium: float,
+        high: float,
+        low_bound: float = 0.1,
+        high_bound: float = 0.99,
+        min_gap: float = 1e-4,
+    ) -> SeverityThresholds | None:
+        """Clamp calibrated thresholds into valid SeverityThresholds bounds.
+
+        Preserves strict ordering ``info < low < medium < high`` within
+        ``[low_bound, high_bound]`` without raising Pydantic ValidationError.
+        Returns None if any input is non-finite.
+        """
+        raw = [info, low, medium, high]
+        try:
+            vals = [float(v) for v in raw]
+        except (TypeError, ValueError):
+            return None
+        if not all(math.isfinite(v) for v in vals):
+            return None
+
+        vals = [min(max(v, low_bound), high_bound) for v in vals]
+        for idx in range(1, len(vals)):
+            if vals[idx] <= vals[idx - 1]:
+                vals[idx] = vals[idx - 1] + min_gap
+        if vals[-1] > high_bound:
+            vals[-1] = high_bound
+            for idx in range(len(vals) - 2, -1, -1):
+                if vals[idx] >= vals[idx + 1]:
+                    vals[idx] = vals[idx + 1] - min_gap
+
+        return SeverityThresholds(
+            info=vals[0],
+            low=vals[1],
+            medium=vals[2],
+            high=vals[3],
+        )
+
+    @property
+    def effective_thresholds(self) -> SeverityThresholds:
+        """Return this grader's active severity thresholds without mutating config."""
+        if self._thresholds_overridden:
+            return self._effective_thresholds
+        cfg_thresholds = self._config.severity_thresholds
+        if cfg_thresholds != self._effective_thresholds:
+            self._effective_thresholds = cfg_thresholds.model_copy()
+        return self._effective_thresholds
+
+    def update_thresholds(self, thresholds: SeverityThresholds | None = None) -> None:
+        """Update this grader's effective thresholds without mutating shared config.
+
+        Passing ``None`` clears any per-grader override and re-syncs from
+        ``self._config.severity_thresholds``.
+        """
+        with self._tracker_lock:
+            if thresholds is None:
+                self._effective_thresholds = self._config.severity_thresholds.model_copy()
+                self._thresholds_overridden = False
+            else:
+                self._effective_thresholds = thresholds.model_copy()
+                self._thresholds_overridden = True
+
+    @staticmethod
+    def _severity_rank(severity: AlertSeverity | str | None) -> int:
+        if severity is None:
+            return 0
+        if isinstance(severity, AlertSeverity):
+            return _SEVERITY_RANK.get(severity, 0)
+        try:
+            return _SEVERITY_RANK.get(AlertSeverity(str(severity).lower()), 0)
+        except ValueError:
+            return 0
+
+    @classmethod
+    def _is_escalation(
+        cls,
+        current_severity: AlertSeverity | None,
+        last_severity: AlertSeverity | None,
+    ) -> bool:
+        """Return True iff current_severity strictly exceeds last_severity."""
+        if current_severity is None or last_severity is None:
+            return False
+        return cls._severity_rank(current_severity) > cls._severity_rank(last_severity)
+
+    @staticmethod
+    def _unpack_alert_record(
+        record: tuple[float, AlertSeverity] | float | None,
+    ) -> tuple[float, AlertSeverity | None] | None:
+        if record is None:
+            return None
+        if isinstance(record, tuple):
+            return (float(record[0]), record[1])
+        return (float(record), None)
 
     @staticmethod
     def _normalize_incident_key(incident_key: str | None) -> str | None:
@@ -350,6 +490,507 @@ class AlertGrader:
             return f"{suppression_key}:incident:{normalized_incident}"
         return suppression_key
 
+    def _evaluate_internal(
+        self,
+        camera_id: str,
+        zone_id: str,
+        zone_priority: ZonePriority,
+        anomaly_score: float,
+        frame_number: int,
+        frame: np.ndarray | None = None,
+        anomaly_map: np.ndarray | None = None,
+        detection_type: str = "anomaly",
+        detected_objects: list[dict] | None = None,
+        classification_label: str | None = None,
+        classification_confidence: float | None = None,
+        continuity_map: np.ndarray | None = None,
+        *,
+        incident_key: str | None = None,
+    ) -> tuple[Alert | None, str | None, float, AlertSeverity | None, float, float]:
+        """Single locked evaluation path shared by evaluate() and evaluate_with_evidence().
+
+        Returns ``(alert, suppression_reason, adjusted_score, severity,
+        zone_multiplier, fusion_multiplier)``.
+        """
+        detection_type = getattr(detection_type, "value", str(detection_type))
+        incident_key = self._normalize_incident_key(incident_key)
+        now = time.monotonic()
+        zone_key = f"{camera_id}:{zone_id}"
+        tracker_key = self._tracker_key(zone_key, detection_type, incident_key)
+
+        # Defense-in-depth: reject NaN/Inf scores
+        if not math.isfinite(anomaly_score):
+            logger.error(
+                "grader.invalid_score",
+                zone=zone_key,
+                raw_score=str(anomaly_score),
+                msg="NaN/Inf score rejected",
+            )
+            return None, "invalid_score", 0.0, None, 1.0, 1.0
+
+        # Step 1: Apply zone priority multiplier
+        multiplier = self._config.zone_multipliers.get(zone_priority.value, 1.0)
+        adjusted_score = anomaly_score * multiplier
+
+        # Step 1b: External sensor fusion — bias severity via (camera, zone) signal
+        fusion_multiplier = 1.0
+        if self._sensor_fusion is not None:
+            fusion_multiplier = self._sensor_fusion.get_multiplier(camera_id, zone_id)
+            if fusion_multiplier != 1.0:
+                adjusted_score *= fusion_multiplier
+                logger.debug(
+                    "grader.fusion_applied",
+                    zone=zone_key,
+                    fusion_multiplier=round(fusion_multiplier, 3),
+                    adjusted_score=round(adjusted_score, 3),
+                )
+
+        adjusted_score = max(0.0, min(adjusted_score, 1.0))
+
+        # Step 2: Determine severity (None if below info threshold)
+        severity = self._score_to_severity(adjusted_score)
+
+        # F1: Single-frame early-warning eligibility (pure check)
+        ew_cfg = getattr(self._config, "early_warning", None)
+        ew_eligible = (
+            ew_cfg is not None
+            and ew_cfg.enabled
+            and severity is not None
+            and adjusted_score >= ew_cfg.score_threshold
+            and self._early_warning_corroborated(
+                ew_cfg, detection_type, detected_objects,
+                classification_label, classification_confidence,
+            )
+        )
+
+        should_prune = False
+        alert: Alert | None = None
+        suppression_reason: str | None = None
+        emitted_severity = severity
+        fired_early_warning = False
+
+        with self._tracker_lock:
+            self._eval_count += 1
+            should_prune = self._eval_count % self._prune_interval == 0
+
+            # F1 fast path: check suppression and emit under the same lock.
+            # If suppressed by cooldown, DO NOT fall through into CUSUM so a
+            # suppressed spike can never pollute tracker.evidence / max_score.
+            if ew_eligible and severity is not None:
+                ew_suppression = self._suppression_reason(
+                    camera_id=camera_id,
+                    zone_key=zone_key,
+                    detection_type=detection_type,
+                    detected_objects=detected_objects,
+                    now=now,
+                    incident_key=incident_key,
+                    severity=severity,
+                    anomaly_map=anomaly_map,
+                )
+                if ew_suppression is not None:
+                    self._clear_suppressed_tracker_peak(
+                        tracker_key, adjusted_score, incident_key,
+                    )
+                    logger.debug(
+                        "grader.early_warning_suppressed",
+                        zone=zone_key,
+                        camera=camera_id,
+                        score=round(adjusted_score, 3),
+                        reason=ew_suppression,
+                    )
+                    suppression_reason = ew_suppression
+                else:
+                    alert = self._emit_alert_locked(
+                        camera_id=camera_id,
+                        zone_id=zone_id,
+                        zone_key=zone_key,
+                        tracker_key=tracker_key,
+                        final_severity=severity,
+                        score=adjusted_score,
+                        frame_number=frame_number,
+                        frame=frame,
+                        anomaly_map=anomaly_map,
+                        detection_type=detection_type,
+                        detected_objects=detected_objects,
+                        classification_label=classification_label,
+                        classification_confidence=classification_confidence,
+                        now=now,
+                        incident_key=incident_key,
+                        triggered_by_early_warning=True,
+                    )
+                    fired_early_warning = True
+            elif severity is None:
+                # Sub-threshold frame: pure decay, clean up if negligible
+                lam = self._config.temporal.evidence_lambda
+                tracker = self._trackers.get(tracker_key)
+                if tracker is not None:
+                    tracker.evidence *= lam
+                    if tracker.evidence < 0.01:
+                        if incident_key is None:
+                            self._trackers[tracker_key] = _AnomalyTracker()
+                        else:
+                            self._trackers.pop(tracker_key, None)
+                    evidence_val = tracker.evidence
+                else:
+                    evidence_val = 0.0
+                logger.debug(
+                    "grader.below_threshold",
+                    zone=zone_key,
+                    score=round(adjusted_score, 3),
+                    evidence=round(evidence_val, 3),
+                )
+                suppression_reason = "score_below_threshold"
+            else:
+                # Check active cooldown BEFORE CUSUM accumulation so frames
+                # suppressed at the same/lower severity never pollute
+                # tracker.evidence or plant stale peak scores. Real severity
+                # escalations bypass this check and accumulate/fire normally.
+                pre_suppression = self._suppression_reason(
+                    camera_id=camera_id,
+                    zone_key=zone_key,
+                    detection_type=detection_type,
+                    detected_objects=detected_objects,
+                    now=now,
+                    incident_key=incident_key,
+                    severity=severity,
+                    anomaly_map=anomaly_map,
+                )
+                if pre_suppression is not None:
+                    self._clear_suppressed_tracker_peak(
+                        tracker_key, adjusted_score, incident_key,
+                    )
+                    logger.debug(
+                        "grader.suppressed",
+                        zone=zone_key,
+                        camera=camera_id,
+                        score=round(adjusted_score, 3),
+                        reason=pre_suppression,
+                    )
+                    suppression_reason = pre_suppression
+                else:
+                    # Step 3: CUSUM temporal evidence accumulation
+                    tracker = self._trackers[tracker_key]
+                    max_gap = self._config.temporal.max_gap_seconds
+                    lam = self._config.temporal.evidence_lambda
+                    gap = now - tracker.last_seen if tracker.last_seen != 0.0 else 0.0
+
+                    # Initialize first_seen on the first above-threshold frame,
+                    # or reset completely after a gap timeout.
+                    if tracker.evidence == 0.0 and tracker.last_seen == 0.0:
+                        tracker.first_seen = now
+                        tracker.last_seen = now
+                        tracker.max_score = adjusted_score
+                        tracker.recent_scores.clear()
+                    elif gap > max_gap:
+                        tracker.evidence = 0.0
+                        tracker.first_seen = now
+                        tracker.last_seen = now
+                        tracker.max_score = adjusted_score
+                        tracker.recent_scores.clear()
+                    else:
+                        if tracker.first_seen == 0.0 and tracker.last_seen == 0.0:
+                            tracker.first_seen = now
+                        if (
+                            not tracker.recent_scores
+                            and tracker.max_score > 0.0
+                            and tracker.last_seen != 0.0
+                            and (now - tracker.last_seen) <= max_gap
+                        ):
+                            tracker.recent_scores.append(
+                                (tracker.last_seen, tracker.max_score),
+                            )
+
+                    tracker.last_seen = now
+
+                    # Step 3b: Spatial continuity check
+                    temporal_cfg = self._config.temporal
+                    legacy_overlap = temporal_cfg.min_spatial_overlap
+                    if getattr(temporal_cfg, "spatial_continuity_enabled", True):
+                        sc_threshold = float(
+                            getattr(
+                                temporal_cfg,
+                                "spatial_continuity_iou_threshold",
+                                legacy_overlap,
+                            )
+                        )
+                        sc_mode = getattr(temporal_cfg, "spatial_continuity_mode", "reset")
+                    else:
+                        sc_threshold = legacy_overlap
+                        sc_mode = "decay"
+
+                    spatial_mismatched = False
+                    explicit_continuity = continuity_map is not None
+                    spatial_map = continuity_map if explicit_continuity else anomaly_map
+                    if sc_threshold > 0 and spatial_map is not None:
+                        if explicit_continuity:
+                            curr_mask = (spatial_map > 0.0).astype(np.uint8)
+                        else:
+                            effective_scale = max(multiplier * fusion_multiplier, 1e-6)
+                            mask_thresh = max(
+                                1e-6,
+                                min(0.5, self.effective_thresholds.info / effective_scale),
+                            )
+                            curr_mask = (spatial_map >= mask_thresh).astype(np.uint8)
+                        if tracker.prev_anomaly_mask is not None:
+                            prev_mask = tracker.prev_anomaly_mask
+                            if curr_mask.shape != prev_mask.shape:
+                                import cv2
+                                prev_mask = cv2.resize(
+                                    prev_mask, (curr_mask.shape[1], curr_mask.shape[0]),
+                                    interpolation=cv2.INTER_NEAREST,
+                                )
+                                tracker.prev_anomaly_mask = prev_mask
+                                logger.debug(
+                                    "grader.spatial_resize",
+                                    zone=zone_key,
+                                    prev_shape=tracker.prev_anomaly_mask.shape,
+                                    curr_shape=curr_mask.shape,
+                                )
+                            intersection = np.count_nonzero(curr_mask & prev_mask)
+                            union = np.count_nonzero(curr_mask | prev_mask)
+                            if union > 0:
+                                iou = intersection / union
+                                if iou < sc_threshold:
+                                    spatial_mismatched = True
+                                    logger.debug(
+                                        "grader.spatial_mismatch",
+                                        zone=zone_key,
+                                        iou=round(iou, 3),
+                                        threshold=sc_threshold,
+                                        mode=sc_mode,
+                                    )
+                                    if sc_mode == "reset":
+                                        tracker.evidence = 0.0
+                                        tracker.first_seen = now
+                                        tracker.recent_scores.clear()
+                                        tracker.max_score = adjusted_score
+                                        try:
+                                            METRICS.spatial_continuity_resets.labels(
+                                                camera_id=camera_id,
+                                            ).inc()
+                                        except Exception:
+                                            logger.debug(
+                                                "grader.spatial_reset_metric_failed",
+                                                exc_info=True,
+                                            )
+                                    else:
+                                        tracker.evidence *= 0.5
+                                        tracker.recent_scores.clear()
+                                        tracker.max_score = adjusted_score
+                        tracker.prev_anomaly_mask = curr_mask
+
+                    # Update bounded sliding-window peak score (within max_gap_seconds)
+                    # so ancient spikes cannot resurface as HIGH severity later.
+                    while (
+                        tracker.recent_scores
+                        and (now - tracker.recent_scores[0][0]) > max_gap
+                    ):
+                        tracker.recent_scores.popleft()
+                    while (
+                        tracker.recent_scores
+                        and tracker.recent_scores[-1][1] <= adjusted_score
+                    ):
+                        tracker.recent_scores.pop()
+                    tracker.recent_scores.append((now, adjusted_score))
+                    tracker.max_score = tracker.recent_scores[0][1]
+                    tracker.historical_peak = max(
+                        tracker.historical_peak, adjusted_score,
+                    )
+
+                    # Exponential evidence accumulation
+                    tracker.evidence = lam * tracker.evidence + adjusted_score
+
+                    if tracker.evidence < self._config.temporal.evidence_threshold:
+                        logger.debug(
+                            "grader.accumulating_evidence",
+                            zone=zone_key,
+                            evidence=round(tracker.evidence, 3),
+                            threshold=self._config.temporal.evidence_threshold,
+                        )
+                        suppression_reason = (
+                            "spatial_mismatch"
+                            if spatial_mismatched
+                            else "duration_too_short"
+                        )
+                    else:
+                        final_severity = (
+                            self._score_to_severity(tracker.max_score) or severity
+                        )
+                        post_suppression = self._suppression_reason(
+                            camera_id=camera_id,
+                            zone_key=zone_key,
+                            detection_type=detection_type,
+                            detected_objects=detected_objects,
+                            now=now,
+                            incident_key=incident_key,
+                            severity=final_severity,
+                            anomaly_map=anomaly_map,
+                        )
+                        if post_suppression is not None:
+                            self._clear_suppressed_tracker_peak(
+                                tracker_key, adjusted_score, incident_key,
+                            )
+                            logger.debug(
+                                "grader.suppressed",
+                                zone=zone_key,
+                                camera=camera_id,
+                                score=round(adjusted_score, 3),
+                                reason=post_suppression,
+                            )
+                            suppression_reason = post_suppression
+                        else:
+                            emitted_severity = final_severity
+                            alert = self._emit_alert_locked(
+                                camera_id=camera_id,
+                                zone_id=zone_id,
+                                zone_key=zone_key,
+                                tracker_key=tracker_key,
+                                final_severity=final_severity,
+                                score=tracker.max_score,
+                                frame_number=frame_number,
+                                frame=frame,
+                                anomaly_map=anomaly_map,
+                                detection_type=detection_type,
+                                detected_objects=detected_objects,
+                                classification_label=None,
+                                classification_confidence=None,
+                                now=now,
+                                incident_key=incident_key,
+                                triggered_by_early_warning=False,
+                            )
+
+        if should_prune:
+            self.prune_stale_trackers()
+
+        # Data contract validation at grader→dispatcher boundary (advisory only)
+        if alert is not None:
+            try:
+                validate_alert(alert)
+            except Exception:
+                logger.debug("grader.contract_validation_failed", exc_info=True)
+            if fired_early_warning:
+                logger.info(
+                    "grader.early_warning_fired",
+                    zone=zone_key,
+                    camera=camera_id,
+                    score=round(adjusted_score, 3),
+                    severity=alert.severity.value,
+                    detection_type=detection_type,
+                    classification_label=classification_label,
+                )
+
+        return (
+            alert,
+            suppression_reason,
+            adjusted_score,
+            emitted_severity,
+            multiplier,
+            fusion_multiplier,
+        )
+
+    def _clear_suppressed_tracker_peak(
+        self,
+        tracker_key: str,
+        adjusted_score: float,
+        incident_key: str | None,
+    ) -> None:
+        """Prevent suppressed spikes from leaving stale peaks in tracker state."""
+        existing = self._trackers.get(tracker_key)
+        if existing is None:
+            return
+        if incident_key is not None:
+            self._trackers.pop(tracker_key, None)
+            return
+        existing.evidence = 0.0
+        existing.recent_scores.clear()
+        existing.max_score = adjusted_score
+
+    def _emit_alert_locked(
+        self,
+        *,
+        camera_id: str,
+        zone_id: str,
+        zone_key: str,
+        tracker_key: str,
+        final_severity: AlertSeverity,
+        score: float,
+        frame_number: int,
+        frame: np.ndarray | None,
+        anomaly_map: np.ndarray | None,
+        detection_type: str,
+        detected_objects: list[dict] | None,
+        classification_label: str | None,
+        classification_confidence: float | None,
+        now: float,
+        incident_key: str | None,
+        triggered_by_early_warning: bool,
+    ) -> Alert:
+        """Record suppression state, assign event group, reset tracker, and build Alert.
+
+        Caller MUST hold ``self._tracker_lock``.
+        """
+        self._alert_counter += 1
+        seq = self._alert_counter
+        self._last_alerts[tracker_key] = (now, final_severity)
+        self._last_camera_alerts[
+            self._camera_suppression_key(
+                camera_id,
+                zone_key,
+                detection_type,
+                incident_key,
+            )
+        ] = (now, final_severity)
+        self._record_spatial_alert(
+            camera_id=camera_id,
+            zone_key=zone_key,
+            detection_type=detection_type,
+            detected_objects=detected_objects,
+            now=now,
+            incident_key=incident_key,
+            severity=final_severity,
+            anomaly_map=anomaly_map,
+        )
+
+        # Reset tracker after emitting alert
+        if incident_key is None:
+            self._trackers[tracker_key] = _AnomalyTracker()
+        else:
+            self._trackers.pop(tracker_key, None)
+
+        ts = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S%f")
+        rnd = random.randint(0, 0xFFFF)
+        alert_id = f"ALT-{self._node_id}-{ts}-{seq:04d}-{rnd:04x}"
+
+        bbox = self._incident_bbox(detection_type, detected_objects, anomaly_map)
+        event_group_id, event_group_count = self._assign_event_group(
+            zone_key,
+            alert_id,
+            now,
+            detection_type=detection_type,
+            incident_key=incident_key,
+            bbox=bbox,
+        )
+
+        return Alert(
+            alert_id=alert_id,
+            camera_id=camera_id,
+            zone_id=zone_id,
+            severity=final_severity,
+            anomaly_score=score,
+            timestamp=time.time(),
+            frame_number=frame_number,
+            snapshot=frame,
+            heatmap=anomaly_map,
+            detection_type=detection_type,
+            detected_objects=detected_objects or [],
+            classification_label=classification_label,
+            classification_confidence=classification_confidence,
+            handling_policy=HANDLING_POLICIES.get(final_severity, "quick"),
+            event_group_id=event_group_id,
+            event_group_count=event_group_count,
+            triggered_by_early_warning=triggered_by_early_warning,
+        )
+
     def evaluate(
         self,
         camera_id: str,
@@ -371,299 +1012,35 @@ class AlertGrader:
 
         Returns an Alert if the anomaly passes all filters, None otherwise.
         """
-        detection_type = getattr(detection_type, "value", str(detection_type))
-        incident_key = self._normalize_incident_key(incident_key)
-        now = time.monotonic()
-        zone_key = f"{camera_id}:{zone_id}"
-        tracker_key = self._tracker_key(zone_key, detection_type, incident_key)
-
-        # Auto-prune stale trackers periodically to prevent memory growth
-        self._eval_count += 1
-        if self._eval_count % self._prune_interval == 0:
-            self.prune_stale_trackers()
-
-        # Defense-in-depth: reject NaN/Inf scores
-        if not math.isfinite(anomaly_score):
-            logger.error(
-                "grader.invalid_score",
-                zone=zone_key,
-                raw_score=str(anomaly_score),
-                msg="NaN/Inf score rejected",
-            )
-            return None
-
-        # Step 1: Apply zone priority multiplier
-        multiplier = self._config.zone_multipliers.get(zone_priority.value, 1.0)
-        adjusted_score = anomaly_score * multiplier
-
-        # Step 1b: External sensor fusion — bias severity via (camera, zone) signal
-        if self._sensor_fusion is not None:
-            fusion_multiplier = self._sensor_fusion.get_multiplier(camera_id, zone_id)
-            if fusion_multiplier != 1.0:
-                adjusted_score *= fusion_multiplier
-                logger.debug(
-                    "grader.fusion_applied",
-                    zone=zone_key,
-                    fusion_multiplier=round(fusion_multiplier, 3),
-                    adjusted_score=round(adjusted_score, 3),
-                )
-
-        adjusted_score = max(0.0, min(adjusted_score, 1.0))
-
-        # Step 2: Determine severity (None if below info threshold)
-        severity = self._score_to_severity(adjusted_score)
-
-        # F1: Single-frame early-warning fast path.  When anomaly + detection (or
-        # classifier) both fire strongly on one frame, bypass CUSUM evidence
-        # accumulation but still respect suppression windows so we don't storm.
-        ew_cfg = getattr(self._config, "early_warning", None)
-        if (
-            ew_cfg is not None
-            and ew_cfg.enabled
-            and severity is not None
-            and adjusted_score >= ew_cfg.score_threshold
-            and self._early_warning_corroborated(
-                ew_cfg, detection_type, detected_objects,
-                classification_label, classification_confidence,
-            )
-        ):
-            ew_alert = self._fire_early_warning(
-                camera_id=camera_id,
-                zone_id=zone_id,
-                zone_key=zone_key,
-                adjusted_score=adjusted_score,
-                severity=severity,
-                frame_number=frame_number,
-                frame=frame,
-                anomaly_map=anomaly_map,
-                detection_type=detection_type,
-                detected_objects=detected_objects,
-                classification_label=classification_label,
-                classification_confidence=classification_confidence,
-                now=now,
-                incident_key=incident_key,
-            )
-            if ew_alert is not None:
-                return ew_alert
-
-        # Step 3: CUSUM temporal evidence accumulation (thread-safe)
-        with self._tracker_lock:
-            tracker = self._trackers[tracker_key]
-            gap = now - tracker.last_seen if tracker.last_seen > 0 else 0
-            lam = self._config.temporal.evidence_lambda
-
-            # Sub-threshold frame: pure decay, clean up if negligible
-            if severity is None:
-                tracker.evidence *= lam
-                if tracker.evidence < 0.01:
-                    if incident_key is None:
-                        self._trackers[tracker_key] = _AnomalyTracker()
-                    else:
-                        # Localized identities are high-cardinality. A
-                        # sub-threshold observation must not leave a permanent
-                        # empty entry whose ``last_seen`` can never age out.
-                        self._trackers.pop(tracker_key, None)
-                logger.debug(
-                    "grader.below_threshold",
-                    zone=zone_key,
-                    score=round(adjusted_score, 3),
-                    evidence=round(tracker.evidence, 3),
-                )
-                return None
-
-            # Gap timeout: reset evidence entirely
-            if gap > self._config.temporal.max_gap_seconds:
-                tracker.evidence = 0.0
-                tracker.first_seen = now
-                tracker.last_seen = now
-                tracker.max_score = adjusted_score
-
-            tracker.last_seen = now
-
-            # Step 3b: Spatial continuity check — anomaly region must overlap with
-            # the previous frame's anomaly region to filter transient noise.
-            #
-            # F3: `spatial_continuity_enabled` + `spatial_continuity_iou_threshold`
-            # give operators explicit control over the IoU gate (default 0.7, was
-            # effectively 0.3 via min_spatial_overlap). `spatial_continuity_mode`
-            # chooses between fully resetting evidence on mismatch ("reset", new
-            # stricter default) and the legacy 50% decay ("decay"). We fall back
-            # on the legacy `min_spatial_overlap` when the new-style gate is
-            # explicitly disabled, so existing configs keep behaving the same.
-            temporal_cfg = self._config.temporal
-            legacy_overlap = temporal_cfg.min_spatial_overlap
-            if getattr(temporal_cfg, "spatial_continuity_enabled", True):
-                sc_threshold = float(
-                    getattr(
-                        temporal_cfg,
-                        "spatial_continuity_iou_threshold",
-                        legacy_overlap,
-                    )
-                )
-                sc_mode = getattr(temporal_cfg, "spatial_continuity_mode", "reset")
-            else:
-                sc_threshold = legacy_overlap
-                sc_mode = "decay"  # preserve historical 50% decay when new gate is off
-
-            explicit_continuity = continuity_map is not None
-            spatial_map = continuity_map if explicit_continuity else anomaly_map
-            if sc_threshold > 0 and spatial_map is not None:
-                curr_mask = (
-                    spatial_map > (0.0 if explicit_continuity else 0.5)
-                ).astype(np.uint8)
-                if tracker.prev_anomaly_mask is not None:
-                    prev_mask = tracker.prev_anomaly_mask
-                    # Resize to match if anomaly map dimensions changed (e.g. tiling mode switch)
-                    if curr_mask.shape != prev_mask.shape:
-                        import cv2
-                        prev_mask = cv2.resize(
-                            prev_mask, (curr_mask.shape[1], curr_mask.shape[0]),
-                            interpolation=cv2.INTER_NEAREST,
-                        )
-                        # Update tracker to avoid repeated resize on subsequent frames
-                        tracker.prev_anomaly_mask = prev_mask
-                        logger.debug(
-                            "grader.spatial_resize",
-                            zone=zone_key,
-                            prev_shape=tracker.prev_anomaly_mask.shape,
-                            curr_shape=curr_mask.shape,
-                        )
-                    intersection = np.count_nonzero(curr_mask & prev_mask)
-                    union = np.count_nonzero(curr_mask | prev_mask)
-                    iou = intersection / union if union > 0 else 0.0
-                    if iou < sc_threshold:
-                        logger.debug(
-                            "grader.spatial_mismatch",
-                            zone=zone_key,
-                            iou=round(iou, 3),
-                            threshold=sc_threshold,
-                            mode=sc_mode,
-                        )
-                        if sc_mode == "reset":
-                            # F3: hard reset — local-motion false positives that
-                            # keep scoring high but on shifting pixels no longer
-                            # accumulate evidence.
-                            tracker.evidence = 0.0
-                            tracker.first_seen = now
-                            tracker.max_score = adjusted_score
-                            try:
-                                METRICS.spatial_continuity_resets.labels(
-                                    camera_id=camera_id,
-                                ).inc()
-                            except Exception:
-                                # Metrics must never break the grader.
-                                logger.debug(
-                                    "grader.spatial_reset_metric_failed",
-                                    exc_info=True,
-                                )
-                        else:
-                            # Legacy 50% decay to tolerate camera vibration.
-                            tracker.evidence *= 0.5
-                            tracker.max_score = adjusted_score
-                # Keep only the most recent mask — bounded memory per tracker.
-                tracker.prev_anomaly_mask = curr_mask
-
-            # Exponential evidence accumulation
-            tracker.evidence = lam * tracker.evidence + adjusted_score
-            tracker.max_score = max(tracker.max_score, adjusted_score)
-
-            if tracker.evidence < self._config.temporal.evidence_threshold:
-                logger.debug(
-                    "grader.accumulating_evidence",
-                    zone=zone_key,
-                    evidence=round(tracker.evidence, 3),
-                    threshold=self._config.temporal.evidence_threshold,
-                )
-                return None
-
-            # Step 4: Check suppression windows. Localized hazards are
-            # deduplicated by zone, detection type, and incident position; an
-            # independent hazard in another zone or channel must still alert.
-            suppression_reason = self._suppression_reason(
-                camera_id=camera_id,
-                zone_key=zone_key,
-                detection_type=detection_type,
-                detected_objects=detected_objects,
-                now=now,
-                incident_key=incident_key,
-            )
-            if suppression_reason is not None:
-                logger.debug(
-                    "grader.suppressed",
-                    zone=zone_key,
-                    camera=camera_id,
-                    score=round(adjusted_score, 3),
-                    reason=suppression_reason,
-                )
-                return None
-
-            # Step 5: Emit alert
-            self._alert_counter += 1
-            seq = self._alert_counter
-            self._last_alerts[tracker_key] = now
-            self._last_camera_alerts[
-                self._camera_suppression_key(
-                    camera_id,
-                    zone_key,
-                    detection_type,
-                    incident_key,
-                )
-            ] = now
-            self._record_spatial_alert(
-                camera_id=camera_id,
-                zone_key=zone_key,
-                detection_type=detection_type,
-                detected_objects=detected_objects,
-                now=now,
-                incident_key=incident_key,
-            )
-
-            # Use the max score seen during the confirmation window for severity
-            final_severity = self._score_to_severity(tracker.max_score) or severity
-
-            # Timestamp-based ID with random suffix for collision resistance
-            ts = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S%f")
-            rnd = random.randint(0, 0xFFFF)
-            alert_id = f"ALT-{self._node_id}-{ts}-{seq:04d}-{rnd:04x}"
-
-            # Alert aggregation: assign event_group_id
-            event_group_id, event_group_count = self._assign_event_group(
-                zone_key, alert_id, now,
-            )
-
-            alert = Alert(
-                alert_id=alert_id,
-                camera_id=camera_id,
-                zone_id=zone_id,
-                severity=final_severity,
-                anomaly_score=tracker.max_score,
-                timestamp=time.time(),
-                frame_number=frame_number,
-                snapshot=frame,
-                heatmap=anomaly_map,
-                detection_type=detection_type,
-                detected_objects=detected_objects or [],
-                handling_policy=HANDLING_POLICIES.get(final_severity, "quick"),
-                event_group_id=event_group_id,
-                event_group_count=event_group_count,
-            )
-
-            # Reset tracker after emitting alert
-            if incident_key is None:
-                self._trackers[tracker_key] = _AnomalyTracker()
-            else:
-                # Incident identities can be high-cardinality (for example,
-                # projectile track IDs), so do not retain an empty tracker for
-                # every completed incident.
-                self._trackers.pop(tracker_key, None)
-
-        # Data contract validation at grader→dispatcher boundary (advisory only)
-        if alert is not None:
-            try:
-                validate_alert(alert)
-            except Exception:
-                logger.debug("grader.contract_validation_failed", exc_info=True)
-
+        (
+            alert,
+            suppression_reason,
+            adjusted_score,
+            severity,
+            multiplier,
+            fusion_multiplier,
+        ) = self._evaluate_internal(
+            camera_id=camera_id,
+            zone_id=zone_id,
+            zone_priority=zone_priority,
+            anomaly_score=anomaly_score,
+            frame_number=frame_number,
+            frame=frame,
+            anomaly_map=anomaly_map,
+            detection_type=detection_type,
+            detected_objects=detected_objects,
+            classification_label=classification_label,
+            classification_confidence=classification_confidence,
+            continuity_map=continuity_map,
+            incident_key=incident_key,
+        )
+        self._thread_local.last_eval = (
+            suppression_reason,
+            adjusted_score,
+            severity,
+            multiplier,
+            fusion_multiplier,
+        )
         return alert
 
     def evaluate_with_evidence(
@@ -687,12 +1064,10 @@ class AlertGrader:
 
         ``evaluate()`` remains the compatibility API. This method calls it
         exactly once, then attaches evidence to any emitted Alert and returns
-        a suppression reason for non-alert candidates.
+        the exact suppression reason captured atomically under ``_tracker_lock``.
         """
         detection_type_value = getattr(detection_type, "value", str(detection_type))
         incident_key = self._normalize_incident_key(incident_key)
-        zone_key = f"{camera_id}:{zone_id}"
-        now_before = time.monotonic()
 
         if not math.isfinite(anomaly_score):
             evidence = DetectionEvidence(
@@ -713,23 +1088,7 @@ class AlertGrader:
                 suppression_reason="invalid_score",
             )
 
-        multiplier = self._config.zone_multipliers.get(zone_priority.value, 1.0)
-        adjusted_score = anomaly_score * multiplier
-        fusion_multiplier = 1.0
-        if self._sensor_fusion is not None:
-            fusion_multiplier = self._sensor_fusion.get_multiplier(camera_id, zone_id)
-            adjusted_score *= fusion_multiplier
-        adjusted_score = max(0.0, min(adjusted_score, 1.0))
-        severity = self._score_to_severity(adjusted_score)
-        suppression_before = self._suppression_reason(
-            camera_id=camera_id,
-            zone_key=zone_key,
-            detection_type=detection_type_value,
-            detected_objects=detected_objects,
-            now=now_before,
-            incident_key=incident_key,
-        )
-
+        self._thread_local.last_eval = None
         alert = self.evaluate(
             camera_id=camera_id,
             zone_id=zone_id,
@@ -745,6 +1104,25 @@ class AlertGrader:
             classification_confidence=classification_confidence,
             incident_key=incident_key,
         )
+        eval_ctx = getattr(self._thread_local, "last_eval", None)
+        if eval_ctx is not None:
+            reason, adjusted_score, severity, multiplier, fusion_multiplier = eval_ctx
+        else:
+            # Fallback only when evaluate() was replaced by an external test double.
+            multiplier = self._config.zone_multipliers.get(zone_priority.value, 1.0)
+            adjusted_score = anomaly_score * multiplier
+            fusion_multiplier = 1.0
+            if self._sensor_fusion is not None:
+                fusion_multiplier = self._sensor_fusion.get_multiplier(camera_id, zone_id)
+                adjusted_score *= fusion_multiplier
+            adjusted_score = max(0.0, min(adjusted_score, 1.0))
+            severity = self._score_to_severity(adjusted_score)
+            if alert is not None:
+                reason = None
+            elif severity is None:
+                reason = "score_below_threshold"
+            else:
+                reason = "duration_too_short"
 
         evidence_features: dict = {
             "zone_priority": zone_priority.value,
@@ -788,12 +1166,10 @@ class AlertGrader:
                 alert=alert,
             )
 
-        if severity is None:
-            reason = "score_below_threshold"
-        elif suppression_before is not None:
-            reason = suppression_before
-        else:
-            reason = "duration_too_short"
+        if reason is None:
+            reason = (
+                "score_below_threshold" if severity is None else "duration_too_short"
+            )
 
         evidence = DetectionEvidence(
             detection_type=detection_type_value,
@@ -816,7 +1192,55 @@ class AlertGrader:
         )
 
     @staticmethod
+    def _is_synthetic_detection_object(obj: object) -> bool:
+        """Return True if a detection payload represents a channel's own synthetic object."""
+        if not isinstance(obj, dict):
+            return False
+        source = str(obj.get("corroborator_source") or "").strip().lower()
+        if source == "synthetic":
+            return True
+        class_name = str(obj.get("class_name") or "").strip().lower()
+        if class_name in _EARLY_WARNING_SYNTHETIC_CLASSES:
+            return True
+        if "class_id" in obj and obj["class_id"] is not None:
+            class_id = obj["class_id"]
+            if not isinstance(class_id, int) or isinstance(class_id, bool) or class_id < 0:
+                return True
+        return False
+
+    @classmethod
+    def _is_valid_early_warning_object(cls, obj: object) -> bool:
+        """Return True iff obj provides independent corroboration for F1 early warning."""
+        if not isinstance(obj, dict):
+            return False
+        class_name = str(obj.get("class_name") or "").strip().lower()
+        if not class_name or class_name in _EARLY_WARNING_IGNORED_DETECTION_CLASSES:
+            return False
+        source = str(obj.get("corroborator_source") or "").strip().lower()
+        if class_name == "fast_projectile":
+            if source == "yolo":
+                return True
+            points = obj.get("trajectory_points")
+            if isinstance(points, (list, tuple)) and len(points) >= 2:
+                return True
+            if obj.get("recovery_origin") or obj.get("shadow_origin"):
+                return True
+            raw_conf = obj.get("raw_confidence", obj.get("confidence"))
+            if (
+                isinstance(raw_conf, Real)
+                and not isinstance(raw_conf, bool)
+                and math.isfinite(float(raw_conf))
+                and float(raw_conf) >= 0.75
+            ):
+                return True
+            return False
+        if cls._is_synthetic_detection_object(obj):
+            return False
+        return True
+
+    @classmethod
     def _early_warning_corroborated(
+        cls,
         ew_cfg,
         detection_type: str,
         detected_objects: list[dict] | None,
@@ -827,8 +1251,11 @@ class AlertGrader:
 
         With ``require_detection_or_classifier=True`` (default), one of the following
         must hold:
-          - ``detected_objects`` contains at least one non-person class
-          - ``detection_type == "hybrid"`` (YOLO and anomaly both agree)
+          - ``detected_objects`` contains at least one genuine non-person,
+            non-synthetic object detection (or a multi-point ``fast_projectile``
+            with ``len(trajectory_points) >= 2``)
+          - ``detection_type == "hybrid"`` (YOLO and anomaly both agree) without
+            an exclusively synthetic payload
           - A classifier label fired with confidence ≥ ``classifier_min_confidence``
 
         With the guard disabled, pure anomaly-only frames also qualify.
@@ -836,17 +1263,19 @@ class AlertGrader:
         if not ew_cfg.require_detection_or_classifier:
             return True
 
-        # Detection corroboration: at least one non-person detected object.
+        # Detection corroboration: at least one genuine non-person, non-synthetic object.
         if detected_objects:
             for obj in detected_objects:
-                class_name = (obj.get("class_name") or "").strip().lower()
-                if class_name and class_name not in _EARLY_WARNING_IGNORED_DETECTION_CLASSES:
+                if cls._is_valid_early_warning_object(obj):
                     return True
 
-        # Hybrid mode: both YOLO and anomaly agree, so even if the class filter
-        # above excluded "person" we trust the hybrid flag itself.
+        # Hybrid mode: both YOLO and anomaly agree, unless all supplied objects
+        # are explicitly synthetic self-corroboration payloads.
         if detection_type == "hybrid":
-            return True
+            if not detected_objects or not all(
+                cls._is_synthetic_detection_object(obj) for obj in detected_objects
+            ):
+                return True
 
         # Classifier corroboration: high-confidence open-vocabulary label.
         if (
@@ -882,11 +1311,12 @@ class AlertGrader:
     ) -> Alert | None:
         """Build and emit an early-warning alert, honoring suppression windows.
 
-        Returns None when a suppression window rejects the fire, letting the
-        caller fall through to the standard CUSUM path (which will also no-op
-        on the same window).
+        Compatibility helper kept for direct callers; ``_evaluate_internal``
+        executes the same locked path without falling through to CUSUM on
+        suppression.
         """
         detection_type = getattr(detection_type, "value", str(detection_type))
+        tracker_key = self._tracker_key(zone_key, detection_type, incident_key)
         with self._tracker_lock:
             suppression_reason = self._suppression_reason(
                 camera_id=camera_id,
@@ -895,8 +1325,13 @@ class AlertGrader:
                 detected_objects=detected_objects,
                 now=now,
                 incident_key=incident_key,
+                severity=severity,
+                anomaly_map=anomaly_map,
             )
             if suppression_reason is not None:
+                self._clear_suppressed_tracker_peak(
+                    tracker_key, adjusted_score, incident_key,
+                )
                 logger.debug(
                     "grader.early_warning_suppressed",
                     zone=zone_key,
@@ -906,63 +1341,22 @@ class AlertGrader:
                 )
                 return None
 
-            self._alert_counter += 1
-            seq = self._alert_counter
-            self._last_alerts[
-                self._tracker_key(zone_key, detection_type, incident_key)
-            ] = now
-            self._last_camera_alerts[
-                self._camera_suppression_key(
-                    camera_id,
-                    zone_key,
-                    detection_type,
-                    incident_key,
-                )
-            ] = now
-            self._record_spatial_alert(
-                camera_id=camera_id,
-                zone_key=zone_key,
-                detection_type=detection_type,
-                detected_objects=detected_objects,
-                now=now,
-                incident_key=incident_key,
-            )
-
-            # Reset CUSUM tracker — the early-warning fire consumes the evidence
-            # the same way a normal fire would, so we don't double-alert.
-            tracker_key = self._tracker_key(
-                zone_key, detection_type, incident_key,
-            )
-            if incident_key is None:
-                self._trackers[tracker_key] = _AnomalyTracker()
-            else:
-                self._trackers.pop(tracker_key, None)
-
-            ts = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S%f")
-            rnd = random.randint(0, 0xFFFF)
-            alert_id = f"ALT-{self._node_id}-{ts}-{seq:04d}-{rnd:04x}"
-
-            event_group_id, event_group_count = self._assign_event_group(
-                zone_key, alert_id, now,
-            )
-
-            alert = Alert(
-                alert_id=alert_id,
+            alert = self._emit_alert_locked(
                 camera_id=camera_id,
                 zone_id=zone_id,
-                severity=severity,
-                anomaly_score=adjusted_score,
-                timestamp=time.time(),
+                zone_key=zone_key,
+                tracker_key=tracker_key,
+                final_severity=severity,
+                score=adjusted_score,
                 frame_number=frame_number,
-                snapshot=frame,
-                heatmap=anomaly_map,
+                frame=frame,
+                anomaly_map=anomaly_map,
                 detection_type=detection_type,
-                detected_objects=detected_objects or [],
+                detected_objects=detected_objects,
                 classification_label=classification_label,
                 classification_confidence=classification_confidence,
-                handling_policy=HANDLING_POLICIES.get(severity, "quick"),
-                event_group_id=event_group_id,
-                event_group_count=event_group_count,
+                now=now,
+                incident_key=incident_key,
                 triggered_by_early_warning=True,
             )
 
@@ -983,26 +1377,49 @@ class AlertGrader:
         return alert
 
     @staticmethod
+    def _bbox_from_anomaly_map(
+        anomaly_map: np.ndarray | None,
+    ) -> tuple[float, float, float, float] | None:
+        """Derive a bounding box from hot (> 0.5) pixels of a 2D anomaly map."""
+        if anomaly_map is None or not isinstance(anomaly_map, np.ndarray):
+            return None
+        if anomaly_map.ndim != 2 or anomaly_map.size == 0:
+            return None
+        ys, xs = np.nonzero(anomaly_map > 0.5)
+        if ys.size == 0:
+            return None
+        x1, y1 = float(xs.min()), float(ys.min())
+        x2, y2 = float(xs.max() + 1), float(ys.max() + 1)
+        if x2 <= x1 or y2 <= y1:
+            return None
+        return (x1, y1, x2, y2)
+
+    @classmethod
     def _incident_bbox(
+        cls,
         detection_type: str,
         detected_objects: list[dict] | None,
+        anomaly_map: np.ndarray | None = None,
     ) -> tuple[float, float, float, float] | None:
-        """Return the primary localized incident bbox, if spatial dedup is safe."""
-        if detection_type not in _SPATIAL_DEDUP_DETECTION_TYPES or not detected_objects:
-            return None
-        for detected_object in detected_objects:
-            bbox = detected_object.get("bbox")
-            if not isinstance(bbox, (list, tuple)) or len(bbox) != 4:
-                continue
-            try:
-                x1, y1, x2, y2 = (float(value) for value in bbox)
-            except (TypeError, ValueError):
-                continue
-            if not all(math.isfinite(value) for value in (x1, y1, x2, y2)):
-                continue
-            if x2 <= x1 or y2 <= y1:
-                continue
-            return (x1, y1, x2, y2)
+        """Return the primary localized incident bbox, if available."""
+        if detected_objects:
+            for detected_object in detected_objects:
+                if not isinstance(detected_object, dict):
+                    continue
+                bbox = detected_object.get("bbox")
+                if not isinstance(bbox, (list, tuple)) or len(bbox) != 4:
+                    continue
+                try:
+                    x1, y1, x2, y2 = (float(value) for value in bbox)
+                except (TypeError, ValueError):
+                    continue
+                if not all(math.isfinite(value) for value in (x1, y1, x2, y2)):
+                    continue
+                if x2 <= x1 or y2 <= y1:
+                    continue
+                return (x1, y1, x2, y2)
+        if detection_type == DetectionType.ANOMALY.value:
+            return cls._bbox_from_anomaly_map(anomaly_map)
         return None
 
     @staticmethod
@@ -1029,89 +1446,117 @@ class AlertGrader:
         detected_objects: list[dict] | None,
         now: float,
         incident_key: str | None,
+        severity: AlertSeverity | None = None,
+        anomaly_map: np.ndarray | None = None,
     ) -> str | None:
         """Return the active suppression reason for this candidate, if any."""
         incident_key = self._normalize_incident_key(incident_key)
-        incident_bbox = self._incident_bbox(detection_type, detected_objects)
+        incident_bbox = self._incident_bbox(
+            detection_type, detected_objects, anomaly_map,
+        )
         tracking_type = self._tracking_detection_type(
             detection_type,
             incident_key,
         )
         localized_candidate = detection_type in _SPATIAL_DEDUP_DETECTION_TYPES
-        if localized_candidate and (
-            incident_key is not None or incident_bbox is not None
+        zone_window = self._config.suppression.same_zone_window_seconds
+        camera_window = self._config.suppression.same_camera_window_seconds
+
+        if incident_bbox is not None or (
+            localized_candidate and incident_key is not None
         ):
-            zone_window = self._config.suppression.same_zone_window_seconds
-            camera_window = self._config.suppression.same_camera_window_seconds
             for recent in reversed(self._recent_spatial_alerts):
-                if (
-                    recent.camera_id != camera_id
-                    or recent.zone_key != zone_key
-                    or self._tracking_detection_type(
-                        recent.detection_type,
-                        recent.incident_key,
-                    ) != tracking_type
-                ):
+                if recent.camera_id != camera_id or recent.zone_key != zone_key:
                     continue
                 age = now - recent.timestamp
+                if age >= max(zone_window, camera_window):
+                    continue
+                if self._is_escalation(severity, recent.severity):
+                    continue
 
-                # Explicit upstream identities are authoritative. A repeated
-                # identity keeps the long cooldown even when its bbox moves;
-                # two explicitly different identities never suppress one
-                # another merely because they share a zone or overlap.
+                recent_tracking_type = self._tracking_detection_type(
+                    recent.detection_type,
+                    recent.incident_key,
+                )
+                same_channel = recent_tracking_type == tracking_type
+                iou = (
+                    self._bbox_iou(incident_bbox, recent.bbox)
+                    if incident_bbox is not None and recent.bbox is not None
+                    else None
+                )
+
+                if not same_channel:
+                    # Cross-channel high-IoU duplicate suppression on the same
+                    # physical box (e.g. anomaly vs simplex_static), while
+                    # letting disjoint objects fire independently.
+                    if iou is not None and iou >= _HIGH_IOU_DEDUP_THRESHOLD:
+                        if age < zone_window:
+                            return "same_zone_suppression"
+                        if age < camera_window:
+                            return "same_camera_suppression"
+                    continue
+
                 if incident_key is not None and recent.incident_key is not None:
-                    if incident_key != recent.incident_key:
+                    if incident_key == recent.incident_key:
+                        if age < zone_window:
+                            return "same_zone_suppression"
+                        if age < camera_window:
+                            return "same_camera_suppression"
                         continue
-                    if age < zone_window:
-                        return "same_zone_suppression"
-                    if age < camera_window:
-                        return "same_camera_suppression"
+                    # Different incident_key (e.g. flickering track ID) on the
+                    # exact same physical bbox (>= 0.80 IoU) is still a duplicate.
+                    if iou is not None and iou >= _HIGH_IOU_DEDUP_THRESHOLD:
+                        if age < zone_window:
+                            return "same_zone_suppression"
+                        if age < camera_window:
+                            return "same_camera_suppression"
+                    continue
+
+                if not localized_candidate:
                     continue
 
                 # Legacy callers without an incident identity retain spatial
-                # IoU deduplication for the same location. Distinct bboxes are
-                # independent incidents; there is deliberately no blanket
-                # per-zone/per-type minimum interval.
-                if incident_bbox is None or recent.bbox is None:
-                    continue
-                if self._bbox_iou(incident_bbox, recent.bbox) < (
-                    _SPATIAL_DEDUP_IOU_THRESHOLD
-                ):
+                # IoU deduplication (>= 0.30). Distinct boxes fire independently.
+                if iou is None or iou < _SPATIAL_DEDUP_IOU_THRESHOLD:
                     continue
                 if age < zone_window:
                     return "same_zone_suppression"
                 if age < camera_window:
                     return "same_camera_suppression"
-            # An explicit identity has a dedicated tracker/suppression key.
-            # Fall through so an appearance incident emitted as ANOMALY on one
-            # frame and HYBRID on the next still observes the same cooldown.
-            # Bbox-only legacy callers must retain the spatial-only behavior,
-            # otherwise one localized box could suppress another in the zone.
-            if incident_key is None:
+
+            # Bbox-only legacy callers retain spatial-only deduplication so one
+            # localized box cannot suppress a disjoint box in the same zone.
+            if localized_candidate and incident_key is None:
                 return None
 
-        last_alert_time = self._last_alerts.get(
-            self._tracker_key(zone_key, detection_type, incident_key),
+        last_alert = self._unpack_alert_record(
+            self._last_alerts.get(
+                self._tracker_key(zone_key, detection_type, incident_key),
+            )
         )
         # Missing history is not an alert at monotonic=0. On recently booted
         # hosts that sentinel suppressed the first real incident for an entire
         # window. A recorded zero is valid and must still start a cooldown.
         if (
-            last_alert_time is not None
-            and now - last_alert_time < self._config.suppression.same_zone_window_seconds
+            last_alert is not None
+            and now - last_alert[0] < zone_window
+            and not self._is_escalation(severity, last_alert[1])
         ):
             return "same_zone_suppression"
-        last_camera_alert = self._last_camera_alerts.get(
-            self._camera_suppression_key(
-                camera_id,
-                zone_key,
-                detection_type,
-                incident_key,
-            ),
+        last_camera = self._unpack_alert_record(
+            self._last_camera_alerts.get(
+                self._camera_suppression_key(
+                    camera_id,
+                    zone_key,
+                    detection_type,
+                    incident_key,
+                ),
+            )
         )
         if (
-            last_camera_alert is not None
-            and now - last_camera_alert < self._config.suppression.same_camera_window_seconds
+            last_camera is not None
+            and now - last_camera[0] < camera_window
+            and not self._is_escalation(severity, last_camera[1])
         ):
             return "same_camera_suppression"
         return None
@@ -1125,11 +1570,13 @@ class AlertGrader:
         detected_objects: list[dict] | None,
         now: float,
         incident_key: str | None,
+        severity: AlertSeverity = AlertSeverity.INFO,
+        anomaly_map: np.ndarray | None = None,
     ) -> None:
         incident_key = self._normalize_incident_key(incident_key)
-        if detection_type not in _SPATIAL_DEDUP_DETECTION_TYPES:
+        bbox = self._incident_bbox(detection_type, detected_objects, anomaly_map)
+        if detection_type not in _SPATIAL_DEDUP_DETECTION_TYPES and bbox is None:
             return
-        bbox = self._incident_bbox(detection_type, detected_objects)
         if bbox is None and incident_key is None:
             return
         self._recent_spatial_alerts.append(_SpatialAlert(
@@ -1139,34 +1586,126 @@ class AlertGrader:
             bbox=bbox,
             incident_key=incident_key,
             timestamp=now,
+            severity=severity,
         ))
 
     def _assign_event_group(
-        self, zone_key: str, alert_id: str, alert_time: float,
+        self,
+        zone_key: str,
+        alert_id: str,
+        alert_time: float,
+        *,
+        detection_type: str = "anomaly",
+        incident_key: str | None = None,
+        bbox: tuple[float, float, float, float] | None = None,
     ) -> tuple[str, int]:
-        """Assign an event_group_id for alert aggregation.
+        """Assign an event_group_id scoped by hazard type and object location.
 
-        Alerts from the same zone within the aggregation window share the
-        same event_group_id. The first alert in a window creates a new group.
+        Same-incident escalations and overlapping repeats within the aggregation
+        window reuse the active ``event_group_id``. Concurrent distinct hazard
+        types or disjoint localized objects in the same zone receive separate
+        event groups instead of being blindly conflated.
 
         Returns (event_group_id, event_group_count).
         """
-        existing = self._event_groups.get(zone_key)
-        if existing is not None:
-            group_id, first_time, count = existing
-            if alert_time - first_time < self._aggregation_window:
+        normalized_incident = self._normalize_incident_key(incident_key)
+        tracking_type = self._tracking_detection_type(
+            detection_type, normalized_incident,
+        )
+
+        # 1. Exact incident-scoped or unlocalized key match
+        if normalized_incident is not None:
+            candidate_key = self._tracker_key(
+                zone_key, detection_type, normalized_incident,
+            )
+            existing = self._event_groups.get(candidate_key)
+            if existing is not None and (
+                alert_time - existing[1] < self._aggregation_window
+            ):
+                group_id, first_time, count = existing
                 new_count = count + 1
-                self._event_groups[zone_key] = (group_id, first_time, new_count)
+                self._event_groups[candidate_key] = (group_id, first_time, new_count)
+                if bbox is not None:
+                    self._event_group_meta[candidate_key] = (
+                        zone_key, tracking_type, bbox,
+                    )
                 return group_id, new_count
 
-        # New group
+        # 2. Spatial overlap match within active groups in the same zone
+        #    (same-channel IoU >= 0.30, or cross-channel same-box escalation IoU >= 0.80)
+        if bbox is not None:
+            best_key: str | None = None
+            best_iou = 0.0
+            for gkey, (_, first_time, _) in self._event_groups.items():
+                if alert_time - first_time >= self._aggregation_window:
+                    continue
+                meta = self._event_group_meta.get(gkey)
+                if meta is None:
+                    continue
+                meta_zone, meta_type, meta_bbox = meta
+                if meta_zone != zone_key or meta_bbox is None:
+                    continue
+                iou = self._bbox_iou(bbox, meta_bbox)
+                threshold = (
+                    _SPATIAL_DEDUP_IOU_THRESHOLD
+                    if meta_type == tracking_type
+                    else _HIGH_IOU_DEDUP_THRESHOLD
+                )
+                if iou >= threshold and iou > best_iou:
+                    best_iou = iou
+                    best_key = gkey
+            if best_key is not None:
+                group_id, first_time, count = self._event_groups[best_key]
+                new_count = count + 1
+                self._event_groups[best_key] = (group_id, first_time, new_count)
+                return group_id, new_count
+
+        # 3. Determine group key for creating/updating a group
+        if normalized_incident is not None:
+            group_key = self._tracker_key(
+                zone_key, detection_type, normalized_incident,
+            )
+        elif bbox is not None and tracking_type != DetectionType.ANOMALY.value:
+            # Disjoint localized object without incident_key gets its own group
+            group_key = f"{zone_key}:{tracking_type}:box:{alert_id}"
+        else:
+            base_key = (
+                zone_key
+                if tracking_type == DetectionType.ANOMALY.value
+                else f"{zone_key}:{tracking_type}"
+            )
+            existing = self._event_groups.get(base_key)
+            if existing is not None and (
+                alert_time - existing[1] < self._aggregation_window
+            ):
+                meta = self._event_group_meta.get(base_key)
+                meta_bbox = meta[2] if meta is not None else None
+                if (
+                    bbox is not None
+                    and meta_bbox is not None
+                    and self._bbox_iou(bbox, meta_bbox) < _SPATIAL_DEDUP_IOU_THRESHOLD
+                ):
+                    group_key = f"{base_key}:box:{alert_id}"
+                else:
+                    group_id, first_time, count = existing
+                    new_count = count + 1
+                    self._event_groups[base_key] = (group_id, first_time, new_count)
+                    if bbox is not None:
+                        self._event_group_meta[base_key] = (
+                            zone_key, tracking_type, bbox,
+                        )
+                    return group_id, new_count
+            else:
+                group_key = base_key
+
         group_id = f"EVG-{alert_id}"
-        self._event_groups[zone_key] = (group_id, alert_time, 1)
+        self._event_groups[group_key] = (group_id, alert_time, 1)
+        self._event_group_meta[group_key] = (zone_key, tracking_type, bbox)
         return group_id, 1
 
     def _score_to_severity(self, score: float) -> AlertSeverity | None:
         """Map an anomaly score to a severity level."""
-        thresholds = self._config.severity_thresholds
+        thresholds = self.effective_thresholds
         if score >= thresholds.high:
             return AlertSeverity.HIGH
         if score >= thresholds.medium:
@@ -1263,6 +1802,13 @@ class AlertGrader:
                         or suppression_key.startswith(f"{zone_key}:")
                     ):
                         self._last_alerts.pop(suppression_key, None)
+                for group_key in list(self._event_groups):
+                    if (
+                        group_key == zone_key
+                        or group_key.startswith(f"{zone_key}:")
+                    ):
+                        self._event_groups.pop(group_key, None)
+                        self._event_group_meta.pop(group_key, None)
                 self._recent_spatial_alerts = [
                     alert for alert in self._recent_spatial_alerts
                     if alert.zone_key != zone_key
@@ -1272,6 +1818,8 @@ class AlertGrader:
                 self._last_alerts.clear()
                 self._last_camera_alerts.clear()
                 self._recent_spatial_alerts.clear()
+                self._event_groups.clear()
+                self._event_group_meta.clear()
 
     def reset_camera_suppression(self, camera_id: str) -> None:
         """Reset camera-level suppression timestamp without clearing zone state."""
@@ -1354,6 +1902,7 @@ class AlertGrader:
             ]
             for key in stale_groups:
                 del self._event_groups[key]
+                self._event_group_meta.pop(key, None)
             spatial_max_age = max(
                 self._config.suppression.same_zone_window_seconds,
                 self._config.suppression.same_camera_window_seconds,
@@ -1365,8 +1914,9 @@ class AlertGrader:
                 self._last_alerts,
                 self._last_camera_alerts,
             ):
-                for key, timestamp in list(suppression_state.items()):
-                    if (now - timestamp) > spatial_max_age:
+                for key, record in list(suppression_state.items()):
+                    unpacked = self._unpack_alert_record(record)
+                    if unpacked is not None and (now - unpacked[0]) > spatial_max_age:
                         suppression_state.pop(key, None)
             spatial_count_before = len(self._recent_spatial_alerts)
             self._recent_spatial_alerts = [
@@ -1387,18 +1937,33 @@ class AlertGrader:
     def save_evidence_state(self, path: Path) -> None:
         """Persist CUSUM evidence to disk for crash recovery.
 
-        Only saves zones with meaningful evidence (> 0.01) to avoid
-        noise. Restoring stale evidence after restart lets the grader
-        resume accumulation instead of starting cold.
+        Saves wall-clock ``saved_at_epoch`` alongside monotonic relative ages
+        so ``load_evidence_state()`` can accurately reconstruct monotonic
+        timestamps across process restarts.
         """
         import json
 
         with self._tracker_lock:
+            mono_now = time.monotonic()
+            saved_at_epoch = time.time()
             state = {}
             for zone_key, tracker in self._trackers.items():
                 if tracker.evidence > 0.01:
+                    age_last_seen = (
+                        max(0.0, mono_now - tracker.last_seen)
+                        if tracker.last_seen != 0.0
+                        else 0.0
+                    )
+                    age_first_seen = (
+                        max(age_last_seen, mono_now - tracker.first_seen)
+                        if tracker.first_seen != 0.0
+                        else age_last_seen
+                    )
                     state[zone_key] = {
                         "evidence": round(tracker.evidence, 6),
+                        "saved_at_epoch": saved_at_epoch,
+                        "age_first_seen": round(age_first_seen, 6),
+                        "age_last_seen": round(age_last_seen, 6),
                         "first_seen": tracker.first_seen,
                         "last_seen": tracker.last_seen,
                         "max_score": round(tracker.max_score, 6),
@@ -1417,8 +1982,10 @@ class AlertGrader:
     def load_evidence_state(self, path: Path) -> int:
         """Restore persisted CUSUM evidence from disk.
 
+        Reconstructs monotonic ``first_seen`` / ``last_seen`` from saved wall-clock
+        epoch and relative ages, with fallback support for legacy JSON format.
         Returns the number of zones restored. Skips entries older than
-        max_gap_seconds to avoid triggering on stale evidence.
+        ``max_gap_seconds`` (or with negative elapsed time).
         """
         import json
 
@@ -1431,21 +1998,74 @@ class AlertGrader:
             logger.warning("grader.evidence_load_failed", error=str(e))
             return 0
 
-        now = time.time()
+        if not isinstance(state, dict):
+            return 0
+
+        now_epoch = time.time()
+        mono_now = time.monotonic()
         max_gap = self._config.temporal.max_gap_seconds
         restored = 0
 
         with self._tracker_lock:
             for zone_key, data in state.items():
-                # Skip stale evidence that exceeds the temporal gap threshold
-                if now - data["last_seen"] > max_gap:
+                if not isinstance(data, dict):
                     continue
+                try:
+                    evidence = float(data["evidence"])
+                    max_score = float(data["max_score"])
+                except (KeyError, TypeError, ValueError):
+                    continue
+                if not (math.isfinite(evidence) and math.isfinite(max_score)):
+                    continue
+
+                if "saved_at_epoch" in data and "age_last_seen" in data:
+                    try:
+                        saved_at_epoch = float(data["saved_at_epoch"])
+                        age_last_seen = max(0.0, float(data["age_last_seen"]))
+                        age_first_seen = max(
+                            age_last_seen,
+                            float(data.get("age_first_seen", age_last_seen)),
+                        )
+                    except (TypeError, ValueError):
+                        continue
+                    if not (
+                        math.isfinite(saved_at_epoch)
+                        and math.isfinite(age_last_seen)
+                        and math.isfinite(age_first_seen)
+                    ):
+                        continue
+                    wall_elapsed = now_epoch - saved_at_epoch
+                    elapsed = wall_elapsed + age_last_seen
+                    if elapsed < 0.0 or elapsed > max_gap:
+                        continue
+                    first_elapsed = wall_elapsed + age_first_seen
+                    last_seen = mono_now - elapsed
+                    first_seen = mono_now - max(elapsed, first_elapsed)
+                else:
+                    # Legacy format fallback: file stored epoch timestamps directly.
+                    try:
+                        raw_last = float(data["last_seen"])
+                        raw_first = float(data.get("first_seen", raw_last))
+                    except (KeyError, TypeError, ValueError):
+                        continue
+                    if not (math.isfinite(raw_last) and math.isfinite(raw_first)):
+                        continue
+                    elapsed = now_epoch - raw_last
+                    if elapsed < 0.0 or elapsed > max_gap:
+                        continue
+                    first_elapsed = max(elapsed, now_epoch - raw_first)
+                    last_seen = mono_now - elapsed
+                    first_seen = mono_now - first_elapsed
+
                 tracker = _AnomalyTracker(
-                    evidence=data["evidence"],
-                    first_seen=data["first_seen"],
-                    last_seen=data["last_seen"],
-                    max_score=data["max_score"],
+                    evidence=evidence,
+                    first_seen=first_seen,
+                    last_seen=last_seen,
+                    max_score=max_score,
+                    historical_peak=max_score,
                 )
+                if max_score > 0.0:
+                    tracker.recent_scores.append((last_seen, max_score))
                 self._trackers[zone_key] = tracker
                 restored += 1
 

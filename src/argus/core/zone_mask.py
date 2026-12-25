@@ -15,9 +15,12 @@ from typing import TYPE_CHECKING
 
 import cv2
 import numpy as np
+import structlog
 
 if TYPE_CHECKING:
     from argus.config.schema import ZoneConfig
+
+logger = structlog.get_logger()
 
 
 class ZoneMaskEngine:
@@ -47,6 +50,17 @@ class ZoneMaskEngine:
             mask = self._mask
         if mask is None:
             return frame
+        if mask.shape[:2] != frame.shape[:2]:
+            logger.warning(
+                "zone_mask.resolution_mismatch",
+                mask_shape=mask.shape[:2],
+                frame_shape=frame.shape[:2],
+            )
+            mask = cv2.resize(
+                mask,
+                (frame.shape[1], frame.shape[0]),
+                interpolation=cv2.INTER_NEAREST,
+            )
         return cv2.bitwise_and(frame, frame, mask=mask)
 
     def update_zones(self, zones: list[ZoneConfig]) -> None:
@@ -76,8 +90,23 @@ class ZoneMaskEngine:
         if not zones:
             return None
 
-        include_zones = [z for z in zones if z.zone_type == "include"]
-        exclude_zones = [z for z in zones if z.zone_type == "exclude"]
+        valid_zones: list[ZoneConfig] = []
+        for zone in zones:
+            if not zone.polygon or len(zone.polygon) < 3:
+                logger.warning(
+                    "zone_mask.degenerate_polygon_skipped",
+                    zone_id=getattr(zone, "zone_id", None),
+                    zone_type=getattr(zone, "zone_type", None),
+                    vertices=len(zone.polygon) if zone.polygon else 0,
+                )
+                continue
+            valid_zones.append(zone)
+
+        if not valid_zones:
+            return None
+
+        include_zones = [z for z in valid_zones if z.zone_type == "include"]
+        exclude_zones = [z for z in valid_zones if z.zone_type == "exclude"]
 
         h, w = self._frame_h, self._frame_w
 

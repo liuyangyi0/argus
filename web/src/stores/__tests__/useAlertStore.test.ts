@@ -4,6 +4,7 @@ import { flushPromises } from '@vue/test-utils'
 
 import { useAlertStore } from '../useAlertStore'
 import { getAlerts, getCameras } from '../../api'
+import type { AlertSummary } from '../../types/api'
 
 vi.mock('../../api', () => ({
   getAlerts: vi.fn(),
@@ -16,13 +17,20 @@ vi.mock('../../api', () => ({
   bulkFalsePositive: vi.fn(),
 }))
 
-function alert(overrides: Record<string, any>) {
+function alert(overrides: Partial<AlertSummary> & { type?: string } = {}): AlertSummary & { type?: string } {
   return {
     alert_id: 'alert-1',
+    timestamp: '2026-05-25T00:00:00Z',
     camera_id: 'cam_01',
+    zone_id: 'DEFAULT',
     severity: 'medium',
-    workflow_status: 'new',
     anomaly_score: 0.8,
+    acknowledged: false,
+    false_positive: false,
+    has_recording: false,
+    recording_status: null,
+    workflow_status: 'new',
+    notes: '',
     ...overrides,
   }
 }

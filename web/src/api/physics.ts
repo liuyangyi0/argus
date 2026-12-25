@@ -33,10 +33,10 @@ export interface ActiveTracksResponse {
 
 export const getAlertTrajectory = (alertId: string): Promise<TrajectoryResponse> =>
   api
-    .get<ApiResponse<TrajectoryResponse>>(`/physics/${alertId}/trajectory`)
+    .get<ApiResponse<TrajectoryResponse>>(`/physics/${encodeURIComponent(alertId)}/trajectory`)
     .then(unwrap)
 
 export const getActiveTracks = (cameraId: string): Promise<ActiveTracksResponse> =>
   api
-    .get<ApiResponse<ActiveTracksResponse>>(`/physics/${cameraId}/active-tracks`)
+    .get<ApiResponse<ActiveTracksResponse>>(`/physics/${encodeURIComponent(cameraId)}/active-tracks`)
     .then(unwrap)

@@ -180,8 +180,7 @@ class DegradationStateMachine:
 
     def reset(self) -> None:
         """Reset to NOMINAL state (e.g. after operator intervention)."""
-        if self._state != DegradationState.NOMINAL:
-            self.transition(DegradationState.NOMINAL, "manual_reset")
+        self.transition(DegradationState.NOMINAL, "manual_reset")
 
 
 # ── UX v2 §5: Global Degradation Bar ──
@@ -266,6 +265,13 @@ DEGRADATION_TEMPLATES: dict[str, dict[str, Any]] = {
 }
 
 
+class _SafeFormatDict(dict):
+    """Leave missing format placeholders intact instead of raising KeyError."""
+
+    def __missing__(self, key: str) -> str:
+        return "{" + key + "}"
+
+
 class GlobalDegradationManager:
     """System-wide degradation event tracker (UX v2 §5).
 
@@ -316,8 +322,8 @@ class GlobalDegradationManager:
 
         event_id = f"deg-{uuid.uuid4().hex[:12]}"
 
-        # Format the copy with provided variables
-        fmt = {**format_kwargs}
+        # Format the copy with provided variables (tolerate partial kwargs)
+        fmt = _SafeFormatDict(format_kwargs)
         if camera_id:
             fmt.setdefault("camera", camera_id)
 
@@ -326,18 +332,21 @@ class GlobalDegradationManager:
             level=template["level"],
             category=category,
             camera_id=camera_id,
-            title=template["title"].format(**fmt) if fmt else template["title"],
-            impact=template["impact"].format(**fmt) if fmt else template["impact"],
-            action=template["action"].format(**fmt) if fmt else template["action"],
+            title=template["title"].format_map(fmt) if fmt else template["title"],
+            impact=template["impact"].format_map(fmt) if fmt else template["impact"],
+            action=template["action"].format_map(fmt) if fmt else template["action"],
         )
 
+        replaced_event_id: str | None = None
         with self._lock:
             # Check for existing event of same category + camera (avoid duplicates)
             existing_key = f"{category}:{camera_id or 'system'}"
             for eid, existing in list(self._active.items()):
                 if f"{existing.category}:{existing.camera_id or 'system'}" == existing_key:
-                    # Update existing rather than creating duplicate
-                    self._active.pop(eid)
+                    # Resolve and replace existing rather than creating duplicate
+                    removed = self._active.pop(eid)
+                    removed.resolved_at = time.time()
+                    replaced_event_id = eid
                     break
             self._active[event_id] = event
             self._history.append(event)
@@ -351,8 +360,16 @@ class GlobalDegradationManager:
             title=event.title,
         )
 
-        # Push to WebSocket
+        # Push to WebSocket (clear replaced event first so clients drop stale cards)
         if self._ws_manager is not None:
+            if replaced_event_id is not None:
+                self._ws_manager.broadcast(
+                    topic="degradation",
+                    data={
+                        "type": "degradation.resolved",
+                        "event_id": replaced_event_id,
+                    },
+                )
             self._ws_manager.broadcast(
                 topic="degradation",
                 data={

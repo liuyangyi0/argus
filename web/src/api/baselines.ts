@@ -73,9 +73,12 @@ export const previewOptimize = (params: { camera_id: string; zone_id?: string; t
 export const startCaptureJob = (data: FormData) => api.post('/baseline/job', data).then(u)
 /** @deprecated Use startCaptureJob instead */
 export const startCapture = startCaptureJob
-export const pauseCaptureJob = (taskId: string) => api.post(`/baseline/job/${taskId}/pause`).then(u)
-export const resumeCaptureJob = (taskId: string) => api.post(`/baseline/job/${taskId}/resume`).then(u)
-export const abortCaptureJob = (taskId: string) => api.post(`/baseline/job/${taskId}/abort`).then(u)
+export const pauseCaptureJob = (taskId: string) =>
+  api.post(`/baseline/job/${encodeURIComponent(taskId)}/pause`).then(u)
+export const resumeCaptureJob = (taskId: string) =>
+  api.post(`/baseline/job/${encodeURIComponent(taskId)}/resume`).then(u)
+export const abortCaptureJob = (taskId: string) =>
+  api.post(`/baseline/job/${encodeURIComponent(taskId)}/abort`).then(u)
 
 // ── False Positive Merge ──
 export const mergeFalsePositives = (data: { camera_id: string; zone_id?: string; max_fp_images?: number }) =>

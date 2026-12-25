@@ -6,6 +6,7 @@ import asyncio
 import base64
 import inspect
 import json
+import math
 import threading
 import time
 from collections import OrderedDict
@@ -16,9 +17,10 @@ from pathlib import Path
 import cv2
 import numpy as np
 import structlog
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Query, Request
 from fastapi.responses import JSONResponse
 
+from argus.dashboard._security import resolve_contained_path
 from argus.dashboard.api_contracts import (
     BackboneUpgradeRequest,
     ModelAbLiveCompareRequest,
@@ -466,10 +468,35 @@ def get_rollback_readiness(request: Request, version_id: str):
     }, RollbackReadinessResponse)
 
 
+_BATCH_UNIFORM_PATH_ERROR = "Image path is not accessible or unreadable"
+
+
+def _approved_batch_inference_roots(request: Request) -> list[Path]:
+    """Return configured data roots approved for batch inference image reads."""
+    roots: list[Path] = []
+    config = getattr(request.app.state, "config", None)
+    storage = getattr(config, "storage", None)
+    feedback = getattr(config, "feedback", None)
+    alerts_dir = getattr(request.app.state, "alerts_dir", None)
+    for item in (
+        getattr(storage, "baselines_dir", None) if storage is not None else None,
+        getattr(storage, "alerts_dir", None) if storage is not None else None,
+        alerts_dir,
+        getattr(feedback, "validation_dir", None) if feedback is not None else None,
+    ):
+        if item is not None:
+            roots.append(Path(item))
+    if not roots:
+        roots = [Path("data/baselines"), Path("data/alerts"), Path("data/validation")]
+    return roots
+
+
 def _run_batch_inference(
-    image_paths: list[str], detector: object,
+    image_paths: list[str],
+    detector: object,
+    approved_roots: list[Path],
 ) -> tuple[list[dict], int]:
-    """Run inference on a batch of images (blocking, runs in thread pool)."""
+    """Run inference on a batch of images contained in approved roots (blocking)."""
     import cv2
 
     results: list[dict] = []
@@ -478,16 +505,22 @@ def _run_batch_inference(
 
     for img_path in image_paths:
         entry: dict = {"path": img_path}
-        try:
-            p = Path(img_path)
-            if not p.exists():
-                entry["error"] = "File not found"
-                results.append(entry)
-                continue
+        resolved = resolve_contained_path(
+            img_path,
+            approved_roots,
+            must_exist=True,
+            require_file=True,
+            allow_legacy_cwd_relative=True,
+        )
+        if resolved is None:
+            entry["error"] = _BATCH_UNIFORM_PATH_ERROR
+            results.append(entry)
+            continue
 
-            frame = cv2.imread(str(p))
+        try:
+            frame = cv2.imread(str(resolved))
             if frame is None:
-                entry["error"] = "Could not read image"
+                entry["error"] = _BATCH_UNIFORM_PATH_ERROR
                 results.append(entry)
                 continue
 
@@ -498,8 +531,9 @@ def _run_batch_inference(
             entry["score"] = round(score, 4)
             entry["is_anomalous"] = score >= threshold
             scored += 1
-        except Exception as e:
-            entry["error"] = str(e)
+        except Exception as exc:
+            logger.warning("batch_inference.image_failed", path=img_path, error=str(exc))
+            entry["error"] = "Inference failed"
 
         results.append(entry)
 
@@ -513,6 +547,10 @@ async def batch_inference(request: Request, body: ModelBatchInferenceRequest):
     Request body: { camera_id: str, image_paths: list[str] }
     Returns: { results: [{path, score, is_anomalous, error?}], total, scored }
     """
+    denied = _deny_without_permission(request, "manage_models")
+    if denied:
+        return denied
+
     camera_id = body.camera_id
     image_paths = body.image_paths
 
@@ -530,8 +568,9 @@ async def batch_inference(request: Request, body: ModelBatchInferenceRequest):
     if detector is None:
         return api_unavailable(f"相机 '{camera_id}' 的异常检测器不可用")
 
+    approved_roots = _approved_batch_inference_roots(request)
     results, scored = await asyncio.to_thread(
-        _run_batch_inference, image_paths, detector,
+        _run_batch_inference, image_paths, detector, approved_roots,
     )
 
     logger.info(
@@ -806,11 +845,26 @@ def get_release_readiness(request: Request, version_id: str):
         if scene_status
         else None
     )
+    require_profile_model_binding = True
+    app_config = getattr(request.app.state, "config", None)
+    if app_config is not None:
+        cam_cfg = next(
+            (c for c in getattr(app_config, "cameras", []) or [] if c.camera_id == model.camera_id),
+            None,
+        )
+        sg_cfg = getattr(cam_cfg, "scene_guard", None) if cam_cfg is not None else None
+        if sg_cfg is not None:
+            require_profile_model_binding = bool(
+                getattr(sg_cfg, "require_profile_model_binding", True)
+            )
+    has_bound_artifact = (
+        isinstance(bound_artifact_sha256, str) and bool(bound_artifact_sha256.strip())
+    )
     scene_artifact_matches = bool(
         artifact_sha256
         and (
-            bound_artifact_sha256 in (None, "")
-            or bound_artifact_sha256 == artifact_sha256
+            (has_bound_artifact and bound_artifact_sha256 == artifact_sha256)
+            or (not require_profile_model_binding and not has_bound_artifact)
         )
     )
     _append_readiness_gate(
@@ -818,7 +872,11 @@ def get_release_readiness(request: Request, version_id: str):
         key="scene_artifact_binding",
         label="Scene profile artifact binding",
         passed=scene_artifact_matches,
-        reason="The scene profile artifact binding conflicts with the current artifact.",
+        reason=(
+            "The scene profile is missing a bound artifact SHA-256."
+            if require_profile_model_binding and not has_bound_artifact
+            else "The scene profile artifact binding conflicts with the current artifact."
+        ),
     )
 
     if model.stage == ModelStage.PRODUCTION.value:
@@ -1033,9 +1091,12 @@ def promote_model(
     except ValueError as e:
         return api_validation_error(str(e))
     except OSError as e:
-        return api_validation_error(
-            f"Release evidence source is unavailable: {e}"
+        logger.warning(
+            "models.promote_evidence_unavailable",
+            model_version_id=version_id,
+            error=str(e),
         )
+        return api_validation_error("Release evidence source is unavailable")
     except StageTransitionError as e:
         return api_conflict(str(e))
 
@@ -1246,6 +1307,16 @@ def _artifact_operation_context(record: ModelRecord) -> tuple[str, int]:
     return zone_id, image_size
 
 
+def _derived_calibration_kwargs(request: Request, camera_id: str) -> dict[str, float]:
+    """Use only the selected camera's configured calibrated-image threshold."""
+    from argus.anomaly.calibration_guard import configured_image_threshold
+    from argus.streaming.preview_gateway import PreviewGateway
+
+    camera = PreviewGateway.for_request(request).find_camera_config(camera_id)
+    threshold = configured_image_threshold(getattr(camera, "anomaly", None))
+    return {"image_threshold": threshold} if threshold is not None else {}
+
+
 @router.post("/{version_id}/reexport")
 async def reexport_model(
     request: Request,
@@ -1264,23 +1335,31 @@ async def reexport_model(
     if registry is None:
         return api_unavailable("数据库不可用")
 
-    record = registry.get_by_version_id(version_id)
-    if record is None:
-        return api_not_found(f"模型不存在: {version_id}")
-    if not record.model_path:
-        return api_validation_error("模型没有关联的文件路径")
-
-    model_dir = Path(record.model_path)
-    if not model_dir.exists():
-        return api_not_found(f"模型目录不存在: {record.model_path}")
-
     body = body or ModelReexportRequest()
     export_format = body.export_format
     quantization = body.quantization
-    try:
-        zone_id, image_size = _artifact_operation_context(record)
-    except (OSError, ValueError) as exc:
-        return api_validation_error(str(exc))
+
+    def _prepare():
+        record = registry.get_by_version_id(version_id)
+        if record is None:
+            return "not_found", f"模型不存在: {version_id}"
+        if not record.model_path:
+            return "validation", "模型没有关联的文件路径"
+        model_dir = Path(record.model_path)
+        if not model_dir.exists():
+            return "not_found", "模型目录不存在"
+        try:
+            zone_id, image_size = _artifact_operation_context(record)
+        except (OSError, ValueError) as exc:
+            return "validation", str(exc)
+        return "ok", (record, model_dir, zone_id, image_size)
+
+    prep_status, prep_payload = await asyncio.to_thread(_prepare)
+    if prep_status == "not_found":
+        return api_not_found(str(prep_payload))
+    if prep_status == "validation":
+        return api_validation_error(str(prep_payload))
+    record, model_dir, zone_id, image_size = prep_payload
 
     trainer = _get_trainer(request)
     if trainer is None:
@@ -1295,6 +1374,7 @@ async def reexport_model(
         camera_id=record.camera_id,
         zone_id=zone_id,
         image_size=image_size,
+        **_derived_calibration_kwargs(request, record.camera_id),
     )
 
     if result.get("status") == "error":
@@ -1317,26 +1397,32 @@ async def recalibrate_model(request: Request, version_id: str):
     if registry is None:
         return api_unavailable("数据库不可用")
 
-    record = registry.get_by_version_id(version_id)
-    if record is None:
-        return api_not_found(f"模型不存在: {version_id}")
-    if not record.model_path:
-        return api_validation_error("模型没有关联的文件路径")
-
-    model_dir = Path(record.model_path)
-
-    try:
-        zone_id, _image_size = _artifact_operation_context(record)
-    except (OSError, ValueError) as exc:
-        return api_validation_error(str(exc))
-
     baseline_mgr = _get_baseline_manager(request)
     if baseline_mgr is None:
         return api_unavailable("基线管理器不可用")
 
-    baseline_dir = baseline_mgr.get_baseline_dir(record.camera_id, zone_id)
-    if not baseline_dir.is_dir():
-        return api_not_found(f"基线目录不存在: {baseline_dir}")
+    def _prepare():
+        record = registry.get_by_version_id(version_id)
+        if record is None:
+            return "not_found", f"模型不存在: {version_id}"
+        if not record.model_path:
+            return "validation", "模型没有关联的文件路径"
+        model_dir = Path(record.model_path)
+        try:
+            zone_id, _image_size = _artifact_operation_context(record)
+        except (OSError, ValueError) as exc:
+            return "validation", str(exc)
+        baseline_dir = baseline_mgr.get_baseline_dir(record.camera_id, zone_id)
+        if not baseline_dir.is_dir():
+            return "not_found", "基线目录不存在"
+        return "ok", (record, model_dir, zone_id, baseline_dir)
+
+    prep_status, prep_payload = await asyncio.to_thread(_prepare)
+    if prep_status == "not_found":
+        return api_not_found(str(prep_payload))
+    if prep_status == "validation":
+        return api_validation_error(str(prep_payload))
+    record, model_dir, zone_id, baseline_dir = prep_payload
 
     trainer = _get_trainer(request)
     if trainer is None:
@@ -1349,6 +1435,7 @@ async def recalibrate_model(request: Request, version_id: str):
         camera_id=record.camera_id,
         zone_id=zone_id,
         model_type=record.model_type,
+        **_derived_calibration_kwargs(request, record.camera_id),
     )
 
     if result.get("status") == "error":
@@ -1364,7 +1451,9 @@ async def stage_history(request: Request, version_id: str):
     if registry is None:
         return api_unavailable("数据库不可用")
 
-    events = registry.get_version_events(model_version_id=version_id)
+    events = await asyncio.to_thread(
+        registry.get_version_events, model_version_id=version_id,
+    )
     return api_success({
         "events": [e.to_dict() for e in events],
         "total": len(events),
@@ -1375,14 +1464,16 @@ async def stage_history(request: Request, version_id: str):
 async def list_version_events(
     request: Request,
     camera_id: str | None = None,
-    limit: int = 50,
+    limit: int = Query(50, ge=1, le=500),
 ):
     """Query global version transition events."""
     registry = _get_registry(request)
     if registry is None:
         return api_unavailable("数据库不可用")
 
-    events = registry.get_version_events(camera_id=camera_id, limit=limit)
+    events = await asyncio.to_thread(
+        registry.get_version_events, camera_id=camera_id, limit=limit,
+    )
     return api_success({
         "events": [e.to_dict() for e in events],
         "total": len(events),
@@ -1394,23 +1485,27 @@ async def shadow_report(
     request: Request,
     version_id: str,
     camera_id: str | None = None,
-    days: int = 7,
+    days: int = Query(7, ge=1, le=90),
 ):
     """Get shadow inference comparison report."""
     pipeline = _get_release_pipeline(request)
     if pipeline is None:
         return api_unavailable("数据库不可用")
 
-    stats = pipeline.get_shadow_stats(
-        shadow_version_id=version_id,
-        camera_id=camera_id,
-        days=days,
-    )
-    stats["gate_report"] = pipeline.get_shadow_gate_report(
-        shadow_version_id=version_id,
-        camera_id=camera_id,
-        days=days,
-    )
+    def _load_report() -> dict:
+        stats = pipeline.get_shadow_stats(
+            shadow_version_id=version_id,
+            camera_id=camera_id,
+            days=days,
+        )
+        stats["gate_report"] = pipeline.get_shadow_gate_report(
+            shadow_version_id=version_id,
+            camera_id=camera_id,
+            days=days,
+        )
+        return stats
+
+    stats = await asyncio.to_thread(_load_report)
     return api_success(stats)
 
 
@@ -1435,34 +1530,35 @@ async def ab_compare_scores(
     request: Request,
     version_id: str,
     camera_id: str | None = None,
-    days: int = 7,
-    limit: int = 500,
+    days: int = Query(7, ge=1, le=90),
+    limit: int = Query(500, ge=1, le=5000),
 ):
     """Get time-series shadow vs production scores for A/B comparison chart."""
     session_factory = _get_session_factory(request)
     if session_factory is None:
         return api_unavailable("数据库不可用")
 
-    with session_factory() as session:
-        logs = list(
-            _query_shadow_logs(session, version_id, camera_id, days)
-            .order_by(ShadowInferenceLog.timestamp.desc())
-            .limit(limit)
-            .all()
-        )
+    def _fetch_scores() -> list[dict]:
+        with session_factory() as session:
+            logs = list(
+                _query_shadow_logs(session, version_id, camera_id, days)
+                .order_by(ShadowInferenceLog.timestamp.desc())
+                .limit(limit)
+                .all()
+            )
+        logs.reverse()
+        return [
+            {
+                "t": log.timestamp.isoformat() if log.timestamp else None,
+                "shadow": round(log.shadow_score, 4),
+                "production": round(log.production_score, 4) if log.production_score is not None else None,
+                "shadow_alert": log.shadow_would_alert,
+                "prod_alert": log.production_alerted,
+            }
+            for log in logs
+        ]
 
-    logs.reverse()
-
-    scores = [
-        {
-            "t": log.timestamp.isoformat() if log.timestamp else None,
-            "shadow": round(log.shadow_score, 4),
-            "production": round(log.production_score, 4) if log.production_score is not None else None,
-            "shadow_alert": log.shadow_would_alert,
-            "prod_alert": log.production_alerted,
-        }
-        for log in logs
-    ]
+    scores = await asyncio.to_thread(_fetch_scores)
 
     return api_success({
         "scores": scores,
@@ -1476,74 +1572,92 @@ async def ab_compare_distribution(
     request: Request,
     version_id: str,
     camera_id: str | None = None,
-    days: int = 7,
-    bins: int = 20,
+    days: int = Query(7, ge=1, le=90),
+    bins: int = Query(20, ge=1, le=200),
 ):
     """Get score distribution histograms for shadow vs production."""
     session_factory = _get_session_factory(request)
     if session_factory is None:
         return api_unavailable("数据库不可用")
 
-    with session_factory() as session:
-        # Only fetch the two score columns, not full ORM objects
-        rows = (
-            _query_shadow_logs(session, version_id, camera_id, days)
-            .with_entities(ShadowInferenceLog.shadow_score, ShadowInferenceLog.production_score)
-            .limit(50000)
-            .all()
-        )
+    def _compute_distribution() -> dict:
+        with session_factory() as session:
+            rows = (
+                _query_shadow_logs(session, version_id, camera_id, days)
+                .with_entities(ShadowInferenceLog.shadow_score, ShadowInferenceLog.production_score)
+                .limit(50000)
+                .all()
+            )
 
-    if not rows:
-        return api_success({
-            "bin_edges": [],
-            "shadow_counts": [],
-            "production_counts": [],
-            "total_samples": 0,
-        })
+        if not rows:
+            return {
+                "bin_edges": [],
+                "shadow_counts": [],
+                "production_counts": [],
+                "total_samples": 0,
+            }
 
-    bin_edges = [round(i / bins, 4) for i in range(bins + 1)]
-    shadow_counts = [0] * bins
-    prod_counts = [0] * bins
+        bin_edges = [round(i / bins, 4) for i in range(bins + 1)]
+        shadow_counts = [0] * bins
+        prod_counts = [0] * bins
 
-    for shadow_score, prod_score in rows:
-        shadow_counts[min(int(shadow_score * bins), bins - 1)] += 1
-        if prod_score is not None:
-            prod_counts[min(int(prod_score * bins), bins - 1)] += 1
+        for shadow_score, prod_score in rows:
+            if shadow_score is not None and math.isfinite(shadow_score):
+                idx = max(0, min(int(shadow_score * bins), bins - 1))
+                shadow_counts[idx] += 1
+            if prod_score is not None and math.isfinite(prod_score):
+                idx = max(0, min(int(prod_score * bins), bins - 1))
+                prod_counts[idx] += 1
 
-    return api_success({
-        "bin_edges": bin_edges,
-        "shadow_counts": shadow_counts,
-        "production_counts": prod_counts,
-        "total_samples": len(rows),
-    })
+        return {
+            "bin_edges": bin_edges,
+            "shadow_counts": shadow_counts,
+            "production_counts": prod_counts,
+            "total_samples": len(rows),
+        }
+
+    payload = await asyncio.to_thread(_compute_distribution)
+    return api_success(payload)
 
 
 # ── Shadow detector cache (LRU, max 3 entries) ──
-_shadow_detector_cache: OrderedDict[str, object] = OrderedDict()
+_shadow_detector_cache: OrderedDict[tuple[str, str], object] = OrderedDict()
 _shadow_cache_lock = threading.Lock()
 
 
-def _get_or_load_shadow_detector(shadow_model_path: Path, shadow_version_id: str, threshold: float):
+def _get_or_load_shadow_detector(
+    shadow_model_path: Path,
+    shadow_version_id: str,
+    threshold: float,
+    inference_backend: str = "auto",
+):
     """Get cached shadow detector or load it. Thread-safe, LRU eviction (max 3)."""
+    cache_key = (shadow_version_id, inference_backend)
     with _shadow_cache_lock:
-        cached = _shadow_detector_cache.get(shadow_version_id)
+        cached = _shadow_detector_cache.get(cache_key)
         if cached is not None:
-            # Move to end for LRU ordering
-            _shadow_detector_cache.move_to_end(shadow_version_id)  # type: ignore[attr-defined]
+            _shadow_detector_cache.move_to_end(cache_key)  # type: ignore[attr-defined]
             return cached
 
     from argus.anomaly.detector import AnomalibDetector
 
-    det = AnomalibDetector(model_path=shadow_model_path, threshold=threshold)
+    det = AnomalibDetector(
+        model_path=shadow_model_path,
+        threshold=threshold,
+        inference_backend=inference_backend,
+    )
 
     with _shadow_cache_lock:
         if len(_shadow_detector_cache) >= 3:
-            # Evict least-recently-used (first item)
             evicted_key, _ = _shadow_detector_cache.popitem(last=False)  # type: ignore[call-arg]
             logger.debug("ab_compare.cache_evict", evicted=evicted_key)
-        _shadow_detector_cache[shadow_version_id] = det
+        _shadow_detector_cache[cache_key] = det
 
-    logger.info("ab_compare.shadow_loaded", version_id=shadow_version_id)
+    logger.info(
+        "ab_compare.shadow_loaded",
+        version_id=shadow_version_id,
+        inference_backend=inference_backend,
+    )
     return det
 
 
@@ -1553,6 +1667,7 @@ def _run_ab_heatmap(
     shadow_model_path: Path,
     shadow_version_id: str,
     shadow_threshold: float,
+    inference_backend: str = "auto",
 ) -> dict:
     """Run both models on a frame and produce heatmap images (blocking)."""
     result: dict = {}
@@ -1570,13 +1685,17 @@ def _run_ab_heatmap(
         else:
             result["production_heatmap"] = None
     except Exception as e:
-        result["production_error"] = str(e)
+        logger.warning("ab_compare.production_failed", error=str(e))
+        result["production_error"] = "生产模型推理失败"
 
     # --- Shadow model (cached) ---
     t1 = time.perf_counter()
     try:
         shadow_det = _get_or_load_shadow_detector(
-            shadow_model_path, shadow_version_id, shadow_threshold,
+            shadow_model_path,
+            shadow_version_id,
+            shadow_threshold,
+            inference_backend=inference_backend,
         )
         shadow_pred = shadow_det.predict(frame)
         result["shadow_score"] = round(float(shadow_pred.anomaly_score), 4)
@@ -1588,7 +1707,12 @@ def _run_ab_heatmap(
         else:
             result["shadow_heatmap"] = None
     except Exception as e:
-        result["shadow_error"] = str(e)
+        logger.warning(
+            "ab_compare.shadow_failed",
+            shadow_version_id=shadow_version_id,
+            error=str(e),
+        )
+        result["shadow_error"] = "影子模型推理失败"
 
     # --- Original frame thumbnail ---
     _, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 85])
@@ -1625,6 +1749,10 @@ async def ab_live_compare(request: Request, body: ModelAbLiveCompareRequest):
     Body: { camera_id: str, shadow_version_id: str }
     Returns: base64 encoded heatmaps for production and shadow, plus scores.
     """
+    denied = _deny_without_permission(request, "manage_models")
+    if denied:
+        return denied
+
     camera_id = body.camera_id
     shadow_version_id = body.shadow_version_id
 
@@ -1643,35 +1771,54 @@ async def ab_live_compare(request: Request, body: ModelAbLiveCompareRequest):
     if production_detector is None:
         return api_unavailable(f"相机 '{camera_id}' 的异常检测器不可用")
 
-    # Get shadow model path from registry
+    # Get shadow model path from registry off the event loop
     registry = _get_registry(request)
     if registry is None:
         return api_unavailable("数据库不可用")
 
-    shadow_record = registry.get_by_version_id(shadow_version_id)
-    if shadow_record is None:
-        return api_not_found(f"影子模型不存在: {shadow_version_id}")
-    if not shadow_record.model_path:
-        return api_validation_error("影子模型没有关联的文件路径")
+    def _load_shadow():
+        rec = registry.get_by_version_id(shadow_version_id)
+        if rec is None:
+            return "not_found", f"影子模型不存在: {shadow_version_id}"
+        if not rec.model_path:
+            return "validation", "影子模型没有关联的文件路径"
+        path = Path(rec.model_path)
+        if not path.exists():
+            return "not_found", "影子模型文件不存在"
+        threshold = 0.5
+        if rec.calibration_thresholds:
+            try:
+                cal = json.loads(rec.calibration_thresholds)
+                threshold = cal.get("threshold", 0.5)
+            except Exception:
+                logger.warning("models.calibration_thresholds_parse_failed", exc_info=True)
+        return "ok", (path, threshold)
 
-    shadow_model_path = Path(shadow_record.model_path)
-    if not shadow_model_path.exists():
-        return api_not_found(f"影子模型文件不存在: {shadow_record.model_path}")
+    shadow_status, shadow_payload = await asyncio.to_thread(_load_shadow)
+    if shadow_status == "not_found":
+        return api_not_found(str(shadow_payload))
+    if shadow_status == "validation":
+        return api_validation_error(str(shadow_payload))
+    shadow_model_path, shadow_threshold = shadow_payload
 
-    shadow_threshold = 0.5
-    if shadow_record.calibration_thresholds:
-        import json
-        try:
-            cal = json.loads(shadow_record.calibration_thresholds)
-            shadow_threshold = cal.get("threshold", 0.5)
-        except Exception:
-            logger.warning("models.calibration_thresholds_parse_failed", exc_info=True)
+    # Respect configured inference_backend policy (never silently fall back on GPU hosts).
+    from argus.streaming.preview_gateway import PreviewGateway
+
+    cam_cfg = PreviewGateway.for_request(request).find_camera_config(camera_id)
+    inference_backend = str(
+        getattr(getattr(cam_cfg, "anomaly", None), "inference_backend", "auto") or "auto"
+    )
 
     loop = asyncio.get_running_loop()
     result = await loop.run_in_executor(
         _AB_EXECUTOR,
-        _run_ab_heatmap, frame, production_detector,
-        shadow_model_path, shadow_version_id, shadow_threshold,
+        _run_ab_heatmap,
+        frame,
+        production_detector,
+        shadow_model_path,
+        shadow_version_id,
+        shadow_threshold,
+        inference_backend,
     )
 
     return api_success(result)
@@ -1694,24 +1841,43 @@ async def backbone_status(request: Request):
 
 @router.post("/backbone/upgrade")
 async def backbone_upgrade(request: Request, body: BackboneUpgradeRequest):
-    """Upgrade the shared backbone.
+    """Upgrade the shared backbone from a pre-provisioned local artifact inside backbones_dir.
 
-    Body: { backbone_path: str, version: str, triggered_by: str }
+    Body: { backbone_path: str, version: str }
     """
-    denied = _deny_without_permission(request, "manage_models")
-    if denied:
-        return denied
+    if not await asyncio.to_thread(require_human_permission, request, "manage_models"):
+        return api_forbidden("Backbone 升级需要具有权限的独立用户登录会话")
 
-    from pathlib import Path
+    config = getattr(request.app.state, "config", None)
+    storage = getattr(config, "storage", None) if config is not None else None
+    if storage is None:
+        return api_unavailable("配置不可用")
+
+    def _resolve_backbone() -> Path | None:
+        backbones_root = Path(storage.backbones_dir).resolve()
+        return resolve_contained_path(
+            body.backbone_path,
+            [backbones_root],
+            must_exist=True,
+            require_file=True,
+            allow_legacy_cwd_relative=False,
+        )
+
+    resolved_backbone = await asyncio.to_thread(_resolve_backbone)
+    if resolved_backbone is None:
+        return api_validation_error("backbone_path 无效、不存在或超出允许的 backbones 目录")
+    # Disallow triggering remote torch.hub.load from HTTP: BackboneManager.load
+    # only loads locally when suffix is literally in (".bin", ".pt", ".pth").
+    if resolved_backbone.suffix not in (".bin", ".pt", ".pth"):
+        return api_validation_error("backbone_path 必须指向本地 .bin/.pt/.pth 权重文件")
 
     from argus.anomaly.backbone_manager import BackboneManager
 
-    backbone_path = body.backbone_path
     version = body.version
     triggered_by = current_username(request)
 
     manager = BackboneManager.get_instance()
-    success = await asyncio.to_thread(manager.upgrade, Path(backbone_path), version)
+    success = await asyncio.to_thread(manager.upgrade, resolved_backbone, version)
 
     if success:
         logger.info(
@@ -1730,8 +1896,8 @@ async def backbone_upgrade(request: Request, body: BackboneUpgradeRequest):
 def threshold_preview(
     request: Request,
     camera_id: str | None = None,
-    threshold: float = 0.5,
-    days: int = 7,
+    threshold: float = Query(0.5, ge=0.0, le=1.0),
+    days: int = Query(7, ge=1, le=90),
 ) -> JSONResponse:
     """Preview detection metrics at a given anomaly threshold.
 
@@ -1753,13 +1919,12 @@ def threshold_preview(
     cutoff_ts = (datetime.now(timezone.utc) - timedelta(days=days)).timestamp()
 
     with db.get_session() as session:
-        base = select(InferenceRecord).where(InferenceRecord.timestamp >= cutoff_ts)
-        if camera_id:
-            base = base.where(InferenceRecord.camera_id == camera_id)
-
-        # Get all scores for this camera in the time window
-        score_stmt = select(InferenceRecord.anomaly_score).where(
-            InferenceRecord.timestamp >= cutoff_ts
+        # Get bounded scores for this camera in the time window
+        score_stmt = (
+            select(InferenceRecord.anomaly_score)
+            .where(InferenceRecord.timestamp >= cutoff_ts)
+            .order_by(InferenceRecord.timestamp.desc())
+            .limit(100000)
         )
         if camera_id:
             score_stmt = score_stmt.where(InferenceRecord.camera_id == camera_id)

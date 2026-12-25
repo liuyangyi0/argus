@@ -1,5 +1,6 @@
 import { api, unwrap, u } from './client'
 import { ApiError } from '../types/api'
+import { randomUUID } from '../utils/uuid'
 import type { RollbackReadinessResponse } from '../types/generated-openapi'
 import type {
   ApiResponse,
@@ -31,15 +32,16 @@ export const getModelRegistry = (cameraId?: string): Promise<ModelRegistryRespon
     .then(unwrap)
 export const activateModel = (versionId: string): Promise<ModelRuntimeMutationResponse> =>
   api
-    .post<ApiResponse<ModelRuntimeMutationResponse>>(`/models/${versionId}/activate`)
+    .post<ApiResponse<ModelRuntimeMutationResponse>>(`/models/${encodeURIComponent(versionId)}/activate`)
     .then(unwrap)
-export const deleteModel = (versionId: string) => api.delete(`/models/${versionId}`).then(u)
+export const deleteModel = (versionId: string) =>
+  api.delete(`/models/${encodeURIComponent(versionId)}`).then(u)
 export const reexportModel = (versionId: string, data: { export_format?: string; quantization?: string }) =>
-  api.post(`/models/${versionId}/reexport`, data, { timeout: 300000 }).then(u)
+  api.post(`/models/${encodeURIComponent(versionId)}/reexport`, data, { timeout: 300000 }).then(u)
 export const recalibrateModel = (versionId: string) =>
   api
     .post<ApiResponse<ModelRecalibrationResponse>>(
-      `/models/${versionId}/recalibrate`,
+      `/models/${encodeURIComponent(versionId)}/recalibrate`,
       {},
       { timeout: 120000 },
     )
@@ -98,13 +100,7 @@ function releaseFingerprint(versionId: string, action: string, data: ReleaseComm
 }
 
 function newReleaseKey(): string {
-  if (typeof crypto.randomUUID === 'function') return crypto.randomUUID()
-  // getRandomValues also works on an authenticated LAN dashboard over HTTP.
-  const bytes = crypto.getRandomValues(new Uint8Array(16))
-  bytes[6] = (bytes[6] & 0x0f) | 0x40
-  bytes[8] = (bytes[8] & 0x3f) | 0x80
-  const hex = Array.from(bytes, value => value.toString(16).padStart(2, '0')).join('')
-  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`
+  return randomUUID()
 }
 
 export function acknowledgeReleaseOperation(operation: ReleaseOperation): void {
@@ -131,7 +127,7 @@ async function submitRelease(
   }
   try {
     const result = await api.post<ApiResponse<ModelReleaseMutationResponse>>(
-      `/models/${versionId}/${action}`, { ...data, idempotency_key: key },
+      `/models/${encodeURIComponent(versionId)}/${action}`, { ...data, idempotency_key: key },
     ).then(unwrap)
     if (result.operation?.status !== 'pending') {
       releaseRequestKeys.delete(fingerprint)
@@ -159,10 +155,10 @@ export const retireModel = (versionId: string, data?: Omit<ModelReleaseRequest, 
 export const rollbackModel = (versionId: string, data: ModelRollbackRequest): Promise<ModelReleaseMutationResponse> =>
   submitRelease(versionId, 'rollback', data)
 export const getRollbackReadiness = (versionId: string): Promise<RollbackReadiness> =>
-  api.get<ApiResponse<RollbackReadiness>>(`/models/${versionId}/rollback-readiness`).then(unwrap)
+  api.get<ApiResponse<RollbackReadiness>>(`/models/${encodeURIComponent(versionId)}/rollback-readiness`).then(unwrap)
 export const getReleaseOperation = (operationId: string): Promise<ReleaseOperation> =>
   api
-    .get<ApiResponse<ReleaseOperationResponse>>(`/models/release-operations/${operationId}`)
+    .get<ApiResponse<ReleaseOperationResponse>>(`/models/release-operations/${encodeURIComponent(operationId)}`)
     .then(unwrap)
     .then(response => {
       acknowledgeReleaseOperation(response.operation)
@@ -170,11 +166,11 @@ export const getReleaseOperation = (operationId: string): Promise<ReleaseOperati
     })
 export const getReleaseReadiness = (versionId: string): Promise<ReleaseReadiness> =>
   api
-    .get<ApiResponse<ReleaseReadiness>>(`/models/${versionId}/release-readiness`)
+    .get<ApiResponse<ReleaseReadiness>>(`/models/${encodeURIComponent(versionId)}/release-readiness`)
     .then(unwrap)
 export const getStageHistory = (versionId: string) =>
   api
-    .get<ApiResponse<ModelEventListResponse>>(`/models/${versionId}/stage-history`)
+    .get<ApiResponse<ModelEventListResponse>>(`/models/${encodeURIComponent(versionId)}/stage-history`)
     .then(unwrap)
 export const getVersionEvents = (params?: { camera_id?: string; limit?: number }) =>
   api
@@ -182,7 +178,7 @@ export const getVersionEvents = (params?: { camera_id?: string; limit?: number }
     .then(unwrap)
 export const getShadowReport = (versionId: string, params?: { camera_id?: string; days?: number }): Promise<ShadowReportResponse> =>
   api
-    .get<ApiResponse<ShadowReportResponse>>(`/models/${versionId}/shadow-report`, { params })
+    .get<ApiResponse<ShadowReportResponse>>(`/models/${encodeURIComponent(versionId)}/shadow-report`, { params })
     .then(unwrap)
 export const getBackboneStatus = () => api.get('/models/backbone/status').then(u)
 
@@ -203,11 +199,11 @@ export const getThresholdPreview = (params: { camera_id?: string; threshold?: nu
 // ── A/B Comparison ──
 export const getABScores = (versionId: string, params?: { camera_id?: string; days?: number; limit?: number }): Promise<ABScoresResponse> =>
   api
-    .get<ApiResponse<ABScoresResponse>>(`/models/${versionId}/ab-scores`, { params })
+    .get<ApiResponse<ABScoresResponse>>(`/models/${encodeURIComponent(versionId)}/ab-scores`, { params })
     .then(unwrap)
 export const getABDistribution = (versionId: string, params?: { camera_id?: string; days?: number; bins?: number }): Promise<ABDistributionResponse> =>
   api
-    .get<ApiResponse<ABDistributionResponse>>(`/models/${versionId}/ab-distribution`, { params })
+    .get<ApiResponse<ABDistributionResponse>>(`/models/${encodeURIComponent(versionId)}/ab-distribution`, { params })
     .then(unwrap)
 export const runABLiveCompare = (cameraId: string, shadowVersionId: string): Promise<ABLiveCompareResponse> =>
   api

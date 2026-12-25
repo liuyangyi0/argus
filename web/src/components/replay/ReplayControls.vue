@@ -129,6 +129,14 @@ const hasYoloData = computed(() => {
   return Array.isArray(boxes) && boxes.length > 0
 })
 
+const hasTrajectoryData = computed(() => {
+  const byTrack = ctrl.signals.value?.trajectory_points_by_track
+  if (byTrack && Object.keys(byTrack).length > 0) return true
+  const pts = ctrl.signals.value?.trajectory_points
+  if (Array.isArray(pts) && pts.some(Boolean)) return true
+  return (ctrl.trajectoryFits.value?.length ?? 0) > 0
+})
+
 const currentTime = computed(() => {
   const fps = ctrl.fps.value || 15
   return formatPlaybackTime(ctrl.currentIndex.value / fps)
@@ -199,7 +207,7 @@ const remainingRecordingSeconds = computed(() => {
         >框选</button>
         <button
           :class="['toggle-btn', { on: ctrl.showTrajectory.value }]"
-          :disabled="!hasYoloData"
+          :disabled="!hasYoloData && !hasTrajectoryData"
           @click="ctrl.showTrajectory.value = !ctrl.showTrajectory.value"
           title="轨迹叠加"
         >轨迹</button>
@@ -409,6 +417,7 @@ const remainingRecordingSeconds = computed(() => {
   height: 3px;
   background: var(--line-2);
   position: relative;
+  z-index: 2;
   border-radius: 2px;
   pointer-events: none;
 }
@@ -432,22 +441,24 @@ const remainingRecordingSeconds = computed(() => {
   position: absolute;
   top: -3px;
   height: 9px;
+  z-index: 3;
   border-top: 1px solid rgba(34, 197, 94, 0.75);
   border-bottom: 1px solid rgba(34, 197, 94, 0.75);
   background: rgba(34, 197, 94, 0.08);
-  pointer-events: none;
+  pointer-events: auto;
 }
 .tl-clip-start,
 .tl-clip-end {
   position: absolute;
-  top: -1px;
-  width: 6px;
-  height: 11px;
+  top: -2px;
+  width: 8px;
+  height: 13px;
+  z-index: 4;
   pointer-events: auto;
   cursor: pointer;
 }
 .tl-clip-start {
-  left: -1px;
+  left: -2px;
   border-left: 2px solid rgba(34, 197, 94, 0.9);
   border-top: 2px solid rgba(34, 197, 94, 0.9);
   border-bottom: 2px solid rgba(34, 197, 94, 0.9);
@@ -456,7 +467,7 @@ const remainingRecordingSeconds = computed(() => {
   background: rgba(34, 197, 94, 0.25);
 }
 .tl-clip-end {
-  right: -1px;
+  right: -2px;
   border-right: 2px solid rgba(34, 197, 94, 0.9);
   border-top: 2px solid rgba(34, 197, 94, 0.9);
   border-bottom: 2px solid rgba(34, 197, 94, 0.9);
@@ -470,23 +481,26 @@ const remainingRecordingSeconds = computed(() => {
 }
 .tl-clip-del {
   position: absolute;
-  top: -9px;
-  right: -6px;
-  width: 12px;
-  height: 12px;
-  border-radius: 6px;
+  top: -12px;
+  right: -8px;
+  width: 16px;
+  height: 16px;
+  z-index: 5;
+  border-radius: 8px;
   border: 1px solid var(--line-2);
   background: var(--bg);
   color: var(--ink-4);
-  font-size: 9px;
-  line-height: 10px;
+  font-size: 10px;
+  line-height: 14px;
   padding: 0;
   cursor: pointer;
-  display: none;
+  opacity: 0.7;
   pointer-events: auto;
 }
-.tl-clip:hover .tl-clip-del {
-  display: block;
+.tl-clip:hover .tl-clip-del,
+.tl-clip:focus-within .tl-clip-del,
+.tl-clip-del:hover {
+  opacity: 1;
 }
 .tl-clip-del:hover {
   color: #ef4444;
@@ -502,6 +516,7 @@ const remainingRecordingSeconds = computed(() => {
   position: absolute;
   left: 16px; right: 16px;
   top: 6px;
+  z-index: 1;
   width: calc(100% - 32px);
   height: 20px;
   opacity: 0;

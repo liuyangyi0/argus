@@ -112,12 +112,24 @@ class TemporalAnomalyTracker:
         self._next_id = 1
         self._lock = threading.RLock()
 
-    def update(self, regions: list, frame_number: int) -> TemporalAnalysis:
+    def update(
+        self,
+        regions: list,
+        frame_number: int,
+        *,
+        timestamp: float | None = None,
+    ) -> TemporalAnalysis:
         """Update tracks atomically and return the current analysis."""
         with self._lock:
-            return self._update_locked(regions, frame_number)
+            return self._update_locked(regions, frame_number, timestamp=timestamp)
 
-    def _update_locked(self, regions: list, frame_number: int) -> TemporalAnalysis:
+    def _update_locked(
+        self,
+        regions: list,
+        frame_number: int,
+        *,
+        timestamp: float | None = None,
+    ) -> TemporalAnalysis:
         """Update tracks with new frame's anomaly regions.
 
         regions: list of objects with centroid_x, centroid_y, max_score attributes
@@ -130,15 +142,39 @@ class TemporalAnomalyTracker:
         5. Compute velocity from centroid history
         6. Return TemporalAnalysis with severity boost
         """
+        # Detect frame-counter reset/wrap (e.g. reconnect or video loop without
+        # calling reset()): drop stale tracks whose last_seen_frame is ahead of
+        # the incoming frame_number so they never leak or yield negative spans.
+        stale_reset_ids = [
+            tid
+            for tid, track in self._tracks.items()
+            if frame_number < track.last_seen_frame
+        ]
+        if stale_reset_ids:
+            logger.info(
+                "temporal_tracker.frame_counter_reset_detected",
+                frame_number=frame_number,
+                cleared_tracks=len(stale_reset_ids),
+            )
+            for tid in stale_reset_ids:
+                del self._tracks[tid]
+
         # Mark all tracks as unmatched
         for track in self._tracks.values():
             track.matched_this_frame = False
 
         new_tracks_count = 0
-        # Single wall-clock sample per frame — used both for trajectory history
-        # and the F5 stationary-suppression state machine. Sampling once keeps
-        # the empty-regions code path (below) well-defined.
-        now = time.time()
+        # Prefer caller-supplied source timestamp (e.g. replay/capture PTS);
+        # fall back to monotonic clock so wall-clock jumps never corrupt
+        # stationary suppression durations.
+        if (
+            isinstance(timestamp, (int, float))
+            and not isinstance(timestamp, bool)
+            and math.isfinite(timestamp)
+        ):
+            now = float(timestamp)
+        else:
+            now = time.monotonic()
 
         for region in regions:
             cx = region.centroid_x
@@ -159,7 +195,7 @@ class TemporalAnomalyTracker:
                     best_dist = dist
                     best_track_id = tid
 
-            region_area = getattr(region, "area_px", 0)
+            region_area = getattr(region, "area_px", getattr(region, "area", 0))
 
             if best_track_id is not None:
                 # Update existing track
@@ -209,9 +245,12 @@ class TemporalAnomalyTracker:
             tid
             for tid, track in self._tracks.items()
             if not track.matched_this_frame
-            and (frame_number - track.last_seen_frame) > self._max_gap_frames
+            and (
+                frame_number < track.last_seen_frame
+                or (frame_number - track.last_seen_frame) > self._max_gap_frames
+            )
         ]
-        lost_tracks_count = len(lost_ids)
+        lost_tracks_count = len(stale_reset_ids) + len(lost_ids)
         for tid in lost_ids:
             del self._tracks[tid]
 
@@ -230,25 +269,28 @@ class TemporalAnomalyTracker:
             # - entering stationary: remember when it happened (stationary_since)
             # - sustained stationary beyond the configured window: mark suppressed
             # - resumes motion: clear both fields so the track re-arms normally
+            # Unmatched tracks surviving in the grace window must NOT advance
+            # stationary_since or flip suppressed on missing observations.
             if self._stationary_suppress_enabled:
-                if is_stationary:
-                    if track.stationary_since is None:
-                        track.stationary_since = now
-                    elif (
-                        not track.suppressed
-                        and (now - track.stationary_since)
-                        >= self._stationary_suppress_after_s
-                    ):
-                        track.suppressed = True
-                else:
-                    track.stationary_since = None
-                    track.suppressed = False
+                if track.matched_this_frame:
+                    if is_stationary:
+                        if track.stationary_since is None:
+                            track.stationary_since = now
+                        elif (
+                            not track.suppressed
+                            and (now - track.stationary_since)
+                            >= self._stationary_suppress_after_s
+                        ):
+                            track.suppressed = True
+                    else:
+                        track.stationary_since = None
+                        track.suppressed = False
             else:
                 # Feature disabled — make sure we don't leak stale state.
                 track.stationary_since = None
                 track.suppressed = False
 
-            duration_frames = track.last_seen_frame - track.first_seen_frame + 1
+            duration_frames = max(1, track.last_seen_frame - track.first_seen_frame + 1)
             persistence_seconds = duration_frames / self._fps if self._fps > 0 else 0.0
 
             avg_score = track.score_sum / track.score_count if track.score_count > 0 else 0.0

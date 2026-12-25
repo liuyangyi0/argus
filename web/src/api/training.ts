@@ -42,7 +42,7 @@ export const getTrainingJobs = (params?: QueryParams) =>
     .then(unwrap)
 export const getTrainingJob = (jobId: string) =>
   api
-    .get<ApiResponse<TrainingJobInfo>>(`/training-jobs/${jobId}`)
+    .get<ApiResponse<TrainingJobInfo>>(`/training-jobs/${encodeURIComponent(jobId)}`)
     .then(unwrap)
 export const createTrainingJob = (data: {
   job_type: string; camera_id?: string; zone_id?: string;
@@ -50,9 +50,9 @@ export const createTrainingJob = (data: {
   hyperparameters?: Record<string, unknown>; dataset_selection?: DatasetSelection;
 }) => api.post('/training-jobs/', data).then(u)
 export const confirmTrainingJob = (jobId: string, data?: { confirmed_by?: string }) =>
-  api.post(`/training-jobs/${jobId}/confirm`, data || {}).then(u)
+  api.post(`/training-jobs/${encodeURIComponent(jobId)}/confirm`, data || {}).then(u)
 export const rejectTrainingJob = (jobId: string, data?: { rejected_by?: string; reason?: string }) =>
-  api.post(`/training-jobs/${jobId}/reject`, data || {}).then(u)
+  api.post(`/training-jobs/${encodeURIComponent(jobId)}/reject`, data || {}).then(u)
 export const getBackbones = () =>
   api
     .get<ApiResponse<{ backbones: BackboneInfo[] }>>('/training-jobs/backbones/json')

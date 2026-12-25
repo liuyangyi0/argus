@@ -58,8 +58,8 @@ class PolarizationProcessor:
     """Process raw DoFP polarization mosaic frames.
 
     Parameters:
-        deglare_method: ``"stokes"`` uses ``I_diffuse = S0 * (1 - DoLP)``.
-            ``"min_intensity"`` uses ``2 * min(I_0, I_45, I_90, I_135)``.
+        deglare_method: ``"stokes"`` uses ``I_diffuse = 0.5 * S0 * (1 - DoLP)``.
+            ``"min_intensity"`` uses ``min(I_0, I_45, I_90, I_135)``.
         dolp_threshold: DoLP value above which a pixel is considered specular.
     """
 
@@ -99,6 +99,16 @@ class PolarizationProcessor:
         if not _HAS_POLANALYSER:
             return self._passthrough(raw_frame)
 
+        if raw_frame.size == 0:
+            h, w = raw_frame.shape[:2] if raw_frame.ndim >= 2 else (0, 0)
+            return PolarizationResult(
+                deglared=np.zeros((h, w), dtype=np.uint8),
+                dolp=np.zeros((h, w), dtype=np.float32),
+                aolp=np.zeros((h, w), dtype=np.float32),
+                stokes=np.zeros((3, h, w), dtype=np.float32),
+                specular_mask=np.zeros((h, w), dtype=np.uint8),
+            )
+
         # --- demosaic ------------------------------------------------
         if raw_frame.ndim == 2:
             channels = pa.demosaicing(raw_frame)  # (4, H, W) or (H, W, 4)
@@ -128,12 +138,12 @@ class PolarizationProcessor:
 
         # --- DoLP / AoLP ---------------------------------------------
         dolp = np.zeros_like(s0)
-        nonzero = s0 > 0
+        nonzero = np.isfinite(s0) & (s0 > 0)
         dolp[nonzero] = np.sqrt(s1[nonzero] ** 2 + s2[nonzero] ** 2) / s0[nonzero]
-        dolp = np.clip(dolp, 0.0, 1.0)
+        dolp = np.clip(np.nan_to_num(dolp, nan=0.0, posinf=1.0, neginf=0.0), 0.0, 1.0)
 
         aolp = 0.5 * np.arctan2(s2, s1)  # range [-pi/2, pi/2]
-        aolp = aolp % np.pi  # map to [0, pi]
+        aolp = np.nan_to_num(aolp, nan=0.0, posinf=0.0, neginf=0.0) % np.pi  # map to [0, pi]
 
         # --- deglare --------------------------------------------------
         if self.deglare_method == "stokes":
@@ -141,10 +151,11 @@ class PolarizationProcessor:
         else:
             deglared = self._deglare_min_intensity(channels)
 
+        deglared_u8 = self._deglared_to_uint8(deglared, channels)
         specular_mask = (dolp >= self.dolp_threshold).astype(np.uint8)
 
         return PolarizationResult(
-            deglared=deglared.astype(np.uint8) if deglared.max() > 1.0 else deglared,
+            deglared=deglared_u8,
             dolp=dolp.astype(np.float32),
             aolp=aolp.astype(np.float32),
             stokes=stokes.astype(np.float32),
@@ -158,17 +169,54 @@ class PolarizationProcessor:
     def _deglare_stokes(s0: np.ndarray, dolp: np.ndarray) -> np.ndarray:
         """Remove specular component via Stokes decomposition.
 
-        ``I_diffuse = S0 * (1 - DoLP)``
+        ``I_diffuse = 0.5 * S0 * (1 - DoLP)`` (scaled to match per-channel
+        intensity: for uniform unpolarized input ``I_0=I_45=I_90=I_135=v``,
+        ``S0 = 2v`` and ``DoLP = 0``, yielding ``v``).
         """
-        return s0 * (1.0 - dolp)
+        return 0.5 * s0 * (1.0 - dolp)
 
     @staticmethod
     def _deglare_min_intensity(channels: np.ndarray) -> np.ndarray:
         """Remove specular component via minimum-intensity estimate.
 
-        ``I_diffuse = 2 * min(I_0, I_45, I_90, I_135)``
+        ``I_diffuse = min(I_0, I_45, I_90, I_135)`` (for uniform unpolarized
+        input ``I_0=I_45=I_90=I_135=v``, yielding ``v``).
         """
-        return 2.0 * np.min(channels.astype(np.float64), axis=-1)
+        if channels.size == 0 or channels.shape[-1] == 0:
+            return np.zeros(channels.shape[:2], dtype=np.float64)
+        return np.min(channels.astype(np.float64), axis=-1)
+
+    @staticmethod
+    def _deglared_to_uint8(deglared: np.ndarray, channels: np.ndarray) -> np.ndarray:
+        """Scale and clip diffuse intensity to ``uint8`` without wraparound."""
+        if deglared.size == 0:
+            return np.zeros(deglared.shape, dtype=np.uint8)
+
+        dtype = channels.dtype
+        if dtype == np.uint16:
+            scaled = np.nan_to_num(
+                deglared, nan=0.0, posinf=65535.0, neginf=0.0,
+            ) / 257.0
+        elif np.issubdtype(dtype, np.floating):
+            ch_f = channels.astype(np.float64, copy=False)
+            finite_ch = ch_f[np.isfinite(ch_f)]
+            is_unit_range = (
+                finite_ch.size > 0
+                and float(finite_ch.min()) >= 0.0
+                and float(finite_ch.max()) <= 1.0
+            )
+            scaled = np.nan_to_num(
+                deglared,
+                nan=0.0,
+                posinf=1.0 if is_unit_range else 255.0,
+                neginf=0.0,
+            )
+            if is_unit_range:
+                scaled = scaled * 255.0
+        else:
+            scaled = np.nan_to_num(deglared, nan=0.0, posinf=255.0, neginf=0.0)
+
+        return np.rint(np.clip(scaled, 0.0, 255.0)).astype(np.uint8)
 
     # ------------------------------------------------------------------
     # Fallback

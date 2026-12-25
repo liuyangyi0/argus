@@ -8,19 +8,31 @@ const lastFetch = ref<number | null>(null)
 const fetchError = ref<string>('')
 const loading = ref(true)
 let timer: number | undefined
+let refreshInFlight = false
+let refreshSeq = 0
+let disposed = false
 
 async function refresh() {
+  if (refreshInFlight || disposed) return
+  refreshInFlight = true
+  const seq = ++refreshSeq
   if (lastFetch.value === null && models.value.length === 0) {
     loading.value = true
   }
   try {
-    models.value = await getModelsStatus()
+    const result = await getModelsStatus()
+    if (disposed || seq !== refreshSeq) return
+    models.value = result
     lastFetch.value = Date.now() / 1000
     fetchError.value = ''
   } catch (e) {
+    if (disposed || seq !== refreshSeq) return
     fetchError.value = String((e as Error)?.message ?? e)
   } finally {
-    loading.value = false
+    refreshInFlight = false
+    if (!disposed && seq === refreshSeq) {
+      loading.value = false
+    }
   }
 }
 
@@ -29,6 +41,8 @@ onMounted(() => {
   timer = window.setInterval(refresh, 5000)
 })
 onBeforeUnmount(() => {
+  disposed = true
+  refreshSeq++
   if (timer !== undefined) window.clearInterval(timer)
 })
 

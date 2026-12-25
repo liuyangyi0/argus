@@ -20,7 +20,7 @@ const {
 let _filterTimer: ReturnType<typeof setTimeout> | null = null
 function debouncedFetchData() {
   if (_filterTimer) clearTimeout(_filterTimer)
-  _filterTimer = setTimeout(() => store.fetchAlerts(), 300)
+  _filterTimer = setTimeout(() => { void store.fetchAlerts({ offset: 0 }) }, 300)
 }
 
 onBeforeUnmount(() => {
@@ -28,8 +28,12 @@ onBeforeUnmount(() => {
 })
 
 function setSeverity(value: string) {
+  if (_filterTimer) {
+    clearTimeout(_filterTimer)
+    _filterTimer = null
+  }
   filters.value.severity = value
-  store.fetchAlerts()
+  void store.fetchAlerts({ offset: 0 })
 }
 
 function buildExportParams(): string {

@@ -20,7 +20,7 @@ router = APIRouter()
 
 
 @router.get("")
-async def get_me(request: Request) -> JSONResponse:
+def get_me(request: Request) -> JSONResponse:
     """Return the current session user's identity in the API envelope.
 
     Response (200):

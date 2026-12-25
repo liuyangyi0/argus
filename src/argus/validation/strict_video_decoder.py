@@ -587,17 +587,21 @@ class StrictVideoDecoder(Iterator[StrictDecodedFrame]):
                 process.wait()
 
     def __exit__(self, exc_type, exc, traceback) -> bool:
-        if exc_type is not None:
-            self._abort()
-        elif not self._complete:
-            self._abort()
-            raise StrictDecodeError(
-                "strict decoder was not consumed through verified clean EOF"
-            )
-        if self._process is not None and self._process.stdout is not None:
-            self._process.stdout.close()
-        if self._stderr_file is not None:
-            self._stderr_file.close()
+        try:
+            if exc_type is not None:
+                self._abort()
+            elif not self._complete:
+                self._abort()
+                raise StrictDecodeError(
+                    "strict decoder was not consumed through verified clean EOF"
+                )
+        finally:
+            try:
+                if self._process is not None and self._process.stdout is not None:
+                    self._process.stdout.close()
+            finally:
+                if self._stderr_file is not None:
+                    self._stderr_file.close()
         return False
 
     def evidence(self) -> dict[str, Any]:

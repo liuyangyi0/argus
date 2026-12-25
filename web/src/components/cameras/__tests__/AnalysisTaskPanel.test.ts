@@ -201,9 +201,9 @@ describe('AnalysisTaskPanel', () => {
     const wrapper = mount(AnalysisTaskPanel, { props: { cameraId: 'cam1', canManage: true },
       global: { plugins: [pinia], stubs: { TaskWorkbench: true } } })
     await flushPromises()
-    const oldWorkbench = wrapper.findComponent({ name: 'TaskWorkbench' }).vm
+    const oldWorkbenchUid = wrapper.findComponent({ name: 'TaskWorkbench' }).vm.$.uid
     auth.currentUser = { username: 'second-engineer', role: 'engineer' }; await flushPromises()
-    expect(wrapper.findComponent({ name: 'TaskWorkbench' }).vm).not.toBe(oldWorkbench)
+    expect(wrapper.findComponent({ name: 'TaskWorkbench' }).vm.$.uid).not.toBe(oldWorkbenchUid)
     expect(getAnalysisTasks).toHaveBeenCalledTimes(2)
     wrapper.unmount()
   })

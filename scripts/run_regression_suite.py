@@ -24,6 +24,7 @@ import json
 import math
 import sys
 from collections import Counter
+from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -280,21 +281,33 @@ def score_distribution(records: list[dict]) -> dict:
     }
 
 
+_CHANNEL_ALIASES = {
+    "projectile": "fast_motion",
+    "fast_projectile": "fast_motion",
+    "frame_anomaly": "anomaly",
+    "inference": "anomaly",
+    "object": "anomaly",
+    "hybrid": "anomaly",
+    "scene_change": "persistent_change",
+    "new_object": "persistent_change",
+    "safety_channel": "simplex",
+    "simple_detector": "simplex",
+    "visible_plume": "plume",
+}
+
+
 def _normalize_channel(raw: Any) -> str | None:
     if raw in (None, ""):
         return None
     value = str(raw).lower()
-    if value in {"projectile", "fast_projectile"}:
-        return "fast_motion"
-    if value in {"frame_anomaly", "inference", "object", "hybrid"}:
-        return "anomaly"
-    if value in {"scene_change", "new_object"}:
-        return "persistent_change"
-    if value in {"safety_channel", "simple_detector"}:
-        return "simplex"
-    if value in {"visible_plume"}:
-        return "plume"
-    return value
+    return _CHANNEL_ALIASES.get(value, value)
+
+
+def _equivalent_detection_types(expected: tuple[str, ...]) -> tuple[str, ...]:
+    """Give location review the same type aliases as temporal event scoring."""
+    channels = {channel for raw in expected if (channel := _normalize_channel(raw))}
+    aliases = {key for key, value in _CHANNEL_ALIASES.items() if value in channels}
+    return tuple(sorted(channels | aliases))
 
 
 def _channels_from_record(record: dict, default_channel: str) -> list[str]:
@@ -356,24 +369,6 @@ def _events_by_frame(candidate_events: list[dict]) -> dict[int, list[dict]]:
     return by_frame
 
 
-def _channels_for_frame(
-    record: dict,
-    events_by_frame: dict[int, list[dict]],
-    default_channel: str,
-) -> list[str]:
-    frame_index = record.get("frame_index")
-    try:
-        events = events_by_frame.get(int(frame_index), [])
-    except (TypeError, ValueError):
-        events = []
-    channels: list[str] = []
-    for event in events:
-        channels.extend(_channels_from_record(event, default_channel))
-    if channels:
-        return channels
-    return _channels_from_record(record, default_channel)
-
-
 def _emitted_alert_channels(record: dict, default_channel: str) -> set[str]:
     """Return channels from emitted alerts, never from candidate-only sidecars."""
     if int(record.get("predicted") or 0) != 1:
@@ -389,6 +384,58 @@ def _emitted_alert_channels(record: dict, default_channel: str) -> set[str]:
     return channels or {default_channel}
 
 
+def _fp_observations(
+    frame: dict, alerts_by_id: dict[str, dict], default_channel: str,
+) -> Iterator[tuple[dict, str | None, str]]:
+    """Expand a scored FP frame into its emitted alerts or legacy observations."""
+    ids = frame.get("alert_ids")
+    if not isinstance(ids, list) or not ids:
+        ids = [frame.get("alert_id")]
+    types = frame.get("detection_types")
+    if not isinstance(types, list) or not types:
+        types = [frame.get("detection_type")]
+    seen: set[str] = set()
+    for index in range(max(len(ids), len(types))):
+        alert_id = ids[index] if index < len(ids) else None
+        if isinstance(alert_id, str) and alert_id:
+            if alert_id in seen:
+                continue
+            seen.add(alert_id)
+        else:
+            alert_id = None
+        alert = alerts_by_id.get(alert_id, {}) if alert_id else {}
+        raw_type = alert.get("detection_type") or (types[index] if index < len(types) else None)
+        # Old detector records may carry a channel but do not represent
+        # emitted alerts. Candidate sidecars never establish alert identity.
+        yield alert or frame, alert_id, str(raw_type or frame.get("channel") or default_channel)
+
+
+def _fp_identity(observation: dict, alert_id: str | None) -> tuple[str, str | None]:
+    evidence = observation.get("evidence_json")
+    features = evidence.get("features") if isinstance(evidence, dict) else None
+    incident = features.get("incident_key") if isinstance(features, dict) else None
+    incident = incident or observation.get("incident_key")
+    if isinstance(incident, str) and incident.strip():
+        return "incident_key", incident.strip()
+    objects = observation.get("detected_objects") or []
+    track = observation.get("track_id")
+    if (
+        track is None and isinstance(objects, list)
+        and len(objects) == 1 and isinstance(objects[0], dict)
+    ):
+        track = objects[0].get("track_id")
+    if type(track) in (str, int) and str(track).strip():
+        return "track_id", str(track).strip()
+    # AlertGrader groups by zone and wall-clock time alone. Its event_group_id
+    # cannot justify merging two distinct alerts when incident evidence is absent.
+    if alert_id:
+        return "alert_id", alert_id
+    # Preserve time-based estimates for detector-only/legacy files. Separate
+    # known groups, but do not claim that a shared group proves a common cause.
+    group = observation.get("event_group_id")
+    return "legacy_gap", str(group) if group is not None else None
+
+
 def false_positive_events(
     result: dict,
     *,
@@ -396,7 +443,7 @@ def false_positive_events(
     candidate_events: list[dict] | None = None,
     default_channel: str = "anomaly",
 ) -> list[dict]:
-    """Group frame-level false positives into event-level false positives."""
+    """Apply the gap per camera, zone, detection type and observed incident."""
     frames = sorted(
         (
             record
@@ -408,36 +455,55 @@ def false_positive_events(
     if not frames:
         return []
 
+    alerts_by_id = {
+        alert["alert_id"]: alert for alert in result.get("alerts") or []
+        if isinstance(alert, dict) and isinstance(alert.get("alert_id"), str)
+    }
     by_frame = _events_by_frame(candidate_events or [])
-    events: list[list[dict]] = []
-    current: list[dict] = []
-    last_ts: float | None = None
-    for record in frames:
-        ts = float(record.get("timestamp_sec") or 0.0)
-        if current and last_ts is not None and ts - last_ts > gap_seconds:
-            events.append(current)
-            current = []
-        current.append(record)
-        last_ts = ts
-    if current:
-        events.append(current)
-
+    latest: dict[tuple, dict] = {}
     grouped: list[dict] = []
-    for records in events:
-        channels = Counter()
-        for record in records:
-            channels.update(_channels_for_frame(record, by_frame, default_channel))
-        grouped.append({
-            "start_frame": int(records[0].get("frame_index", 0)),
-            "end_frame": int(records[-1].get("frame_index", 0)),
-            "start_sec": float(records[0].get("timestamp_sec") or 0.0),
-            "end_sec": float(records[-1].get("timestamp_sec") or 0.0),
-            "frame_count": len(records),
-            "max_score": max(float(r.get("score") or 0.0) for r in records),
-            "mean_score": sum(float(r.get("score") or 0.0) for r in records) / len(records),
-            "channels": dict(sorted(channels.items())),
-            "primary_channel": channels.most_common(1)[0][0] if channels else default_channel,
-        })
+    for frame in frames:
+        ts = float(frame.get("timestamp_sec") or 0.0)
+        index = int(frame.get("frame_index", 0))
+        for obs, alert_id, detection_type in _fp_observations(frame, alerts_by_id, default_channel):
+            camera = obs.get("camera_id") or frame.get("camera_id") or result.get("camera_id")
+            zone = obs.get("zone_id") or frame.get("zone_id")
+            basis, identity = _fp_identity(obs, alert_id)
+            # Mirror AlertGrader._tracking_detection_type. A corroborated
+            # appearance can alternate between hybrid and anomaly on one track.
+            if (
+                detection_type == "hybrid" and basis == "incident_key"
+                and ":appearance_anomaly:" in f":{identity}:"
+            ):
+                detection_type = "anomaly"
+            key = (camera, zone, detection_type, basis, identity)
+            channel = _normalize_channel(detection_type) or default_channel
+            score = float(obs.get("anomaly_score", frame.get("score")) or 0.0)
+            event = latest.get(key)
+            if event is None or ts - event["end_sec"] > gap_seconds:
+                event = {
+                    "camera_id": camera, "zone_id": zone, "detection_type": detection_type,
+                    "grouping_basis": basis, "grouping_id": identity,
+                    "start_frame": index, "end_frame": None, "start_sec": ts, "end_sec": ts,
+                    "frame_count": 0, "identified_alert_count": 0,
+                    "max_score": score, "mean_score": 0.0,
+                    "channels": {channel: 0}, "primary_channel": channel,
+                    "candidate_channels": {},
+                }
+                latest[key] = event
+                grouped.append(event)
+            if index != event["end_frame"]:
+                event["frame_count"] += 1
+                for candidate in by_frame.get(index, []):
+                    for name in _channels_from_record(candidate, default_channel):
+                        counts = event["candidate_channels"]
+                        counts[name] = counts.get(name, 0) + 1
+            event["end_frame"] = index
+            event["end_sec"] = ts
+            event["channels"][channel] += 1
+            event["identified_alert_count"] += int(alert_id is not None)
+            event["max_score"] = max(event["max_score"], score)
+            event["mean_score"] += (score - event["mean_score"]) / event["channels"][channel]
     return grouped
 
 
@@ -863,6 +929,32 @@ def channel_totals(fp_events: list[dict]) -> dict[str, int]:
     return dict(sorted(counter.items()))
 
 
+def _fp_burden(
+    fp_events: list[dict], fp_frames: int, normal_frames: int, *, pipeline_hours: float | None,
+) -> dict:
+    """Keep alarm load and sampled-frame occupancy visible alongside event FP/h."""
+    identified = sum(event["identified_alert_count"] for event in fp_events)
+    complete = all(
+        event["identified_alert_count"] == sum(event["channels"].values())
+        for event in fp_events
+    )
+    return {
+        "false_positive_frame_count": fp_frames,
+        "normal_frame_count": normal_frames,
+        "false_positive_frame_fraction": fp_frames / normal_frames if normal_frames else None,
+        "identified_false_positive_alert_count": identified,
+        "false_positive_alerts_per_hour": (
+            identified / pipeline_hours if complete and pipeline_hours and pipeline_hours > 0 else None
+        ),
+        "longest_false_positive_span_sec": max(
+            (event["end_sec"] - event["start_sec"] for event in fp_events), default=None,
+        ),
+        "false_positive_grouping_counts": dict(Counter(
+            event["grouping_basis"] for event in fp_events
+        )),
+    }
+
+
 def summarize_clip_result(
     result: dict,
     clip: RegressionClip,
@@ -874,7 +966,7 @@ def summarize_clip_result(
     """Build a clip-level event summary from an evaluate_video result."""
     frames = list(result.get("frames") or [])
     fp_events = false_positive_events(
-        result,
+        result if result.get("camera_id") else {**result, "camera_id": clip.camera_id},
         gap_seconds=fp_gap_seconds,
         candidate_events=candidate_events,
         default_channel=default_channel,
@@ -888,6 +980,8 @@ def summarize_clip_result(
     )
     normal_hours = normal_seconds / 3600.0
     fp_per_hour = len(fp_events) / normal_hours if normal_hours > 0 else None
+    # Count each eligible sample once, including frames that emitted multiple alerts.
+    decisions = Counter(r.get("decision") for r in frames if _is_score_eligible(r))
     metrics = result.get("metrics")
     legacy_scene_guard = result.get("scene_guard_summary")
     scene_guard_score_eligible = result.get(
@@ -935,6 +1029,9 @@ def summarize_clip_result(
         "candidate_confirmation_contract": result.get(
             "candidate_confirmation_contract"
         ),
+        "spatial_review": result.get("spatial_review"),
+        "fast_motion_review": result.get("fast_motion_review"),
+        "detection_shadow": result.get("detection_shadow"),
         "release_contract": result.get("release_contract"),
         # ``scene_guard`` remains the compatibility key and intentionally
         # means score-eligible coverage.  The explicit keys preserve both the
@@ -969,6 +1066,10 @@ def summarize_clip_result(
         "false_positive_events": fp_events,
         "false_positive_event_count": len(fp_events),
         "false_positive_events_per_hour": fp_per_hour,
+        **_fp_burden(
+            fp_events, decisions["fp"], decisions["fp"] + decisions["tn"],
+            pipeline_hours=normal_hours if result.get("evaluation_mode") == "pipeline" else None,
+        ),
         "channel_totals": channel_totals(fp_events),
         "positive_events": positive,
         "expected_detection_types": list(clip.expected_detection_types),
@@ -1426,6 +1527,17 @@ def aggregate_suite(
     )
     normal_hours = sum(float(item.get("normal_seconds") or 0.0) for item in evaluated) / 3600.0
     fp_events = sum(int(item.get("false_positive_event_count") or 0) for item in evaluated)
+    # Summaries loaded from older producers need not contain per-frame data.
+    fp_burden = {}
+    if evaluated and all("false_positive_frame_count" in item for item in evaluated):
+        fp_burden = _fp_burden(
+            [event for item in evaluated for event in item["false_positive_events"]],
+            sum(item["false_positive_frame_count"] for item in evaluated),
+            sum(item["normal_frame_count"] for item in evaluated),
+            pipeline_hours=normal_hours if all(
+                item.get("evaluation_mode") == "pipeline" for item in evaluated
+            ) else None,
+        )
     positive_total = sum(
         int((item.get("positive_events") or {}).get("events_total") or 0)
         for item in evaluated
@@ -1450,11 +1562,8 @@ def aggregate_suite(
     static_foreign_hit = positive_hits_by_kind["static_foreign"]
     projectile_total = positive_events_by_kind["projectile"]
     projectile_hit = positive_hits_by_kind["projectile"]
-    static_foreign_recall = (
-        static_foreign_hit / static_foreign_total
-        if static_foreign_total > 0
-        else None
-    )
+    static_foreign_recall = positive_recall_by_kind.get("static_foreign")
+    projectile_recall = positive_recall_by_kind.get("projectile")
     fully_excluded_positive_total = sum(
         int((item.get("positive_events") or {}).get("fully_excluded_events") or 0)
         for item in evaluated
@@ -2016,15 +2125,20 @@ def aggregate_suite(
             else "insufficient_data"
         ),
         "event_recall": (
-            "pass" if recall is not None and recall >= 0.95
+            "pass" if recall is not None and 0.95 <= recall <= 1.0
             else "fail" if recall is not None
             else "insufficient_data"
         ),
         "static_foreign_recall": (
             "pass"
-            if static_foreign_recall is not None and static_foreign_recall >= 0.95
+            if static_foreign_recall is not None and 0.95 <= static_foreign_recall <= 1.0
             else "fail"
             if static_foreign_recall is not None
+            else "insufficient_data"
+        ),
+        "projectile_recall": (
+            "pass" if projectile_recall is not None and 0.95 <= projectile_recall <= 1.0
+            else "fail" if projectile_recall is not None
             else "insufficient_data"
         ),
         "delay_p95": (
@@ -2133,6 +2247,7 @@ def aggregate_suite(
         "normal_corpus_sufficient": normal_hours >= DEFAULT_MIN_NORMAL_HOURS,
         "false_positive_event_count": fp_events,
         "false_positive_events_per_hour": fp_per_hour,
+        **fp_burden,
         "positive_event_count": positive_total,
         "min_positive_event_count": DEFAULT_MIN_POSITIVE_EVENTS,
         "positive_events_by_kind": dict(sorted(positive_events_by_kind.items())),
@@ -2147,6 +2262,7 @@ def aggregate_suite(
         "static_foreign_event_recall": static_foreign_recall,
         "projectile_event_count": projectile_total,
         "projectile_event_hit_count": projectile_hit,
+        "projectile_event_recall": projectile_recall,
         "min_projectile_event_count": DEFAULT_MIN_PROJECTILE_EVENTS,
         "positive_corpus_sufficient": (
             static_foreign_total >= DEFAULT_MIN_POSITIVE_EVENTS
@@ -2340,13 +2456,18 @@ def build_markdown_report(payload: dict) -> str:
             f"{suite['acceptance']['false_positive_rate']} |"
         ),
         (
-            "| Overall event recall (diagnostic) | >= 0.95 | "
+            "| Overall event recall | >= 0.95 | "
             f"{_fmt(suite['event_recall'])} | {suite['acceptance']['event_recall']} |"
         ),
         (
             "| Static foreign-object recall | >= 0.95 | "
             f"{_fmt(suite['static_foreign_event_recall'])} | "
             f"{suite['acceptance']['static_foreign_recall']} |"
+        ),
+        (
+            "| Projectile recall | >= 0.95 | "
+            f"{_fmt(suite.get('projectile_event_recall'))} | "
+            f"{suite['acceptance'].get('projectile_recall', 'insufficient_data')} |"
         ),
         (
             "| P95 detection delay (s) | <= 10.00 | "
@@ -2395,9 +2516,39 @@ def build_markdown_report(payload: dict) -> str:
             f"{suite.get('scene_profile_operator_approval_reason_counts') or {}}"
         ),
         "",
+        "## False Positive Burden",
+        "",
+        "| Clip | FP frames / normal samples | Fraction | Identified alerts | "
+        "Alerts/h | Longest group (s) | Groups by basis |",
+        "|---|---:|---:|---:|---:|---:|---|",
+    ]
+    for item in [*clips, suite]:
+        if "false_positive_frame_count" not in item:
+            continue
+        bases = ", ".join(
+            f"{basis}={count}" for basis, count in sorted(
+                item["false_positive_grouping_counts"].items()
+            )
+        ) or "-"
+        lines.append(
+            f"| {item.get('clip_id', 'All')} | "
+            f"{item['false_positive_frame_count']} / {item['normal_frame_count']} | "
+            f"{_fmt(item['false_positive_frame_fraction'])} | "
+            f"{item['identified_false_positive_alert_count']} | "
+            f"{_fmt(item.get('false_positive_alerts_per_hour'))} | "
+            f"{_fmt(item['longest_false_positive_span_sec'])} | {bases} |"
+        )
+    lines += [
+        "",
+        "Each eligible normal sample counts once. Identified alerts require an "
+        "emitted alert ID. A detector-only sample cannot establish alert delivery.",
+        "Groups use camera, zone, detection type and incident or track identity. "
+        "Unattributed alerts stay separate. Legacy gap groups are time-based estimates "
+        "without confirmed incident identity.",
+        "",
         "## Channel Attribution",
         "",
-        "| Channel | FP frame evidence count |",
+        "| Channel | FP observations (alerts or detector samples) |",
         "|---|---:|",
     ]
     if suite["channel_totals"]:
@@ -2523,6 +2674,96 @@ def build_markdown_report(payload: dict) -> str:
             f"{release_blockers} | "
             f"{item.get('status')} |"
         )
+    spatial_rows = [
+        (item.get("clip_id"), event)
+        for item in clips
+        for event in (item.get("spatial_review") or {}).get("events") or []
+    ]
+    if spatial_rows:
+        lines += [
+            "",
+            "## Final Alert Location Review",
+            "",
+            "Diagnostic only. A matching alert must overlap the annotated box "
+            "in the same source frame (IoU >= 0.30) and satisfy any configured type filter. "
+            "Missing boxes cannot establish a match.",
+            "",
+            "| Clip | Event | Result | Best IoU | Frame | Alert |",
+            "|---|---|---|---:|---:|---|",
+        ]
+        for clip_id, event in spatial_rows:
+            lines.append(
+                f"| {clip_id} | {event.get('name') or '-'} | {event.get('status')} | "
+                f"{_fmt(event.get('best_iou'))} | {_fmt(event.get('frame_index'))} | "
+                f"{event.get('alert_id') or '-'} |"
+            )
+    shadow_rows = [
+        (clip.get("clip_id"), stage, observation)
+        for clip in clips
+        for stage, observation in (clip.get("detection_shadow") or {}).items()
+    ]
+    if shadow_rows:
+        lines += [
+            "",
+            "## Detection Shadow",
+            "",
+            "Diagnostic observations only. Skipped or unavailable stages provide no "
+            "negative evidence. Stage time measures observer processing on the replay host.",
+            "",
+            "| Clip | Stage | States | Frames without stage | Frames with evidence | "
+            "Observations | Stage P95 (ms) |",
+            "|---|---|---|---:|---:|---|---:|",
+        ]
+        for clip_id, stage, observation in shadow_rows:
+            lines.append(
+                f"| {clip_id} | {stage} | {observation['state_counts']} | "
+                f"{observation['frames_without_stage']} | {observation['frames_with_evidence']} | "
+                f"{observation['observation_counts']} | {observation['stage_p95_ms']} |"
+            )
+    motion_rows = [
+        (item.get("clip_id"), item["fast_motion_review"])
+        for item in clips if item.get("fast_motion_review")
+    ]
+    if motion_rows:
+        lines += [
+            "",
+            "## Fast Motion Replay Comparison",
+            "",
+            "Diagnostic frame counts only. Selected uses the current detector. "
+            "Displaced uses a wider proposal set and consecutive source frames. "
+            "No shadow proposal generates an alert. Missing comparisons are not rejections.",
+            "",
+            "| Clip | Source >=59 FPS, stride 1 | Compared frames | Selected | Displaced | "
+            "Displaced without selection | Negative selected | Negative displaced |",
+            "|---|---|---:|---:|---:|---:|---:|---:|",
+        ]
+        for clip_id, review in motion_rows:
+            lines.append(
+                f"| {clip_id} | {review.get('full_rate_59fps')} | "
+                f"{(review.get('states') or {}).get('compared', 0)} | "
+                f"{review.get('selected_frames', 0)} | {review.get('displaced_frames', 0)} | "
+                f"{review.get('additional_motion_frames', 0)} | "
+                f"{review.get('negative_selected_frames', 0)} | "
+                f"{review.get('negative_displaced_frames', 0)} |"
+            )
+        labeled_windows = [(clip, e) for clip, e in spatial_rows if e.get("motion")]
+        if labeled_windows:
+            lines += [
+                "",
+                "Both positions must overlap the target in their own frame. "
+                "A zero denominator means there was no comparison.",
+                "",
+                "| Clip | Event | Selected / observed labeled frames | "
+                "Displaced / comparable labeled pairs |",
+                "|---|---|---:|---:|",
+            ]
+            for clip_id, event in labeled_windows:
+                motion = event["motion"]
+                lines.append(
+                    f"| {clip_id} | {event.get('name') or '-'} | "
+                    f"{motion['selected_on_target_frames']} / {motion['observed_labeled_frames']} | "
+                    f"{motion['displaced_on_target_pairs']} / {motion['comparable_labeled_pairs']} |"
+                )
     event_rows = [
         (item.get("clip_id"), event)
         for item in clips
@@ -2740,6 +2981,7 @@ def _evaluate_clip(
             config_path=config_path,
             camera_id=clip.camera_id,
             annotation_path=annotation_path,
+            expected_detection_types=_equivalent_detection_types(clip.expected_detection_types),
             model_path=model_path,
             model_version_id=model_version_id,
             sample_every=sample_every,
@@ -3457,6 +3699,7 @@ def run_suite(args: argparse.Namespace) -> dict:
         "warmup_seconds": getattr(args, "warmup_seconds", DEFAULT_WARMUP_SECONDS),
         "expected_clip_count": expected_clip_count,
         "fp_gap_seconds": args.fp_gap_seconds,
+        "fp_grouping_policy": "argus.incident-or-alert.v1",
         "suite": suite,
         "clips": summaries,
     }

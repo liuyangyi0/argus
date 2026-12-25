@@ -1,9 +1,14 @@
-import axios from 'axios'
+import { api } from '../../api/client'
 import { logger } from '../../utils/logger'
 import { STREAM_CONNECT_TIMEOUT_MS } from '../../config/constants'
 
 const MSE_CODECS = ['avc1.640029', 'avc1.64002A', 'avc1.640033', 'avc1.42E01E',
   'hvc1.1.6.L153.B0', 'mp4a.40.2', 'mp4a.40.5', 'opus', 'flac']
+
+const MSE_MAX_BUFFER_SECONDS = 30
+const MSE_KEEP_BEHIND_SECONDS = 15
+const MSE_EVICT_SAFETY_MARGIN_SECONDS = 10
+const MSE_MAX_QUOTA_RETRIES = 2
 
 export interface StreamInfo {
   camera_id: string
@@ -33,6 +38,21 @@ function isStreamInfo(value: unknown): value is StreamInfo {
   )
 }
 
+function sleepWithSignal(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.resolve()
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer)
+      resolve()
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
 export class WebRTCPlayer implements PlayerInstance {
   status: 'idle' | 'connecting' | 'playing' | 'error' | 'fallback' = 'connecting'
   onStatusChange: (status: 'idle' | 'connecting' | 'playing' | 'error' | 'fallback') => void = () => {}
@@ -41,6 +61,8 @@ export class WebRTCPlayer implements PlayerInstance {
   private pc: RTCPeerConnection | null = null
   private ws: WebSocket | null = null
   private settled = false
+  private remoteDescriptionSet = false
+  private pendingCandidates: RTCIceCandidateInit[] = []
   private cameraId: string
   private wsUrl: string
   private videoEl: HTMLVideoElement
@@ -59,9 +81,49 @@ export class WebRTCPlayer implements PlayerInstance {
     this.onStatusChange(s)
   }
 
+  private buildCandidateInit(value: unknown): RTCIceCandidateInit | null {
+    if (typeof value === 'string') {
+      if (!value.trim()) return null
+      const firstMid = typeof this.pc?.getTransceivers === 'function'
+        ? this.pc.getTransceivers()[0]?.mid
+        : null
+      return firstMid
+        ? { candidate: value, sdpMid: firstMid }
+        : { candidate: value, sdpMLineIndex: 0 }
+    }
+    if (value && typeof value === 'object') {
+      const record = value as Record<string, unknown>
+      if (typeof record.candidate !== 'string' || !record.candidate.trim()) return null
+      const init: RTCIceCandidateInit = { candidate: record.candidate }
+      if (typeof record.sdpMid === 'string') init.sdpMid = record.sdpMid
+      if (typeof record.sdpMLineIndex === 'number') init.sdpMLineIndex = record.sdpMLineIndex
+      if (init.sdpMid === undefined && init.sdpMLineIndex === undefined) {
+        init.sdpMLineIndex = 0
+      }
+      return init
+    }
+    return null
+  }
+
+  private applyIceCandidate(pc: RTCPeerConnection, ws: WebSocket, init: RTCIceCandidateInit) {
+    if (this.pc !== pc || this.ws !== ws) return
+    try {
+      const candidate = new RTCIceCandidate(init)
+      void pc.addIceCandidate(candidate).catch((err) => {
+        if (this.pc === pc && this.ws === ws) {
+          logger.debug(`[go2rtc] Ignoring WebRTC ICE candidate error for ${this.cameraId}:`, err)
+        }
+      })
+    } catch (err) {
+      logger.debug(`[go2rtc] Ignoring invalid WebRTC ICE candidate for ${this.cameraId}:`, err)
+    }
+  }
+
   async connect(): Promise<boolean> {
     return new Promise((resolve) => {
       this.settled = false
+      this.remoteDescriptionSet = false
+      this.pendingCandidates.length = 0
       const settle = (ok: boolean) => { if (!this.settled) { this.settled = true; clearTimeout(timeout); resolve(ok) } }
 
       const timeout = setTimeout(() => {
@@ -162,11 +224,26 @@ export class WebRTCPlayer implements PlayerInstance {
             if (payload.type === 'webrtc/answer' && pc) {
               if (typeof payload.value !== 'string') throw new Error('Invalid WebRTC answer')
               void pc.setRemoteDescription(new RTCSessionDescription({ type: 'answer', sdp: payload.value }))
+                .then(() => {
+                  if (this.pc !== pc || this.ws !== ws) return
+                  this.remoteDescriptionSet = true
+                  const queued = this.pendingCandidates.splice(0)
+                  for (const init of queued) {
+                    this.applyIceCandidate(pc, ws, init)
+                  }
+                })
                 .catch(() => { if (this.pc === pc && this.ws === ws) failConnection() })
             } else if (payload.type === 'webrtc/candidate' && pc) {
-              if (typeof payload.value !== 'string') throw new Error('Invalid WebRTC candidate')
-              void pc.addIceCandidate(new RTCIceCandidate({ candidate: payload.value, sdpMid: '0' }))
-                .catch(() => { if (this.pc === pc && this.ws === ws) failConnection() })
+              const init = this.buildCandidateInit(payload.value)
+              if (!init) {
+                logger.debug(`[go2rtc] Ignoring empty/malformed WebRTC candidate for ${this.cameraId}`)
+                return
+              }
+              if (!this.remoteDescriptionSet) {
+                this.pendingCandidates.push(init)
+              } else {
+                this.applyIceCandidate(pc, ws, init)
+              }
             }
           } catch {
             if (this.ws === ws) failConnection()
@@ -191,6 +268,8 @@ export class WebRTCPlayer implements PlayerInstance {
   }
 
   private cleanup() {
+    this.remoteDescriptionSet = false
+    this.pendingCandidates.length = 0
     this.removeFrameListeners?.()
     this.removeFrameListeners = null
     if (this.pc) {
@@ -236,6 +315,7 @@ export class MSEPlayer implements PlayerInstance {
   private objectUrl: string | null = null
   private bufferQueue: ArrayBuffer[] = []
   private settled = false
+  private quotaRetryCount = 0
   private MAX_MSE_BUFFER_QUEUE = 30
   private cameraId: string
   private wsUrl: string
@@ -253,11 +333,86 @@ export class MSEPlayer implements PlayerInstance {
     this.onStatusChange(s)
   }
 
+  private evictBufferedRanges(aggressive = false): boolean {
+    const sb = this.sourceBuffer
+    if (!sb || sb.updating) return false
+    const buffered = sb.buffered
+    if (!buffered || buffered.length === 0) return false
+    try {
+      const start = buffered.start(0)
+      const end = buffered.end(buffered.length - 1)
+      const currentTime = Number.isFinite(this.videoEl.currentTime) ? this.videoEl.currentTime : 0
+      const totalBuffered = end - start
+      if (aggressive) {
+        const targetEnd = currentTime > start + 2
+          ? currentTime - 2
+          : start + Math.max(0, totalBuffered * 0.5)
+        if (targetEnd > start + 0.1) {
+          sb.remove(start, targetEnd)
+          return true
+        }
+        return false
+      }
+      const safeEvictLimit = currentTime - MSE_EVICT_SAFETY_MARGIN_SECONDS
+      if (totalBuffered > MSE_MAX_BUFFER_SECONDS && safeEvictLimit > start + MSE_KEEP_BEHIND_SECONDS) {
+        const removeEnd = Math.min(safeEvictLimit, end - MSE_KEEP_BEHIND_SECONDS)
+        if (removeEnd > start + 1) {
+          sb.remove(start, removeEnd)
+          return true
+        }
+      } else if (totalBuffered > MSE_MAX_BUFFER_SECONDS * 2 && end - MSE_KEEP_BEHIND_SECONDS > start + 1) {
+        sb.remove(start, end - MSE_KEEP_BEHIND_SECONDS)
+        return true
+      }
+    } catch (err) {
+      logger.debug(`[go2rtc] MSE eviction skipped for ${this.cameraId}:`, err)
+    }
+    return false
+  }
+
+  private isQuotaExceededError(err: unknown): boolean {
+    return (err instanceof DOMException && err.name === 'QuotaExceededError')
+      || (err instanceof Error && err.name === 'QuotaExceededError')
+  }
+
+  private appendChunk(chunk: ArrayBuffer, failConnection: () => void) {
+    const sb = this.sourceBuffer
+    if (!sb) return
+    try {
+      sb.appendBuffer(chunk)
+      this.quotaRetryCount = 0
+    } catch (err) {
+      if (this.isQuotaExceededError(err) && this.quotaRetryCount < MSE_MAX_QUOTA_RETRIES) {
+        this.quotaRetryCount++
+        this.bufferQueue.unshift(chunk)
+        if (this.evictBufferedRanges(true)) {
+          // If remove() completed synchronously (e.g. test double), retry now;
+          // otherwise updateend will drain the re-queued chunk.
+          if (this.sourceBuffer === sb && !sb.updating && this.bufferQueue.length > 0) {
+            const retryChunk = this.bufferQueue.shift()!
+            try {
+              sb.appendBuffer(retryChunk)
+              this.quotaRetryCount = 0
+              return
+            } catch (retryErr) {
+              logger.warn(`[go2rtc] MSE appendBuffer retry failed for ${this.cameraId}:`, retryErr)
+            }
+          } else {
+            return
+          }
+        }
+      }
+      logger.warn(`[go2rtc] MSE appendBuffer failed for ${this.cameraId}:`, err)
+      failConnection()
+    }
+  }
+
   async connect(): Promise<boolean> {
     if (!('MediaSource' in window)) return false
 
     return new Promise((resolve) => {
       this.settled = false
+      this.quotaRetryCount = 0
       const settle = (ok: boolean) => { if (!this.settled) { this.settled = true; clearTimeout(timeout); resolve(ok) } }
 
       const timeout = setTimeout(() => {
@@ -269,6 +424,15 @@ export class MSEPlayer implements PlayerInstance {
         this.cleanup()
         settle(false)
       }
+      const failConnection = () => {
+        const wasPlaying = this.settled && this.status === 'playing'
+        this.cleanup()
+        if (!this.settled) settle(false)
+        else if (wasPlaying) {
+          this.setStatus('error')
+          this.onReconnectRequest()
+        }
+      }
 
       try {
         if (!this.videoEl) {
@@ -276,49 +440,52 @@ export class MSEPlayer implements PlayerInstance {
           return
         }
         this.mediaSource = new MediaSource()
+        const ownedSource = this.mediaSource
         this.videoEl.srcObject = null
         this.objectUrl = URL.createObjectURL(this.mediaSource)
         this.videoEl.src = this.objectUrl
 
         this.sourceOpenHandler = () => {
+          if (this.mediaSource !== ownedSource) return
           this.mseWs = new WebSocket(this.wsUrl)
           this.mseWs.binaryType = 'arraybuffer'
           const socket = this.mseWs
           // A connected WebSocket alone does not subscribe to go2rtc MSE.
           // Negotiate this browser's supported codecs before awaiting media.
           socket.onopen = () => {
-            if (this.mseWs !== socket || !this.mediaSource) return
+            if (this.mseWs !== socket || this.mediaSource !== ownedSource) return
             try {
               const codecs = MSE_CODECS.filter(codec => MediaSource.isTypeSupported(`video/mp4; codecs="${codec}"`))
               if (!codecs.length) throw new Error('No supported MSE codecs')
               socket.send(JSON.stringify({ type: 'mse', value: codecs.join(',') }))
             } catch {
-              this.cleanup()
-              settle(false)
+              failConnection()
             }
           }
 
-          this.mseWs.onmessage = (event) => {
+          socket.onmessage = (event) => {
+            if (this.mseWs !== socket || this.mediaSource !== ownedSource) return
             if (typeof event.data === 'string') {
-              const msg = JSON.parse(event.data)
-              if (msg.type === 'mse' && msg.value && this.mediaSource) {
-                try {
-                  this.sourceBuffer = this.mediaSource.addSourceBuffer(msg.value)
+              try {
+                const msg: unknown = JSON.parse(event.data)
+                if (!msg || typeof msg !== 'object') throw new Error('Invalid MSE message')
+                const payload = msg as { type?: unknown; value?: unknown }
+                if (payload.type === 'mse' && typeof payload.value === 'string' && payload.value && this.mediaSource) {
+                  this.sourceBuffer = this.mediaSource.addSourceBuffer(payload.value)
                   this.sourceBuffer.mode = 'segments'
+                  const sb = this.sourceBuffer
                   this.updateEndHandler = () => {
-                    if (
-                      this.bufferQueue.length > 0
-                      && this.sourceBuffer
-                      && !this.sourceBuffer.updating
-                    ) {
-                      this.sourceBuffer.appendBuffer(this.bufferQueue.shift()!)
+                    if (this.sourceBuffer !== sb || this.mseWs !== socket) return
+                    if (this.evictBufferedRanges(false)) return
+                    if (this.bufferQueue.length > 0 && !sb.updating) {
+                      this.appendChunk(this.bufferQueue.shift()!, failConnection)
                     }
                   }
-                  this.sourceBuffer.addEventListener('updateend', this.updateEndHandler)
-                } catch {
-                  this.cleanup()
-                  settle(false)
+                  sb.addEventListener('updateend', this.updateEndHandler)
                 }
+              } catch (err) {
+                logger.warn(`[go2rtc] MSE message handling failed for ${this.cameraId}:`, err)
+                failConnection()
               }
             } else if (event.data instanceof ArrayBuffer && this.sourceBuffer) {
               if (!this.settled) {
@@ -334,37 +501,25 @@ export class MSEPlayer implements PlayerInstance {
               if (this.sourceBuffer.updating) {
                 this.bufferQueue.push(event.data)
               } else {
-                this.sourceBuffer.appendBuffer(event.data)
+                this.appendChunk(event.data, failConnection)
               }
             }
           }
 
-          this.mseWs.onerror = () => {
-            this.cleanup()
-            if (!this.settled) settle(false)
-            else this.onReconnectRequest()
+          socket.onerror = () => {
+            if (this.mseWs !== socket) return
+            failConnection()
           }
 
-          this.mseWs.onclose = () => {
-            if (!this.settled) {
-              this.cleanup()
-              settle(false)
-            } else if (this.status === 'playing') {
-              this.onReconnectRequest()
-            }
+          socket.onclose = () => {
+            if (this.mseWs !== socket) return
+            failConnection()
           }
         }
         this.mediaSource.addEventListener('sourceopen', this.sourceOpenHandler)
-        const ownedSource = this.mediaSource
         const playbackFailed = () => {
           if (this.mediaSource !== ownedSource) return
-          const wasPlaying = this.settled && this.status === 'playing'
-          this.cleanup()
-          if (!this.settled) settle(false)
-          else if (wasPlaying) {
-            this.setStatus('error')
-            this.onReconnectRequest()
-          }
+          failConnection()
         }
         // Replacing src after a WebRTC attempt can leave the element paused,
         // even with autoplay. Explicitly resume this owned MSE source.
@@ -376,6 +531,7 @@ export class MSEPlayer implements PlayerInstance {
   }
 
   private cleanup() {
+    this.quotaRetryCount = 0
     if (this.mseWs) {
       this.mseWs.onopen = null
       this.mseWs.onclose = null
@@ -431,8 +587,8 @@ export class MSEPlayer implements PlayerInstance {
 export class PlayerFactory {
   static async fetchStreamInfo(cameraId: string, signal?: AbortSignal): Promise<StreamInfo | null> {
     try {
-      const path = `/api/streaming/${cameraId}`
-      const resp = signal ? await axios.get(path, { signal }) : await axios.get(path)
+      const path = `/streaming/${encodeURIComponent(cameraId)}`
+      const resp = signal ? await api.get(path, { signal }) : await api.get(path)
       const payload = resp.data
       if (
         payload &&
@@ -488,7 +644,7 @@ export class PlayerFactory {
       if (cancelled()) return null
 
       if (attempt > 0) {
-        await new Promise(r => setTimeout(r, RETRY_BASE_MS * Math.pow(2, attempt - 1)))
+        await sleepWithSignal(RETRY_BASE_MS * Math.pow(2, attempt - 1), signal)
         if (cancelled()) return null
       }
 

@@ -78,6 +78,16 @@ describe('router RBAC metadata', () => {
     expect(routeMeta('system-config').requiresRole).toEqual(['admin', 'engineer'])
   })
 
+  it('restricts regions management to admin role only', () => {
+    expect(routeMeta('system-regions').requiresRole).toEqual(['admin'])
+  })
+
+  it('restricts replay and labeling routes to operator, engineer, and admin roles', () => {
+    for (const name of ['replay', 'replay-storyboard', 'models-labeling']) {
+      expect(routeMeta(name).requiresRole).toEqual(['admin', 'engineer', 'operator'])
+    }
+  })
+
   it('redirects forbidden hard navigations to a role-accessible section', () => {
     expect(roleFallbackPath('/models/registry')).toBe('/models/collections')
     expect(roleFallbackPath('/system/users')).toBe('/system/overview')

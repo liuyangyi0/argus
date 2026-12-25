@@ -45,6 +45,8 @@ UNIT_SUITES = {
         inference_record inference_record_candidate model_status runtime_interfaces setup_remote_sshkey
     """.split(),
     "review": """
+        run_regression_suite spatial_review motion_review reflection_review
+        static_review fragment_review reflection_shadow trajectory_shadow detection_shadow
         cvat_integration fiftyone_integration fiftyone_scene_images scene_comparison_review
         scene_review_images scene_review_release_isolation video_review_contracts video_review_corpus
         video_review_cli lightglue_isolation_contract lightglue_report_adversarial

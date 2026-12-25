@@ -21,7 +21,7 @@ const {
   canAbortTask,
   canDismissTask,
   handleDismissTask,
-} = useModelState()
+} = useModelState({ trackTasks: true })
 
 onMounted(async () => {
   await loadCameras()

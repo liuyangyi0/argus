@@ -131,10 +131,10 @@ def localized_classification(
         return None
 
     map_h, map_w = support.shape
-    left = math.floor(x1 * map_w / frame_w)
-    right = math.ceil(x2 * map_w / frame_w)
-    top = math.floor(y1 * map_h / frame_h)
-    bottom = math.ceil(y2 * map_h / frame_h)
+    left = max(0, min(map_w - 1, math.floor(x1 * map_w / frame_w)))
+    right = max(left + 1, min(map_w, math.ceil(x2 * map_w / frame_w)))
+    top = max(0, min(map_h - 1, math.floor(y1 * map_h / frame_h)))
+    bottom = max(top + 1, min(map_h, math.ceil(y2 * map_h / frame_h)))
     box_support = support[top:bottom, left:right]
     support_count = int(np.count_nonzero(support))
     covered = int(np.count_nonzero(box_support))
@@ -142,8 +142,8 @@ def localized_classification(
         return None
     if covered / support_count < 0.9 or covered / box_support.size < 0.9:
         return None
-    center_x = math.floor((x1 + x2) * 0.5 * map_w / frame_w)
-    center_y = math.floor((y1 + y2) * 0.5 * map_h / frame_h)
+    center_x = max(0, min(map_w - 1, math.floor((x1 + x2) * 0.5 * map_w / frame_w)))
+    center_y = max(0, min(map_h - 1, math.floor((y1 + y2) * 0.5 * map_h / frame_h)))
     if not support[center_y, center_x]:
         return None
     return trusted

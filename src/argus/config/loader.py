@@ -19,6 +19,8 @@ from __future__ import annotations
 
 import json
 import os
+import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
@@ -28,24 +30,46 @@ from argus.config.schema import ArgusConfig
 
 _ENV_PREFIX = "ARGUS__"
 
+_PATH_KEY_SUFFIXES = ("_dir", "_dirs", "_path", "_paths", "_file", "_files", "_script")
+_PATH_EXACT_KEYS = frozenset({
+    "dirs",
+    "paths",
+    "files",
+    "go2rtc_binary",
+    "reference_image",
+})
 
-def _normalize_path_separators(data: Any) -> Any:
-    """Replace backslashes with forward slashes in every string leaf.
+
+def _should_normalize_value(key: str | None, value: str) -> bool:
+    """Return True when *value* represents a filesystem path that needs POSIX slashes."""
+    if "\\" not in value:
+        return False
+    if key is None:
+        return True
+    lowered = key.lower()
+    if lowered == "database_url":
+        return value.startswith("sqlite:///")
+    if lowered == "source":
+        lower_val = value.lower()
+        return "://" not in value and not lower_val.startswith(("exec:", "ffmpeg:"))
+    if lowered in _PATH_EXACT_KEYS or lowered.endswith(_PATH_KEY_SUFFIXES):
+        return True
+    return False
+
+
+def _normalize_path_separators(data: Any, *, _key: str | None = None) -> Any:
+    """Replace backslashes with forward slashes in path-like string leaves only.
 
     Defends against Windows-authored YAML that embeds ``data\\models`` as a
-    literal backslash: Linux treats ``\\`` as a single opaque filename
-    character, so the app creates a directory *named* ``data\\models`` and
-    then can't find it when later code joins paths with ``/``. Running the
-    raw config dict through this walker before pydantic validation makes
-    every downstream consumer see POSIX-shaped paths regardless of where
-    the YAML was written.
+    literal backslash while leaving secrets, tokens, passwords, URLs, and
+    non-path strings completely untouched.
     """
     if isinstance(data, str):
-        return data.replace("\\", "/") if "\\" in data else data
+        return data.replace("\\", "/") if _should_normalize_value(_key, data) else data
     if isinstance(data, dict):
-        return {k: _normalize_path_separators(v) for k, v in data.items()}
+        return {k: _normalize_path_separators(v, _key=str(k)) for k, v in data.items()}
     if isinstance(data, list):
-        return [_normalize_path_separators(v) for v in data]
+        return [_normalize_path_separators(v, _key=_key) for v in data]
     return data
 
 
@@ -121,7 +145,7 @@ def load_config_layered(
             if i == 0:
                 raise FileNotFoundError(f"Base config file not found: {p}")
             continue
-        with open(p) as f:
+        with open(p, encoding="utf-8") as f:
             layer = yaml.safe_load(f) or {}
         _deep_merge(merged, layer)
 
@@ -143,24 +167,48 @@ def _deep_merge(base: dict, override: dict) -> dict:
 
 
 def save_config(config: ArgusConfig, config_path: str | Path) -> None:
-    """Save configuration to a YAML file (atomic write with retry for Windows)."""
-    import time
-
+    """Save configuration to a YAML file (atomic unique-temp write with fsync & retry)."""
     path = Path(config_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
     data = _normalize_path_separators(config.model_dump(mode="json"))
-    tmp = path.with_suffix(".yaml.tmp")
-    with open(tmp, "w", encoding="utf-8") as f:
-        yaml.safe_dump(data, f, default_flow_style=False, allow_unicode=True, sort_keys=False)
 
-    # Atomic rename — retry on Windows where target may be briefly locked
-    for attempt in range(3):
-        try:
-            tmp.replace(path)
-            return
-        except OSError:
-            if attempt == 2:
-                raise
-            time.sleep(0.1)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=f".{path.stem}.",
+            suffix=".tmp",
+            delete=False,
+        ) as f:
+            tmp_path = Path(f.name)
+            yaml.safe_dump(
+                data,
+                f,
+                default_flow_style=False,
+                allow_unicode=True,
+                sort_keys=False,
+            )
+            f.flush()
+            os.fsync(f.fileno())
+
+        # Atomic rename — retry on Windows where target may be briefly locked
+        for attempt in range(3):
+            try:
+                os.replace(tmp_path, path)
+                tmp_path = None
+                return
+            except OSError:
+                if attempt == 2:
+                    raise
+                time.sleep(0.1)
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def load_camera_configs(cameras_dir: str | Path) -> list[dict]:
@@ -171,7 +219,7 @@ def load_camera_configs(cameras_dir: str | Path) -> list[dict]:
 
     configs = []
     for yaml_file in sorted(dir_path.glob("*.yaml")):
-        with open(yaml_file) as f:
+        with open(yaml_file, encoding="utf-8") as f:
             data = yaml.safe_load(f)
             if data:
                 configs.append(data)

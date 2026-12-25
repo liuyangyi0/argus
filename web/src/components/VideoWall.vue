@@ -54,7 +54,7 @@ function handleTileDblClick(cameraId: string) {
 }
 
 function handleAlertClick(alertId: string) {
-  router.push(`/alerts?id=${alertId}`)
+  router.push(`/alerts?id=${encodeURIComponent(alertId)}`)
 }
 
 </script>

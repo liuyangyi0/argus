@@ -1,10 +1,23 @@
 """Tests for the MOG2 pre-filter module."""
 
+import cv2
+import numpy as np
 
 from argus.prefilter.mog2 import MOG2PreFilter
 
 
 class TestMOG2PreFilter:
+    def test_stabilization_caches_unwindowed_gray_for_next_frame(self):
+        """Each frame pair must receive the Hann window exactly once."""
+        pf = MOG2PreFilter()
+        texture = np.random.default_rng(42).integers(30, 220, (180, 320), dtype=np.uint8)
+        for dx in (0, 1, 2):
+            expected = np.roll(texture, dx, axis=1)
+            gray = cv2.resize(expected, (640, 360), interpolation=cv2.INTER_NEAREST)
+            frame = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
+            pf._align_frame(frame, gray_frame=gray if dx == 1 else None)
+            np.testing.assert_array_equal(pf._prev_gray, expected.astype(np.float32))
+
     def test_no_change_on_static_frames(self, blank_frame):
         """Feeding the same frame repeatedly should show no change after warmup."""
         pf = MOG2PreFilter(history=10, var_threshold=25.0, change_pct_threshold=0.005)

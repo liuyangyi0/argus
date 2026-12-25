@@ -21,10 +21,10 @@ export interface ZoneUpdateResult {
 }
 
 export const updateZones = (cameraId: string, zones: CameraZone[]) =>
-  api.put<ApiResponse<ZoneUpdateResult>>(`/zones/${cameraId}`, zones).then(unwrap)
+  api.put<ApiResponse<ZoneUpdateResult>>(`/zones/${encodeURIComponent(cameraId)}`, zones).then(unwrap)
 
 export const deleteZone = (cameraId: string, zoneId: string) =>
-  api.delete(`/zones/${cameraId}/${zoneId}`).then(u)
+  api.delete(`/zones/${encodeURIComponent(cameraId)}/${encodeURIComponent(zoneId)}`).then(u)
 
 export const getZoneSnapshotUrl = (cameraId: string) =>
-  `/api/zones/snapshot/${cameraId}`
+  `/api/zones/snapshot/${encodeURIComponent(cameraId)}`

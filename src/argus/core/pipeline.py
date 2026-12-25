@@ -36,6 +36,8 @@ import numpy as np
 import structlog
 
 from argus.alerts.grader import Alert, AlertGrader, CusumSnapshot, DetectionType
+from argus.alerts.event_evidence import EventEvidence, serialize as serialize_event
+from argus.alerts.projectile_incidents import ProjectileIncidents
 from argus.anomaly.candidate_model_evidence import (
     CandidateModelEvidence,
     CandidateModelThresholds,
@@ -53,6 +55,8 @@ from argus.config.schema import AlertConfig, CameraConfig, ClassifierConfig, Seg
 from argus.contracts.validation import validate_anomaly_result
 from argus.core.alert_ring_buffer import AlertFrameBuffer, FrameSnapshot, RecordingStatus, compress_frame
 from argus.core.degradation import LockState
+from argus.core.detection_shadow import DetectionShadow
+from argus.core.glass_alert_shadow import GlassAlertShadow
 from argus.core.diagnostics import (
     DiagnosticsBuffer,
     FrameDiagnostics,
@@ -65,8 +69,10 @@ from argus.core.error_channel import (
 )
 from argus.core.event_bus import (
     AlertRaised,
+    AnomalyDegraded,
     EventBus,
     FrameAnalyzed,
+    SceneGuardChanged,
 )
 from argus.core.frame_identity import FrameIdentity, build_frame_identity
 from argus.core.frame_quality import FrameQualityAssessor
@@ -82,6 +88,9 @@ from argus.core.runtime import FrameOutcomeKind
 from argus.core.zone_mask import ZoneMaskEngine
 from argus.person.detector import ObjectDetection, ObjectDetectionResult, YOLOObjectDetector
 from argus.prefilter.fast_motion import FastMotionDetector, FastMotionResult
+from argus.prefilter.fast_recovery import FastTrajectoryRecovery
+from argus.prefilter.material_mask import MaterialGlassMask
+from argus.prefilter.primary_glint import PrimaryGlintReview
 from argus.prefilter.mog2 import MOG2PreFilter, PreFilterResult
 from argus.preprocessing.scene_profile import (
     RUNTIME_ARTIFACT_HASH_SCHEME,
@@ -355,8 +364,11 @@ class DetectionPipeline:
         frame_identity_runtime_source: str | None = None,
         frame_identity_stream_id: str | None = None,
         baselines_dir: str | Path = "data/baselines",
+        node_id: str | None = None,
     ):
         self.camera_config = camera_config
+        self._glass_alert_shadow: GlassAlertShadow | None = None
+        self._event_evidence: EventEvidence | None = None
         self._baselines_dir = Path(baselines_dir).expanduser()
         self._on_alert = on_alert
         self._on_drift = on_drift
@@ -464,6 +476,7 @@ class DetectionPipeline:
         self._scene_guard = None
         self._scene_guard_lock = threading.RLock()
         self._scene_processing_lock = threading.RLock()
+        self._record_scene_homography = False
         self._scene_guard_last_result = None
         self._scene_guard_last_check_frame = 0
         self._scene_guard_last_check_monotonic = 0.0
@@ -490,6 +503,12 @@ class DetectionPipeline:
         self._candidate_model_frame_sequence = 0
         self._candidate_model_temporal: SpatialTemporalConfirmer | None = None
         self._initialize_scene_guard()
+        self._detection_shadow = DetectionShadow(
+            camera_config.detection_shadow, self._baselines_dir.parent / "reflection_references",
+        )
+        self._detection_shadow.bind(
+            self._scene_guard_reference_frame, self._scene_guard_reference_sha256,
+        )
 
         # Stage 2: Object detection (YOLO-003: multi-class + tracking + SAHI)
         self._object_detector = YOLOObjectDetector(
@@ -587,6 +606,7 @@ class DetectionPipeline:
                 min_static_seconds=camera_config.simplex.min_static_seconds,
                 morph_kernel_size=camera_config.simplex.morph_kernel_size,
                 match_radius_px=camera_config.simplex.match_radius_px,
+                max_gap_seconds=alert_config.temporal.max_gap_seconds,
             )
         else:
             self._simplex = None
@@ -722,6 +742,9 @@ class DetectionPipeline:
             self._plume = None
 
         fast_cfg = camera_config.fast_motion
+        self._fast_recovery: FastTrajectoryRecovery | None = None
+        self._primary_glints: PrimaryGlintReview | None = None
+        self._primary_incidents: ProjectileIncidents | None = None
         if fast_cfg.enabled:
             self._fast_motion: FastMotionDetector | None = FastMotionDetector(
                 process_width=fast_cfg.process_width,
@@ -737,11 +760,26 @@ class DetectionPipeline:
                 max_candidates_per_frame=fast_cfg.max_candidates_per_frame,
                 fps_hint=camera_config.fps_target,
             )
+            if camera_config.detection_shadow.trajectory:
+                self._fast_motion.enable_candidate_review(min(0.50, fast_cfg.min_confidence))
+            if fast_cfg.recover_trajectories:
+                self.enable_fast_recovery()
         else:
             self._fast_motion = None
 
         # Alert grading
-        self._alert_grader = AlertGrader(config=alert_config, sensor_fusion=sensor_fusion)
+        resolved_node_id = (
+            node_id
+            or getattr(alert_config, "node_id", None)
+            or getattr(camera_config, "node_id", None)
+        )
+        grader_kwargs: dict[str, object] = {
+            "config": alert_config,
+            "sensor_fusion": sensor_fusion,
+        }
+        if isinstance(resolved_node_id, str) and resolved_node_id.strip():
+            grader_kwargs["node_id"] = resolved_node_id.strip()
+        self._alert_grader = AlertGrader(**grader_kwargs)
 
         # Camera — use injected capture when provided; otherwise keep the
         # existing protocol branch for backwards compatibility.
@@ -885,6 +923,8 @@ class DetectionPipeline:
         else:
             self._alert_ring_buffer = None
             self._ring_buffer_jpeg_quality = 85
+        self._ring_buffer_encode_lock = threading.Lock()
+        self._pending_ring_buffer_future: Future | None = None
 
         # FR-033: Score sparkline for video wall (30 seconds at camera FPS)
         from collections import deque as _deque
@@ -904,6 +944,7 @@ class DetectionPipeline:
         # 5.1/5.2: Per-frame inference tracking for CameraInferenceRunner
         self._last_inference_record: InferenceRecord | None = None
         self._last_detection_failed: bool = False
+        self._last_appearance_blocked_by_person_filter: bool = False
         self._last_frame_outcome_kind = FrameOutcomeKind.NORMAL
         self._last_frame_outcome_reason: str | None = None
         self._segmenter_consecutive_failures: int = 0
@@ -925,7 +966,7 @@ class DetectionPipeline:
             # Max 10 minutes to collect reference; use partial data if timeout
             self._drift_reference_timeout = 600.0
             self._drift_cooldown_seconds = drift_cfg.cooldown_minutes * 60
-            self._drift_last_alert_time = 0.0
+            self._drift_last_alert_time: float | None = None
         else:
             self._drift_detector = None
 
@@ -1664,6 +1705,9 @@ class DetectionPipeline:
                 self._scene_sensitive_rois = configured + self._metadata_sensitive_rois(
                     metadata or {}
                 )
+            self._detection_shadow.bind(
+                self._scene_guard_reference_frame, self._scene_guard_reference_sha256,
+            )
             self._reset_scene_sensitive_state()
         return self.get_scene_guard_status()
 
@@ -2004,10 +2048,12 @@ class DetectionPipeline:
         if self._event_bus is not None:
             try:
                 self._event_bus.publish(
-                    "pipeline.scene_guard_recovered"
-                    if usable
-                    else "pipeline.scene_guard_blocked",
-                    payload,
+                    SceneGuardChanged(
+                        camera_id=self.camera_config.camera_id,
+                        usable=usable,
+                        state=state,
+                        reason=reason,
+                    )
                 )
             except Exception:
                 logger.debug(
@@ -2301,6 +2347,12 @@ class DetectionPipeline:
             scene_guard_metadata["warp_border_policy"] = (
                 "approved_reference_fill_outside_source_footprint"
             )
+            if self._record_scene_homography:
+                # Capture the actual source-to-reference warp, including a
+                # reused one. A sentinel-only warp must never be recorded.
+                scene_guard_metadata["homography"] = np.asarray(
+                    result.homography, dtype=np.float64
+                ).tolist()
         diag.stages.append(StageResult(
             stage_name="scene_guard",
             duration_ms=(time.monotonic() - started) * 1000,
@@ -2314,6 +2366,17 @@ class DetectionPipeline:
 
     def _reset_scene_sensitive_state(self) -> None:
         """Drop temporal/background state whenever scene isolation changes."""
+        if glints := getattr(self, "_primary_glints", None):
+            glints.reset()
+        if recovery := getattr(self, "_fast_recovery", None):
+            recovery.reset()
+        if incidents := getattr(self, "_primary_incidents", None):
+            incidents.reset()
+        if recorder := getattr(self, "_event_evidence", None):
+            recorder.reset()
+        self._glass_shadow_call("reset")
+        if shadow := getattr(self, "_detection_shadow", None):
+            shadow.reset()
         self._reset_candidate_model_evidence_state()
         prefilter = getattr(self, "_prefilter", None)
         if prefilter is not None and hasattr(prefilter, "reset"):
@@ -3603,7 +3666,10 @@ class DetectionPipeline:
             from argus.anomaly.ensemble import DetectorEnsemble, EnsembleConfig
 
             camera_id = camera_config.camera_id
-            all_models = find_all_models(camera_id)
+            all_models = find_all_models(
+                camera_id,
+                backend=camera_config.anomaly.inference_backend,
+            )
 
             # Safety gate: filter discovered models to only production-stage models.
             # This prevents candidate/shadow/canary models from bypassing the
@@ -3665,15 +3731,20 @@ class DetectionPipeline:
                 return None
 
             ens_cfg = camera_config.anomaly.ensemble
-            ensemble_config = EnsembleConfig(
-                model_paths=[str(p) for p in all_models],
-                method=ens_cfg.method,
-                weights=ens_cfg.weights,
-                image_size=camera_config.anomaly.image_size,
-                threshold=camera_config.anomaly.threshold,
-                bayesian_prior=ens_cfg.bayesian_prior,
-                dynamic_fpr_weighting=ens_cfg.dynamic_fpr_weighting,
-            )
+            ensemble_kwargs: dict[str, object] = {
+                "model_paths": [str(p) for p in all_models],
+                "method": ens_cfg.method,
+                "weights": ens_cfg.weights,
+                "image_size": camera_config.anomaly.image_size,
+                "threshold": camera_config.anomaly.threshold,
+                "bayesian_prior": ens_cfg.bayesian_prior,
+                "dynamic_fpr_weighting": ens_cfg.dynamic_fpr_weighting,
+            }
+            if "inference_backend" in getattr(EnsembleConfig, "__dataclass_fields__", {}):
+                ensemble_kwargs["inference_backend"] = (
+                    camera_config.anomaly.inference_backend
+                )
+            ensemble_config = EnsembleConfig(**ensemble_kwargs)
 
             ensemble = DetectorEnsemble(ensemble_config)
             if not ensemble.load():
@@ -3952,12 +4023,12 @@ class DetectionPipeline:
         if self._event_bus is not None:
             try:
                 self._event_bus.publish(
-                    "pipeline.anomaly_degraded",
-                    {
-                        "camera_id": self.camera_config.camera_id,
-                        "reason": reason,
-                        "simplex_active": self._simplex is not None,
-                    },
+                    AnomalyDegraded(
+                        camera_id=self.camera_config.camera_id,
+                        degraded=True,
+                        reason=reason,
+                        simplex_active=self._simplex is not None,
+                    )
                 )
             except Exception:
                 logger.debug(
@@ -4003,6 +4074,70 @@ class DetectionPipeline:
                 "manual_recovery_required": manual_recovery_hint,
             },
         )
+
+    def _exit_anomaly_degraded(self, reason: str) -> None:
+        """Clear anomaly degradation after a verified model load/reload/release."""
+        lock = getattr(self, "_anomaly_degraded_lock", None)
+        if lock is None:
+            was_degraded = bool(getattr(self, "_anomaly_degraded", False))
+            self._anomaly_degraded = False
+            self._anomaly_degradation_reason = None
+            self._anomaly_degradation_started_at = None
+            self._anomaly_failure_count = 0
+        else:
+            with lock:
+                was_degraded = bool(getattr(self, "_anomaly_degraded", False))
+                self._anomaly_degraded = False
+                self._anomaly_degradation_reason = None
+                self._anomaly_degradation_started_at = None
+                self._anomaly_failure_count = 0
+        if not was_degraded:
+            return
+        cam_cfg = getattr(self, "camera_config", None)
+        camera_id = getattr(cam_cfg, "camera_id", "")
+        simplex_active = getattr(self, "_simplex", None) is not None
+        logger.info(
+            "pipeline.anomaly_degraded_recovered",
+            camera_id=camera_id,
+            reason=reason,
+            simplex_active=simplex_active,
+        )
+        event_bus = getattr(self, "_event_bus", None)
+        if event_bus is not None:
+            try:
+                event_bus.publish(
+                    AnomalyDegraded(
+                        camera_id=camera_id,
+                        degraded=False,
+                        reason=reason,
+                        simplex_active=simplex_active,
+                    )
+                )
+            except Exception:
+                logger.debug(
+                    "pipeline.anomaly_recovered_publish_failed",
+                    camera_id=camera_id,
+                    exc_info=True,
+                )
+        publisher = getattr(self, "_degradation_publisher", None)
+        if publisher is not None:
+            try:
+                publisher(
+                    "system_degradation",
+                    {
+                        "type": "recovered",
+                        "component": "anomaly",
+                        "camera_id": camera_id,
+                        "reason": reason,
+                        "simplex_active": simplex_active,
+                    },
+                )
+            except Exception as exc:
+                logger.warning(
+                    "pipeline.degradation_broadcast_failed",
+                    camera_id=camera_id,
+                    error=str(exc),
+                )
 
     def _record_anomaly_inference_ok(self) -> None:
         """Reset the consecutive failure counter after a successful inference."""
@@ -4179,7 +4314,10 @@ class DetectionPipeline:
             and preload_artifact_hash == postload_artifact_hash
         ):
             self._model_artifact_sha256 = postload_artifact_hash
+            self._exit_anomaly_degraded("model_loaded")
         else:
+            if load_succeeded:
+                self._exit_anomaly_degraded("model_loaded")
             self._model_artifact_sha256 = None
             self._reset_candidate_model_evidence_state()
             if self._anomaly_model_path is not None:
@@ -4272,8 +4410,177 @@ class DetectionPipeline:
         with self._latest_frame_identity_lock:
             self._latest_frame_identity = identity
 
+    def attach_glass_alert_shadow(
+        self, peer: DetectionPipeline | None, *, recover_fast: bool = False,
+        suppress_glints: bool = False,
+        suppress_stationary: bool = False,
+        multilight: bool = False,
+        short_residue: bool = False,
+        normalize_motion: bool = False,
+        recover_partial: bool = False,
+        temporal_recovery: bool = False,
+        glass_regions=None,
+    ) -> GlassAlertShadow | None:
+        """Opt in using a fresh isolated peer; the caller owns its lifetime."""
+        with self._scene_processing_lock:
+            branch = (
+                GlassAlertShadow(
+                    self, peer, recover_fast=recover_fast, suppress_glints=suppress_glints,
+                    suppress_stationary=suppress_stationary,
+                    multilight=multilight, short_residue=short_residue,
+                    normalize_motion=normalize_motion, glass_regions=glass_regions,
+                    recover_partial=recover_partial, temporal_recovery=temporal_recovery,
+                )
+                if peer is not None else None
+            )
+            previous = self._glass_alert_shadow
+            if previous is not None and getattr(self, "_event_evidence", None) is not None:
+                previous.peer._event_evidence = None
+            self._glass_alert_shadow = branch
+            if getattr(self, "_event_evidence", None) is not None:
+                self.enable_event_evidence()
+            return branch
+
+    def enable_fast_recovery(self) -> None:
+        """Enable primary candidate recovery independently of any glass peer."""
+        with self._scene_processing_lock:
+            if self._fast_motion is None:
+                raise ValueError("fast motion must be enabled before recovery")
+            cfg = self.camera_config.fast_motion
+            self._fast_motion.enable_candidate_review(min(0.50, cfg.min_confidence))
+            self._fast_motion.enable_scale_normalization()
+            self._fast_recovery = FastTrajectoryRecovery(cfg.diff_threshold)
+            self._primary_incidents = ProjectileIncidents()
+            self._primary_stream = None
+
+    def enable_primary_glint_review(
+        self, refined: np.ndarray, coarse: np.ndarray, *, background: bool = False,
+    ) -> None:
+        """Bind calibrated material masks to this camera's current trusted view."""
+        with self._scene_processing_lock:
+            if self._fast_recovery is None or self._scene_guard_reference_frame is None:
+                raise ValueError("primary glass review requires trajectory recovery and a reference")
+            regions = MaterialGlassMask(
+                self.camera_config.camera_id, refined, coarse_mask=coarse,
+            )
+            self._primary_glints = PrimaryGlintReview(
+                regions, self._scene_guard_reference_frame, background=background,
+            )
+
+    def _review_primary_glints(self, data, frame, alerts):
+        gate = getattr(self, "_primary_glints", None)
+        if not alerts or gate is None or gate.reference is not self._scene_guard_reference_frame:
+            return alerts
+        try:
+            rejected = []
+            for a in alerts:
+                if a.detection_type != DetectionType.PROJECTILE.value:
+                    continue
+                row = serialize_event(a)
+                verdict = gate.review(
+                    row, frame, index=data.frame_number, timestamp=data.timestamp,
+                    stream=self._primary_stream,
+                )
+                if not verdict["keep"]:
+                    rejected.append(dict(alert=row, **verdict))
+            if not rejected:
+                return alerts
+            ids = {r["alert"]["id"] for r in rejected}
+            if recorder := getattr(self, "_event_evidence", None):
+                recorder.glints.extend(rejected)
+            return [a for a in alerts if a.alert_id not in ids]
+        except Exception as exc:
+            gate.reset()
+            logger.warning("pipeline.glint_review_error", error_type=type(exc).__name__)
+            return alerts
+
+    def _group_primary_projectiles(self, data, alerts):
+        """Consume one frame of already graded reports before any delivery."""
+        incidents = self._primary_incidents
+        self._grouped_primary = True
+        identity = data.identity
+        stream = (
+            data.camera_id, getattr(identity, "source_runtime", None),
+            getattr(identity, "stream_id", None), getattr(identity, "source_session_id", None),
+            getattr(identity, "source_epoch", 0),
+        )
+        if stream != self._primary_stream:
+            incidents.reset()
+            self._primary_stream = stream
+        rows = [
+            serialize_event(a) for a in alerts
+            if a.detection_type == DetectionType.PROJECTILE.value
+        ]
+        _, links = incidents.group(
+            rows, frame=data.frame_number, timestamp=data.timestamp, shape=data.frame.shape,
+        )
+        if not links:
+            return alerts
+        if getattr(self, "_event_evidence", None) is not None:
+            self._event_evidence.record_merges(links, alerts)
+        merged = {link["id"] for link in links}
+        return [a for a in alerts if a.alert_id not in merged]
+
+    def enable_event_evidence(self) -> None:
+        """Start a fresh, isolated incident comparison without changing delivery."""
+        with self._scene_processing_lock:
+            self._last_event_frame = None
+            self._event_evidence = EventEvidence()
+            if self._glass_alert_shadow:
+                self._glass_alert_shadow.peer._event_evidence = EventEvidence()
+
+    def event_evidence(self, frame_number: int) -> dict:
+        """Read a completed frame. Never return the previous frame on failure."""
+        with self._scene_processing_lock:
+            record = getattr(self, "_last_event_frame", None)
+            if record is None or record["i"] != frame_number:
+                raise ValueError(f"missing event evidence at frame {frame_number}")
+            return record
+
+    def _finish_event_evidence(self, data: FrameData) -> None:
+        main = self._event_evidence
+        branch = self._glass_alert_shadow
+        outcome = self._last_frame_outcome_kind.value
+        try:
+            main.finish(data, self._last_emitted_alerts, outcome)
+            paired = dict(
+                i=data.frame_number, timestamp=data.timestamp,
+                outcome=outcome, main=main.last, shadow=None,
+            )
+            if branch:
+                peer = branch.peer._event_evidence
+                if branch.state.startswith("error:"):
+                    peer.reset()
+                else:
+                    peer.finish(data, branch.alerts, outcome)
+                    paired["shadow"] = peer.last
+                paired["shadow_state"] = branch.state
+            self._last_event_frame = paired
+        except Exception:
+            main.reset()
+            if branch:
+                branch.peer._event_evidence.reset()
+            logger.exception("pipeline.event_evidence_failed", frame=data.frame_number)
+
+    def _glass_shadow_call(self, method: str, *args, **kwargs) -> None:
+        branch = getattr(self, "_glass_alert_shadow", None)
+        if branch is None:
+            return
+        try:
+            getattr(branch, method)(*args, **kwargs)
+        except Exception as exc:
+            branch.fail(exc)
+            logger.warning("pipeline.glass_shadow_error", step=method, error_type=type(exc).__name__)
+
     def process_frame(self, frame_data: FrameData) -> Alert | None:
         """Run the detection pipeline on a single frame."""
+        recorder = getattr(self, "_event_evidence", None)
+        if recorder is not None:
+            self._last_event_frame = None
+            recorder.begin()
+        if getattr(self, "_glass_alert_shadow", None) is not None:
+            with self._scene_processing_lock:
+                self._glass_shadow_call("begin", None)
         if self._auxiliary_shutdown:
             self._set_frame_outcome(FrameOutcomeKind.BLOCKED, "pipeline is stopped")
             return None
@@ -4335,7 +4642,16 @@ class DetectionPipeline:
                     self._set_frame_outcome(FrameOutcomeKind.BLOCKED, "pipeline is stopped")
                     return None
                 analyzed_before = int(self.stats.frames_analyzed)
+                self._last_appearance_blocked_by_person_filter = False
+                self._recovered_only = False
+                self._grouped_primary = False
+                self._glass_shadow_call("begin", frame_data)
                 alert = self._process_frame_inner(frame_data, frame, start, diag)
+                if incidents := getattr(self, "_primary_incidents", None):
+                    if self._last_frame_outcome_kind in (FrameOutcomeKind.BLOCKED, FrameOutcomeKind.FAILED):
+                        incidents.reset()
+                    elif not self._grouped_primary:
+                        self._group_primary_projectiles(frame_data, [])
                 if self._last_frame_outcome_kind is FrameOutcomeKind.NORMAL:
                     if alert is not None:
                         self._set_frame_outcome(FrameOutcomeKind.ALERT)
@@ -4343,13 +4659,26 @@ class DetectionPipeline:
                         int(self.stats.frames_analyzed) > analyzed_before
                         and self._last_detection_failed
                     ):
-                        self._set_frame_outcome(
-                            FrameOutcomeKind.FAILED,
-                            "anomaly detection failed",
-                        )
+                        if self._last_appearance_blocked_by_person_filter:
+                            self._set_frame_outcome(
+                                FrameOutcomeKind.BLOCKED,
+                                "person filter unavailable blocked appearance inference",
+                            )
+                        else:
+                            self._set_frame_outcome(
+                                FrameOutcomeKind.FAILED,
+                                "anomaly detection failed",
+                            )
+                self._glass_shadow_call(
+                    "finish", frame_data,
+                    self._last_frame_outcome_kind is FrameOutcomeKind.NORMAL or self._recovered_only,
+                )
+                if recorder is not None:
+                    self._finish_event_evidence(frame_data)
                 return alert
         except Exception as e:
             # CRIT-03: Clear buffers on exception to prevent memory leak
+            self._glass_shadow_call("begin", None)
             with self._latest_raw_frame_lock:
                 self._latest_raw_frame = None
             with self._latest_frame_lock:
@@ -4371,19 +4700,22 @@ class DetectionPipeline:
     ) -> Alert | None:
         """Inner frame processing logic (extracted for CRIT-03 exception safety)."""
         # DET-010: Auto-exit learning mode after duration expires
-        if (
-            self._learning_start_time is not None
-            and self.mode == PipelineMode.LEARNING
-            and (time.monotonic() - self._learning_start_time) >= self._learning_duration
-        ):
-            with self._mode_lock:
+        learning_expired = False
+        with self._mode_lock:
+            if (
+                self._learning_start_time is not None
+                and self._mode == PipelineMode.LEARNING
+                and (time.monotonic() - self._learning_start_time) >= self._learning_duration
+            ):
                 self._mode = PipelineMode.ACTIVE
+                self._auto_learning_complete = True
+                self._learning_start_time = None
+                learning_expired = True
+        if learning_expired:
             self._reset_fast_motion_after_detection_mode_entry(
                 PipelineMode.LEARNING, PipelineMode.ACTIVE,
             )
             self._reset_candidate_model_evidence_state()
-            self._auto_learning_complete = True
-            self._learning_start_time = None
             logger.info(
                 "pipeline.learning_mode_complete",
                 camera_id=frame_data.camera_id,
@@ -4392,15 +4724,17 @@ class DetectionPipeline:
 
         # COLLECTION/TRAINING watchdog: recover if a long-running task crashed
         # before resetting the mode (otherwise pipeline would skip detection forever).
-        if (
-            self._mode_session_start_time is not None
-            and self.mode in _DETECTION_SKIPPED_MODES
-            and (time.monotonic() - self._mode_session_start_time) >= self._mode_session_max_duration
-        ):
-            with self._mode_lock:
+        stuck_mode: PipelineMode | None = None
+        with self._mode_lock:
+            if (
+                self._mode_session_start_time is not None
+                and self._mode in _DETECTION_SKIPPED_MODES
+                and (time.monotonic() - self._mode_session_start_time) >= self._mode_session_max_duration
+            ):
                 stuck_mode = self._mode
                 self._mode = PipelineMode.ACTIVE
                 self._mode_session_start_time = None
+        if stuck_mode is not None:
             self._reset_fast_motion_after_detection_mode_entry(
                 stuck_mode, PipelineMode.ACTIVE,
             )
@@ -4426,6 +4760,8 @@ class DetectionPipeline:
         scene_input = frame
         frame, scene_usable = self._apply_scene_guard(frame, frame_data, diag)
         if not scene_usable:
+            self._detection_shadow.reset()
+            self._glass_shadow_call("reset")
             with self._latest_frame_lock:
                 self._latest_frame = scene_input
             if frame_data.identity is not None:
@@ -4555,6 +4891,8 @@ class DetectionPipeline:
         # thread / video wall keep working; YOLO + Anomalib + MOG2 consumption
         # are bypassed to free CPU/GPU and avoid contaminating alert history.
         if current_mode in _DETECTION_SKIPPED_MODES:
+            self._detection_shadow.reset()
+            self._glass_shadow_call("reset")
             if self._fast_motion is not None:
                 self._fast_motion.reset()
             diag.stages.append(StageResult(
@@ -4655,7 +4993,10 @@ class DetectionPipeline:
                 self._frame_gray = None
         diag.low_light = is_low_light
 
+        source_ts = self._source_timestamp(frame_data)
         fast_motion_observed = False
+        recovered = None
+        recovery = getattr(self, "_fast_recovery", None)
         if self._fast_motion is not None and current_mode in (
             PipelineMode.ACTIVE,
             PipelineMode.MAINTENANCE,
@@ -4664,12 +5005,16 @@ class DetectionPipeline:
             exposure_recovering = start < self._fast_motion_suppress_until
             if is_low_light or brightness_jump or exposure_recovering:
                 self._fast_motion.reset()
+                if recovery is not None:
+                    recovery.reset()
                 if is_low_light:
                     skip_reason = "low_light"
                 elif brightness_jump:
                     skip_reason = "brightness_jump"
                 else:
                     skip_reason = "low_light_recovery"
+                self._detection_shadow.fast(diag, frame_data, None, reason=skip_reason)
+                self._glass_shadow_call("observe_fast", frame_data.frame_number, frame_data.timestamp, None)
                 diag.stages.append(StageResult(
                     stage_name="fast_motion",
                     duration_ms=(time.monotonic() - t_fast) * 1000,
@@ -4697,12 +5042,14 @@ class DetectionPipeline:
                 )
             else:
                 try:
-                    fast_result = self._fast_motion.process(frame, timestamp=time.time())
+                    fast_result = self._fast_motion.process(frame, timestamp=source_ts)
                     fast_metadata = {
                         "candidates": len(fast_result.candidates),
                         "max_confidence": round(fast_result.max_confidence, 3),
                         "motion_fraction": round(fast_result.motion_fraction, 6),
                     }
+                    if fast_result.review_candidates is not None:
+                        fast_metadata["review_candidates"] = fast_result.review_candidates
                     fast_motion_observed = True
                     self._auxiliary_errors.pop("fast_motion", None)
                     diag.stages.append(StageResult(
@@ -4717,7 +5064,72 @@ class DetectionPipeline:
                     # observation, and must not disable independent hazards.
                     fast_motion_observed = False
                     self._record_auxiliary_failure("fast_motion", exc, diag, t_fast)
+                self._detection_shadow.fast(
+                    diag, frame_data, fast_result if fast_motion_observed else None,
+                    reason="" if fast_motion_observed else "detector_error",
+                )
+                self._glass_shadow_call(
+                    "observe_fast", frame_data.frame_number, frame_data.timestamp,
+                    fast_result.review_candidates if fast_motion_observed and not fast_result.suppression_reason else None,
+                    frame,
+                    reference=self._scene_guard_reference_frame,
+                    global_motion=fast_motion_observed and (
+                        fast_result.suppression_reason == "global_motion" or fast_result.scene_streak
+                    ),
+                )
+                if recovery is not None:
+                    t_recovery = time.monotonic()
+                    try:
+                        identity = frame_data.identity
+                        paths = recovery.observe(
+                            frame,
+                            fast_result.review_candidates
+                            if fast_motion_observed and not fast_result.suppression_reason else None,
+                            index=frame_data.frame_number, timestamp=frame_data.timestamp,
+                            global_motion=fast_motion_observed and (
+                                fast_result.suppression_reason == "global_motion" or fast_result.scene_streak
+                            ),
+                            stream=(
+                                frame_data.camera_id, getattr(identity, "source_runtime", None),
+                                getattr(identity, "stream_id", None),
+                                getattr(identity, "source_session_id", None),
+                                getattr(identity, "source_epoch", 0),
+                            ),
+                        )
+                        if fast_motion_observed:
+                            fast_metadata["recovered_paths"] = paths
+                            if paths and not fast_result.has_detection:
+                                recovered = recovery.as_result(paths, frame.shape)
+                        self._auxiliary_errors.pop("fast_recovery", None)
+                    except Exception as exc:
+                        recovery.reset()
+                        self._record_auxiliary_failure("fast_recovery", exc, diag, t_recovery)
+                    if gate := getattr(self, "_primary_glints", None):
+                        # A replaced reference invalidates both material maps.
+                        if gate.reference is not self._scene_guard_reference_frame:
+                            self._primary_glints = None
+                        elif not fast_motion_observed or "fast_recovery" in self._auxiliary_errors:
+                            gate.reset()
+                        else:
+                            try:
+                                gate.observe(
+                                    frame, fast_result.review_candidates,
+                                    index=frame_data.frame_number, timestamp=frame_data.timestamp,
+                                    stream=recovery.stream, corroborated=recovery.path.corroborated,
+                                    global_motion=(
+                                        fast_result.suppression_reason == "global_motion"
+                                        or fast_result.scene_streak
+                                    ),
+                                )
+                                self._auxiliary_errors.pop("primary_glints", None)
+                            except Exception as exc:
+                                gate.reset()
+                                self._record_auxiliary_failure("primary_glints", exc, diag, t_recovery)
                 if fast_motion_observed and fast_result.has_detection:
+                    if self._persistent_change is not None:
+                        self._detection_shadow.static(
+                            diag, scene_confirmation_frame, [], reason="fast_path",
+                        )
                     # The handler may already have emitted/persisted an alert.
                     # Never turn its side-effect failure into a second decision
                     # through the ordinary path for this same frame.
@@ -4735,6 +5147,7 @@ class DetectionPipeline:
             PipelineMode.MAINTENANCE,
         ):
             t_pc = time.monotonic()
+            pc_skip_reason = ""
             if is_low_light or brightness_jump or exposure_recovering:
                 self._persistent_change.reset_tracks()
                 if is_low_light:
@@ -4769,7 +5182,7 @@ class DetectionPipeline:
                 try:
                     persistent_change_result = self._persistent_change.process(
                         frame,
-                        timestamp=time.time(),
+                        timestamp=source_ts,
                     )
                     pc_evidence = persistent_change_result.evidence()
                     persistent_change_objects = [
@@ -4819,6 +5232,7 @@ class DetectionPipeline:
                 except Exception as e:
                     persistent_change_result = None
                     persistent_change_objects = []
+                    pc_skip_reason = "scorer_error"
                     logger.warning(
                         "pipeline.persistent_change_failed",
                         camera_id=frame_data.camera_id,
@@ -4838,6 +5252,22 @@ class DetectionPipeline:
                         evidence={"error": type(e).__name__},
                         suppression_reason="scorer_error",
                     )
+
+            if persistent_change_result is not None:
+                if persistent_change_result.suppression_reason == "global_change":
+                    pc_skip_reason = "global_change"
+                elif not persistent_change_result.ready:
+                    pc_skip_reason = "warming_up"
+            self._detection_shadow.static(
+                diag, scene_confirmation_frame,
+                persistent_change_result.candidates if persistent_change_result is not None else [],
+                reason=pc_skip_reason,
+            )
+            self._glass_shadow_call(
+                "observe", frame_data, scene_confirmation_frame,
+                persistent_change_result.candidates if persistent_change_result is not None else [],
+                pc_skip_reason,
+            )
 
         water_leak_result = None
         water_leak_objects: list[dict] = []
@@ -4880,7 +5310,7 @@ class DetectionPipeline:
                 try:
                     water_leak_result = self._water_leak.process(
                         frame,
-                        timestamp=time.time(),
+                        timestamp=source_ts,
                     )
                     water_evidence = water_leak_result.evidence()
                     water_leak_objects = [
@@ -4987,7 +5417,7 @@ class DetectionPipeline:
                 try:
                     plume_result = self._plume.process(
                         frame,
-                        timestamp=time.time(),
+                        timestamp=source_ts,
                     )
                     plume_evidence = plume_result.evidence()
                     plume_objects = [
@@ -5174,6 +5604,11 @@ class DetectionPipeline:
                         },
                     ))
                 else:
+                    if recovered is not None:
+                        return self._handle_fast_motion_detection(
+                            frame_data=frame_data, frame=frame, start=start, diag=diag,
+                            fast_result=recovered, recovery_decay=early_observed_alert_channel_types,
+                        )
                     self.stats.frames_skipped_no_change += 1
                     mog2_skipped = True
                     self._m_skipped_mog2.inc()
@@ -5278,6 +5713,8 @@ class DetectionPipeline:
         # needed by anomaly, so stages must remain sequential.
         t2 = time.monotonic()
         self._last_detection_failed = False
+        self._last_appearance_blocked_by_person_filter = False
+        appearance_input_frame = frame
         skip_on_person = self.camera_config.person_filter.skip_frame_on_person
         anomaly_model_skipped_for_person = False
         appearance_channel_observed = True
@@ -5293,12 +5730,14 @@ class DetectionPipeline:
             reason: str,
             mode: str,
             error: Exception | None = None,
+            blocked_by_person_filter: bool = False,
         ) -> AnomalyResult:
             """Fail only the appearance channel and keep localized hazards live."""
             nonlocal model_preprocessing_valid, appearance_channel_observed
             model_preprocessing_valid = False
             appearance_channel_observed = False
             self._last_detection_failed = True
+            self._last_appearance_blocked_by_person_filter = blocked_by_person_filter
             evidence: dict[str, object] = {
                 "mode": mode,
                 "detection_failed": True,
@@ -5402,6 +5841,7 @@ class DetectionPipeline:
                 anomaly_result = appearance_unavailable_result(
                     reason="yolo_inference_timeout_appearance_blocked",
                     mode="skip_on_person",
+                    blocked_by_person_filter=True,
                 )
                 fallback_future: Future = Future()
                 fallback_future.set_result(anomaly_result)
@@ -5448,6 +5888,7 @@ class DetectionPipeline:
                     reason="yolo_inference_error_appearance_blocked",
                     mode="skip_on_person",
                     error=exc,
+                    blocked_by_person_filter=True,
                 )
                 fallback_future = Future()
                 fallback_future.set_result(anomaly_result)
@@ -5482,6 +5923,7 @@ class DetectionPipeline:
                 anomaly_result = appearance_unavailable_result(
                     reason="yolo_filter_unavailable_appearance_blocked",
                     mode="skip_on_person",
+                    blocked_by_person_filter=True,
                 )
                 fallback_future = Future()
                 fallback_future.set_result(anomaly_result)
@@ -5649,6 +6091,7 @@ class DetectionPipeline:
                 anomaly_result = appearance_unavailable_result(
                     reason="yolo_inference_timeout_appearance_blocked",
                     mode="rerun_masked",
+                    blocked_by_person_filter=True,
                 )
                 fallback_future = Future()
                 fallback_future.set_result(anomaly_result)
@@ -5695,6 +6138,7 @@ class DetectionPipeline:
                     reason="yolo_inference_error_appearance_blocked",
                     mode="rerun_masked",
                     error=exc,
+                    blocked_by_person_filter=True,
                 )
                 fallback_future = Future()
                 fallback_future.set_result(anomaly_result)
@@ -5729,6 +6173,7 @@ class DetectionPipeline:
                 anomaly_result = appearance_unavailable_result(
                     reason="yolo_filter_unavailable_appearance_blocked",
                     mode="rerun_masked",
+                    blocked_by_person_filter=True,
                 )
                 fallback_future = Future()
                 fallback_future.set_result(anomaly_result)
@@ -5811,6 +6256,7 @@ class DetectionPipeline:
                 and anomaly_result.is_anomalous
             ):
                 person_model_input_variant = "person_masked"
+                appearance_input_frame = detection_result.masked_frame
                 masked_future: Future = self._inference_executor.submit(
                     self._predict_anomaly,
                     detection_result.masked_frame,
@@ -5936,95 +6382,9 @@ class DetectionPipeline:
                 msg="Anomaly detection returned failure — frame not analyzed",
             )
 
-        # Stage 3b: Simplex safety channel (dual-channel architecture)
-        # Runs in parallel with Anomalib as a lightweight safety backup.
-        # If Anomalib is unavailable, Simplex becomes the primary detector.
-        simplex_detected = False
-        simplex_result = None
-        simplex_score = 0.0
-        simplex_objects: list[dict] = []
-        simplex_map = None
-        if self._simplex is not None:
-            try:
-                t3b = time.monotonic()
-                # Set reference frame from the first processed frame
-                if not self._simplex_reference_set:
-                    self._simplex.set_reference(frame)
-                    self._simplex_reference_set = True
-                    logger.debug(
-                        "pipeline.simplex_reference_set",
-                        camera_id=frame_data.camera_id,
-                    )
-
-                simplex_result = self._simplex.detect(frame)
-                simplex_detected = simplex_result.has_detection
-                simplex_duration_ms = (time.monotonic() - t3b) * 1000
-
-                diag.stages.append(StageResult(
-                    stage_name="simplex",
-                    duration_ms=simplex_duration_ms,
-                    metadata={
-                        "has_detection": simplex_detected,
-                        "max_static_seconds": round(simplex_result.max_static_seconds, 1),
-                        "static_region_count": len(simplex_result.static_regions),
-                    },
-                ))
-
-                # Keep Simplex as localized evidence.  A frame-global score
-                # would otherwise accumulate in every include zone when the
-                # anomaly head has no usable heatmap.
-                if simplex_detected:
-                    if appearance_decision_result.is_anomalous:
-                        simplex_score = min(
-                            appearance_decision_result.anomaly_score * 1.1,
-                            1.0,
-                        )
-                        logger.debug(
-                            "pipeline.simplex_boost",
-                            camera_id=frame_data.camera_id,
-                            original_score=round(
-                                appearance_decision_result.anomaly_score,
-                                4,
-                            ),
-                            boosted_score=round(simplex_score, 4),
-                        )
-                    else:
-                        simplex_score = max(
-                            appearance_decision_result.anomaly_score + 0.05,
-                            0.6,
-                        )
-                        logger.debug(
-                            "pipeline.simplex_safety_detection",
-                            camera_id=frame_data.camera_id,
-                            anomalib_score=round(
-                                appearance_decision_result.anomaly_score,
-                                4,
-                            ),
-                            static_regions=len(simplex_result.static_regions),
-                            max_static_seconds=round(simplex_result.max_static_seconds, 1),
-                        )
-                    simplex_objects = [
-                        self._simplex_visual_payload(region, simplex_score, index)
-                        for index, region in enumerate(simplex_result.static_regions)
-                    ]
-                    simplex_map = self._localized_score_map_from_objects(
-                        simplex_objects,
-                        frame.shape,
-                    )
-                    diag.anomaly_score = max(
-                        appearance_decision_result.anomaly_score,
-                        simplex_score,
-                    )
-                    diag.is_anomalous = True
-            except Exception as e:
-                # Simplex failure must never crash the pipeline
-                logger.warning(
-                    "pipeline.simplex_error",
-                    camera_id=frame_data.camera_id,
-                    error=str(e),
-                    error_type=type(e).__name__,
-                )
-
+        # Confirm persistent-change candidates and apply spatial anomaly
+        # attribution BEFORE Simplex runs so rejected appearance hotspots
+        # (e.g. glass reflections) cannot inflate Simplex regions.
         confirmed_persistent_candidates = []
         persistent_score = 0.0
         if persistent_change_result is not None:
@@ -6053,6 +6413,111 @@ class DetectionPipeline:
                 else []
             ),
         )
+
+        # Stage 3b: Simplex safety channel (dual-channel architecture)
+        # Runs in parallel with Anomalib as a lightweight safety backup.
+        # If Anomalib is unavailable, Simplex becomes the primary detector.
+        simplex_detected = False
+        simplex_result = None
+        simplex_score = 0.0
+        simplex_objects: list[dict] = []
+        simplex_map = None
+        if self._simplex is not None:
+            try:
+                t3b = time.monotonic()
+                # Set reference frame from the first processed frame
+                if not self._simplex_reference_set:
+                    self._simplex.set_reference(frame)
+                    self._simplex_reference_set = True
+                    logger.debug(
+                        "pipeline.simplex_reference_set",
+                        camera_id=frame_data.camera_id,
+                    )
+
+                simplex_result = self._simplex.detect(frame, timestamp=frame_data.timestamp)
+                simplex_detected = simplex_result.has_detection
+                simplex_duration_ms = (time.monotonic() - t3b) * 1000
+
+                diag.stages.append(StageResult(
+                    stage_name="simplex",
+                    duration_ms=simplex_duration_ms,
+                    metadata={
+                        "has_detection": simplex_detected,
+                        "max_static_seconds": round(simplex_result.max_static_seconds, 1),
+                        "static_region_count": len(simplex_result.static_regions),
+                    },
+                ))
+
+                # Keep Simplex as localized evidence.  Score each static region
+                # using ONLY local ROI overlap on the post-attribution appearance
+                # map so a distant or rejected hotspot never inflates an
+                # unrelated Simplex region.
+                if simplex_detected:
+                    appearance_threshold = float(appearance_decision_result.threshold)
+                    region_scores: list[float] = []
+                    boosted_any = False
+                    for index, region in enumerate(simplex_result.static_regions):
+                        rx, ry, rw, rh = (int(value) for value in region.bbox)
+                        local_score = self._candidate_roi_anomaly_score(
+                            appearance_decision_result.anomaly_map,
+                            (rx, ry, rx + rw, ry + rh),
+                            frame.shape,
+                        )
+                        has_local_overlap = (
+                            appearance_decision_result.is_anomalous
+                            and local_score is not None
+                            and math.isfinite(local_score)
+                            and local_score > 0.0
+                            and (
+                                not math.isfinite(appearance_threshold)
+                                or local_score >= appearance_threshold
+                            )
+                        )
+                        if has_local_overlap:
+                            region_score = max(0.6, min(float(local_score) * 1.1, 1.0))
+                            boosted_any = True
+                            logger.debug(
+                                "pipeline.simplex_boost",
+                                camera_id=frame_data.camera_id,
+                                original_score=round(float(local_score), 4),
+                                boosted_score=round(region_score, 4),
+                            )
+                        else:
+                            region_score = 0.6
+                        region_scores.append(region_score)
+                        simplex_objects.append(
+                            self._simplex_visual_payload(region, region_score, index)
+                        )
+                    simplex_score = max(region_scores, default=0.6)
+                    if not boosted_any:
+                        logger.debug(
+                            "pipeline.simplex_safety_detection",
+                            camera_id=frame_data.camera_id,
+                            anomalib_score=round(
+                                appearance_decision_result.anomaly_score,
+                                4,
+                            ),
+                            static_regions=len(simplex_result.static_regions),
+                            max_static_seconds=round(simplex_result.max_static_seconds, 1),
+                        )
+                    simplex_map = self._localized_score_map_from_objects(
+                        simplex_objects,
+                        frame.shape,
+                    )
+                    diag.anomaly_score = max(
+                        appearance_decision_result.anomaly_score,
+                        simplex_score,
+                    )
+                    diag.is_anomalous = True
+            except Exception as e:
+                # Simplex failure must never crash the pipeline
+                logger.warning(
+                    "pipeline.simplex_error",
+                    camera_id=frame_data.camera_id,
+                    error=str(e),
+                    error_type=type(e).__name__,
+                )
+
         persistent_change_detected = bool(confirmed_persistent_candidates)
         if persistent_change_detected:
             persistent_score = max(
@@ -6194,7 +6659,9 @@ class DetectionPipeline:
             for _score, channel_map in finite_visual_sources
         )
         independent_hazard_active = bool(
-            independent_visual_score > 0.0 or object_safety_score > 0.0
+            independent_visual_score > 0.0
+            or object_safety_score > 0.0
+            or recovered is not None
         )
 
         # Channel availability is tri-state.  Only a head that completed on
@@ -6286,6 +6753,12 @@ class DetectionPipeline:
 
         # Skip alert if neither Anomalib nor YOLO detected anything
         if not anomaly_result.is_anomalous and not detected_objects:
+            if recovered is not None:
+                return self._handle_fast_motion_detection(
+                    frame_data=frame_data, frame=frame, start=start, diag=diag,
+                    fast_result=recovered, recovery_decay=observed_alert_channel_types,
+                    already_analyzed=True,
+                )
             self._update_latency(start)
             diag.final_decision = "normal"
             diag.add_candidate(
@@ -6525,7 +6998,7 @@ class DetectionPipeline:
                     else []
                 )
                 pre_temporal = self._physics_tracker.update(
-                    pre_regions, self._frame_counter,
+                    pre_regions, self._frame_counter, timestamp=source_ts,
                 )
             except Exception as e:
                 logger.debug(
@@ -6624,7 +7097,10 @@ class DetectionPipeline:
             appearance_result=appearance_decision_result,
             incident_support_maps=incident_support_maps,
             decay_detection_types=observed_alert_channel_types,
+            recovered_projectiles=self._projectile_objects(recovered) if recovered else None,
         )
+        if recovered is not None:
+            recovery.remember(self._last_zone_alerts)
         frame_alerts = (
             [
                 alert,
@@ -6707,10 +7183,10 @@ class DetectionPipeline:
             >= self._segmenter_min_score
             and appearance_decision_result.anomaly_map is not None
         ):
+            t_seg = time.monotonic()
             try:
                 from argus.anomaly.segmenter import extract_peak_points
 
-                t_seg = time.monotonic()
                 peak_points = extract_peak_points(
                     appearance_decision_result.anomaly_map,
                     max_points=self._segmenter_max_points,
@@ -6783,9 +7259,9 @@ class DetectionPipeline:
             if shadow_runner is not None:
                 try:
                     shadow_runner.run_shadow(
-                        frame=frame_data.frame,
-                        production_score=anomaly_result.anomaly_score,
-                        production_alerted=alert is not None,
+                        frame=appearance_input_frame,
+                        production_score=appearance_decision_result.anomaly_score,
+                        production_alerted=bool(appearance_decision_result.is_anomalous),
                     )
                 except Exception as e:
                     logger.warning(
@@ -6808,7 +7284,9 @@ class DetectionPipeline:
                         appearance_decision_result.anomaly_map,
                         threshold=0.3,
                     ) if appearance_decision_result.anomaly_map is not None else []
-                    temporal = self._physics_tracker.update(regions, self._frame_counter)
+                    temporal = self._physics_tracker.update(
+                        regions, self._frame_counter, timestamp=source_ts,
+                    )
 
                 # Serialize active tracks for the ring buffer (drives replay trajectory)
                 active_tracks_payload = [
@@ -7011,7 +7489,8 @@ class DetectionPipeline:
                         )
 
                 emitted_alert.model_version_id = self._model_version_id
-            self.stats.alerts_emitted += len(frame_alerts)
+                if alert_detection_type == DetectionType.PROJECTILE.value and recovered:
+                    self._attach_recovery_trajectory(emitted_alert, recovered)
 
         diag.alert_emitted = alert is not None
         diag.total_duration_ms = (time.monotonic() - start) * 1000
@@ -7026,11 +7505,6 @@ class DetectionPipeline:
             m = self._m_stages.get(s.stage_name) or self._m_stages_fallback(s.stage_name)
             m.observe(s.duration_ms / 1000.0)
         self._m_anomaly_score.set(anomaly_result.anomaly_score)
-        for emitted_alert in frame_alerts:
-            METRICS.alerts_total.labels(
-                camera_id=cam_id,
-                severity=emitted_alert.severity.value,
-            ).inc()
 
         # Use the score that actually reached the grader for frame-level
         # diagnostics.  On a person frame the appearance model may be zeroed
@@ -7066,20 +7540,6 @@ class DetectionPipeline:
                 mog2_skipped=mog2_skipped,
                 person_detected=detection_result.has_persons,
             ))
-        if (
-            self._event_bus is not None
-            and frame_alerts
-            and self._event_bus.has_subscribers(AlertRaised)
-        ):
-            for emitted_alert in frame_alerts:
-                self._event_bus.publish(AlertRaised(
-                    alert_id=emitted_alert.alert_id,
-                    camera_id=cam_id,
-                    zone_id=emitted_alert.zone_id,
-                    severity=emitted_alert.severity,
-                    anomaly_score=emitted_alert.anomaly_score,
-                    handling_policy=emitted_alert.handling_policy,
-                ))
 
         # 5.2: Build InferenceRecord only for non-NORMAL frames (avoid
         # uuid4/time_ns/dict-comprehension overhead on every frame)
@@ -7107,7 +7567,11 @@ class DetectionPipeline:
 
             if self._anomaly_detector.is_calibrated:
                 cal_level = ConformalLevel.INFO
-                thresholds = self._alert_grader._config.severity_thresholds
+                thresholds = getattr(
+                    self._alert_grader,
+                    "effective_thresholds",
+                    self._alert_grader._config.severity_thresholds,
+                )
                 if anomaly_result.anomaly_score >= thresholds.high:
                     cal_level = ConformalLevel.HIGH
                 elif anomaly_result.anomaly_score >= thresholds.medium:
@@ -7295,12 +7759,6 @@ class DetectionPipeline:
         )
 
         self._diagnostics.append(diag)
-        self._diagnostics.append_score(FrameScoreRecord(
-            frame_number=frame_data.frame_number,
-            timestamp=time.time(),
-            anomaly_score=decision_score,
-            was_alert=alert is not None,
-        ))
 
         # FR-033: Append frame to ring buffer + sparkline
         self._score_sparkline.append(decision_score)
@@ -7313,7 +7771,7 @@ class DetectionPipeline:
             record.to_dict() for record in diag.candidate_records
         ]
         if frame_alerts:
-            for emitted_alert in frame_alerts:
+            for alert_idx, emitted_alert in enumerate(frame_alerts):
                 emitted_result = _updated_anomaly_result(
                     diagnostic_result,
                     anomaly_score=emitted_alert.anomaly_score,
@@ -7334,6 +7792,8 @@ class DetectionPipeline:
                         else []
                     ),
                     candidate_records=candidate_record_payloads,
+                    simplex_score=simplex_score if simplex_detected else None,
+                    append_frame=(alert_idx == 0),
                 )
         else:
             self._handle_ring_buffer(
@@ -7346,15 +7806,181 @@ class DetectionPipeline:
                 None,
                 active_tracks_payload,
                 candidate_records=candidate_record_payloads,
+                simplex_score=simplex_score if simplex_detected else None,
             )
 
-        self._last_emitted_alerts = list(frame_alerts)
-        for emitted_alert in frame_alerts:
-            if self._on_alert:
-                self._on_alert(emitted_alert)
-            self._persist_alert_recording(emitted_alert)
+        delivered_alerts, suppressed_alerts = self._deliver_frame_alerts(
+            frame_alerts,
+            cam_id=cam_id,
+        )
+        diag.alert_emitted = bool(delivered_alerts)
+        if frame_alerts and not delivered_alerts and suppressed_alerts:
+            diag.final_decision = FinalDecision.SUPPRESSED.value
+            if self._last_inference_record is not None:
+                self._last_inference_record = replace(
+                    self._last_inference_record,
+                    final_decision=FinalDecision.SUPPRESSED,
+                )
+        self._diagnostics.append_score(FrameScoreRecord(
+            frame_number=frame_data.frame_number,
+            timestamp=time.time(),
+            anomaly_score=decision_score,
+            was_alert=bool(delivered_alerts),
+        ))
 
-        return alert
+        if delivered_alerts:
+            primary_alert = delivered_alerts[0]
+            primary_alert._secondary_zone_alerts = delivered_alerts[1:]
+            return primary_alert
+        return None
+
+    @staticmethod
+    def _source_timestamp(frame_data: FrameData) -> float:
+        """Return finite positive source timestamp, falling back to monotonic clock."""
+        raw_ts = getattr(frame_data, "timestamp", None)
+        if (
+            isinstance(raw_ts, (int, float))
+            and not isinstance(raw_ts, bool)
+            and math.isfinite(raw_ts)
+            and raw_ts > 0.0
+        ):
+            return float(raw_ts)
+        return time.monotonic()
+
+    def _deliver_frame_alerts(
+        self,
+        frame_alerts: list[Alert],
+        *,
+        cam_id: str,
+    ) -> tuple[list[Alert], list[Alert]]:
+        """Dispatch alerts with per-alert isolation and suppression support.
+
+        - Each callback and recording persistence call is isolated so one
+          failure never blocks sibling alerts, recording persistence, or
+          post-frame evidence finalization.
+        - When ``self._on_alert`` explicitly returns ``False``, the alert is
+          treated as suppressed (e.g. uncorroborated cross-camera alert): no
+          recording is persisted, no alert counter/metric/event is emitted, and
+          it is excluded from delivered alerts. ``None`` and ``True`` remain
+          accepted for backward compatibility.
+        """
+        delivered: list[Alert] = []
+        suppressed: list[Alert] = []
+        for emitted_alert in frame_alerts:
+            is_suppressed = False
+            callback_failed = False
+            if self._on_alert:
+                try:
+                    callback_result = self._on_alert(emitted_alert)
+                    if callback_result is False:
+                        is_suppressed = True
+                except Exception as exc:
+                    callback_failed = True
+                    logger.error(
+                        "pipeline.alert_callback_failed",
+                        camera_id=cam_id,
+                        alert_id=emitted_alert.alert_id,
+                        error=str(exc),
+                        error_type=type(exc).__name__,
+                        exc_info=True,
+                    )
+
+            if is_suppressed:
+                suppressed.append(emitted_alert)
+                rb = getattr(self, "_alert_ring_buffer", None)
+                if rb is not None:
+                    pending = getattr(rb, "_pending_captures", None)
+                    if isinstance(pending, dict):
+                        lock = getattr(rb, "_lock", None)
+                        if lock is not None:
+                            with lock:
+                                pending.pop(emitted_alert.alert_id, None)
+                        else:
+                            pending.pop(emitted_alert.alert_id, None)
+                emitted_alert._solidified_recording = None
+                emitted_alert._recording_status = None
+                continue
+
+            try:
+                self._persist_alert_recording(emitted_alert)
+            except Exception as exc:
+                logger.error(
+                    "pipeline.alert_recording_persist_failed",
+                    camera_id=cam_id,
+                    alert_id=emitted_alert.alert_id,
+                    error=str(exc),
+                    error_type=type(exc).__name__,
+                    exc_info=True,
+                )
+
+            if not callback_failed:
+                delivered.append(emitted_alert)
+
+        if delivered:
+            self.stats.alerts_emitted += len(delivered)
+            for emitted_alert in delivered:
+                METRICS.alerts_total.labels(
+                    camera_id=cam_id,
+                    severity=emitted_alert.severity.value,
+                ).inc()
+            if (
+                self._event_bus is not None
+                and self._event_bus.has_subscribers(AlertRaised)
+            ):
+                for emitted_alert in delivered:
+                    try:
+                        self._event_bus.publish(AlertRaised(
+                            alert_id=emitted_alert.alert_id,
+                            camera_id=cam_id,
+                            zone_id=emitted_alert.zone_id,
+                            severity=emitted_alert.severity,
+                            anomaly_score=emitted_alert.anomaly_score,
+                            handling_policy=emitted_alert.handling_policy,
+                        ))
+                    except Exception as exc:
+                        logger.warning(
+                            "pipeline.alert_event_publish_failed",
+                            camera_id=cam_id,
+                            alert_id=emitted_alert.alert_id,
+                            error=str(exc),
+                        )
+
+        self._last_emitted_alerts = list(delivered)
+        return delivered, suppressed
+
+    def _projectile_objects(self, result: FastMotionResult) -> list[dict]:
+        cfg = self.camera_config.fast_motion
+        floor = float(cfg.instant_alert_score)
+        payloads: list[dict] = []
+        for candidate in result.candidates:
+            raw_confidence = float(candidate.confidence)
+            has_multi_point = (
+                len(candidate.trajectory) >= 2
+                or bool(candidate.recovery_origin)
+            )
+            if has_multi_point or raw_confidence >= 0.75:
+                alert_score = min(1.0, max(floor, raw_confidence))
+            else:
+                alert_score = min(1.0, max(0.0, raw_confidence))
+            payload = dict(
+                candidate.to_detected_object(),
+                raw_confidence=raw_confidence,
+                corroborator_source="synthetic",
+                projectile_alert_score=alert_score,
+            )
+            payloads.append(payload)
+        return payloads
+
+    @staticmethod
+    def _attach_recovery_trajectory(alert, result):
+        """Use only the track belonging to this localized projectile incident."""
+        tracks = {o.get("track_id") for o in alert.detected_objects}
+        for candidate in result.candidates:
+            if candidate.track_id in tracks:
+                alert.trajectory_model = "projectile"
+                alert.trajectory_points = list(candidate.trajectory)
+                alert.speed_px_per_sec = candidate.speed_px_per_sec
+                break
 
     def _handle_fast_motion_detection(
         self,
@@ -7364,10 +7990,21 @@ class DetectionPipeline:
         start: float,
         diag: FrameDiagnostics,
         fast_result: FastMotionResult,
+        recovery_decay: set[str] | None = None,
+        already_analyzed: bool = False,
     ) -> Alert | None:
         """Grade a fast fly-through detection through the normal alert path."""
         cfg = self.camera_config.fast_motion
-        score = min(1.0, max(float(cfg.instant_alert_score), fast_result.max_confidence))
+        detected_objects = self._projectile_objects(fast_result)
+        score = max(
+            (
+                float(item["projectile_alert_score"])
+                for item in detected_objects
+                if isinstance(item.get("projectile_alert_score"), (int, float))
+                and math.isfinite(item["projectile_alert_score"])
+            ),
+            default=min(1.0, max(0.0, float(fast_result.max_confidence))),
+        )
         anomaly_result = AnomalyResult(
             anomaly_score=score,
             anomaly_map=fast_result.anomaly_map,
@@ -7375,17 +8012,9 @@ class DetectionPipeline:
             threshold=float(cfg.min_confidence),
             detection_failed=False,
         )
-        detected_objects = []
-        for candidate in fast_result.candidates:
-            payload = candidate.to_detected_object()
-            payload["projectile_alert_score"] = min(
-                1.0,
-                max(
-                    float(cfg.instant_alert_score),
-                    float(candidate.confidence),
-                ),
-            )
-            detected_objects.append(payload)
+        if recovery_decay is not None:
+            self._recovered_only = True
+            self._glass_shadow_call("defer_decay", frame_data.camera_id, recovery_decay)
 
         objects: list[ObjectDetection] = []
         active_tracks_payload: list[dict] = []
@@ -7423,7 +8052,8 @@ class DetectionPipeline:
             filter_available=True,
         )
 
-        self.stats.frames_analyzed += 1
+        if not already_analyzed:
+            self.stats.frames_analyzed += 1
         self.stats.anomalies_detected += 1
         diag.anomaly_score = anomaly_result.anomaly_score
         diag.is_anomalous = True
@@ -7444,8 +8074,13 @@ class DetectionPipeline:
             # Heavyweight appearance/YOLO and the other independent heads are
             # intentionally skipped on this fast path. Only projectile
             # evidence was observed, so no other channel may decay here.
-            decay_detection_types={DetectionType.PROJECTILE.value},
+            decay_detection_types=(
+                {DetectionType.PROJECTILE.value} if recovery_decay is None else recovery_decay
+            ),
+            mirror_to_shadow=recovery_decay is None,
         )
+        if recovery_decay is not None:
+            self._fast_recovery.remember(self._last_zone_alerts)
         frame_alerts = (
             [
                 alert,
@@ -7479,7 +8114,7 @@ class DetectionPipeline:
                 emitted_alert.trajectory_model = "projectile"
                 emitted_alert.model_version_id = self._model_version_id
                 emitted_alert.trajectory_points = incident_candidate.trajectory or [(
-                    time.time(),
+                    self._source_timestamp(frame_data),
                     float(incident_candidate.centroid[0]),
                     float(incident_candidate.centroid[1]),
                 )]
@@ -7499,6 +8134,7 @@ class DetectionPipeline:
                 features = dict(alert_evidence.get("features") or {})
                 features["projectile"] = {
                     "confidence": float(incident_candidate.confidence),
+                    "raw_confidence": float(incident_candidate.confidence),
                     "track_id": incident_candidate.track_id,
                     "speed_px_per_sec": (
                         float(incident_candidate.speed_px_per_sec)
@@ -7508,7 +8144,6 @@ class DetectionPipeline:
                 }
                 alert_evidence["features"] = features
                 emitted_alert.evidence_json = alert_evidence
-            self.stats.alerts_emitted += len(frame_alerts)
 
         self._update_latency(start)
         diag.alert_emitted = alert is not None
@@ -7522,11 +8157,6 @@ class DetectionPipeline:
             metric = self._m_stages.get(stage.stage_name) or self._m_stages_fallback(stage.stage_name)
             metric.observe(stage.duration_ms / 1000.0)
         self._m_anomaly_score.set(anomaly_result.anomaly_score)
-        for emitted_alert in frame_alerts:
-            METRICS.alerts_total.labels(
-                camera_id=cam_id,
-                severity=emitted_alert.severity.value,
-            ).inc()
 
         if self._event_bus is not None and self._event_bus.has_subscribers(FrameAnalyzed):
             self._event_bus.publish(FrameAnalyzed(
@@ -7540,20 +8170,6 @@ class DetectionPipeline:
                 mog2_skipped=True,
                 person_detected=False,
             ))
-        if (
-            self._event_bus is not None
-            and frame_alerts
-            and self._event_bus.has_subscribers(AlertRaised)
-        ):
-            for emitted_alert in frame_alerts:
-                self._event_bus.publish(AlertRaised(
-                    alert_id=emitted_alert.alert_id,
-                    camera_id=cam_id,
-                    zone_id=emitted_alert.zone_id,
-                    severity=emitted_alert.severity,
-                    anomaly_score=emitted_alert.anomaly_score,
-                    handling_policy=emitted_alert.handling_policy,
-                ))
 
         frame_id = uuid.uuid4().hex
         diag.frame_id = frame_id
@@ -7616,18 +8232,12 @@ class DetectionPipeline:
         )
 
         self._diagnostics.append(diag)
-        self._diagnostics.append_score(FrameScoreRecord(
-            frame_number=frame_data.frame_number,
-            timestamp=time.time(),
-            anomaly_score=anomaly_result.anomaly_score,
-            was_alert=alert is not None,
-        ))
         self._score_sparkline.append(anomaly_result.anomaly_score)
         candidate_record_payloads = [
             record.to_dict() for record in diag.candidate_records
         ]
         if frame_alerts:
-            for emitted_alert in frame_alerts:
+            for alert_idx, emitted_alert in enumerate(frame_alerts):
                 emitted_track_ids = {
                     int(item["track_id"])
                     for item in emitted_alert.detected_objects
@@ -7653,6 +8263,7 @@ class DetectionPipeline:
                         if int(track["track_id"]) in emitted_track_ids
                     ],
                     candidate_records=candidate_record_payloads,
+                    append_frame=(alert_idx == 0),
                 )
         else:
             self._handle_ring_buffer(
@@ -7667,13 +8278,30 @@ class DetectionPipeline:
                 candidate_records=candidate_record_payloads,
             )
 
-        self._last_emitted_alerts = list(frame_alerts)
-        for emitted_alert in frame_alerts:
-            if self._on_alert:
-                self._on_alert(emitted_alert)
-            self._persist_alert_recording(emitted_alert)
+        delivered_alerts, suppressed_alerts = self._deliver_frame_alerts(
+            frame_alerts,
+            cam_id=cam_id,
+        )
+        diag.alert_emitted = bool(delivered_alerts)
+        if frame_alerts and not delivered_alerts and suppressed_alerts:
+            diag.final_decision = FinalDecision.SUPPRESSED.value
+            if self._last_inference_record is not None:
+                self._last_inference_record = replace(
+                    self._last_inference_record,
+                    final_decision=FinalDecision.SUPPRESSED,
+                )
+        self._diagnostics.append_score(FrameScoreRecord(
+            frame_number=frame_data.frame_number,
+            timestamp=time.time(),
+            anomaly_score=anomaly_result.anomaly_score,
+            was_alert=bool(delivered_alerts),
+        ))
 
-        return alert
+        if delivered_alerts:
+            primary_alert = delivered_alerts[0]
+            primary_alert._secondary_zone_alerts = delivered_alerts[1:]
+            return primary_alert
+        return None
 
     def _handle_ring_buffer(
         self,
@@ -7686,6 +8314,9 @@ class DetectionPipeline:
         alert: Alert | None,
         active_tracks: list[dict] | None = None,
         candidate_records: list[dict] | None = None,
+        *,
+        simplex_score: float | None = None,
+        append_frame: bool = True,
     ) -> None:
         """Ring buffer frame append, post-capture flush, and alert solidify."""
         if alert is not None:
@@ -7698,87 +8329,140 @@ class DetectionPipeline:
         if self._alert_ring_buffer is None:
             return
 
-        # Append current frame to ring buffer
-        try:
-            # Build CUSUM evidence snapshot for all zones
-            rb_cusum: dict[str, float] = {}
-            for zone_cfg in self.camera_config.zones:
-                zone_key = f"{frame_data.camera_id}:{zone_cfg.zone_id}"
-                snap = self._alert_grader.get_cusum_state(zone_key)
-                if snap is not None:
-                    rb_cusum[zone_key] = snap.evidence
-            if not rb_cusum:
-                default_key = f"{frame_data.camera_id}:default"
-                snap = self._alert_grader.get_cusum_state(default_key)
-                if snap is not None:
-                    rb_cusum[default_key] = snap.evidence
+        encode_lock = getattr(self, "_ring_buffer_encode_lock", None)
 
-            rb_persons: list[dict] = [
-                {
-                    "bbox": [int(p.x1), int(p.y1), int(p.x2), int(p.y2)],
-                    "confidence": p.confidence,
-                }
-                for p in detection_result.persons
-            ]
-
-            # §1.3: Store raw anomaly map — JPEG encoding deferred to solidify
-            rb_heatmap_raw: np.ndarray | None = None
-            if anomaly_result.anomaly_map is not None:
-                try:
-                    amap = anomaly_result.anomaly_map
-                    if len(amap.shape) == 2:
-                        rb_heatmap_raw = (np.clip(amap, 0, 1) * 255).astype(np.uint8)
-                    else:
-                        rb_heatmap_raw = amap.copy() if amap.dtype == np.uint8 else amap
-                except Exception:
-                    logger.debug("pipeline.heatmap_extraction_failed", exc_info=True)
-
-            rb_all_boxes: list[dict] = [
-                {
-                    "bbox": [int(o.x1), int(o.y1), int(o.x2), int(o.y2)],
-                    "class": o.class_name,
-                    "confidence": round(o.confidence, 2),
-                }
-                for o in detection_result.objects
-            ]
-
-            snap_ts = float(alert.timestamp) if alert is not None else time.time()
-            snap_score = anomaly_result.anomaly_score
-            snap_simplex = getattr(simplex_result, "max_score", None) if simplex_detected else None
-            snap_frame_num = frame_data.frame_number
-            quality = self._ring_buffer_jpeg_quality
-            rb = self._alert_ring_buffer
-
-            rb_active_tracks = list(active_tracks) if active_tracks else []
-            rb_candidate_records = list(candidate_records) if candidate_records else []
-
-            def _encode_and_append() -> None:
-                snap = FrameSnapshot(
-                    timestamp=snap_ts,
-                    frame_jpeg=compress_frame(frame, quality=quality),
-                    anomaly_score=snap_score,
-                    simplex_score=snap_simplex,
-                    cusum_evidence=rb_cusum,
-                    yolo_persons=rb_persons,
-                    frame_number=snap_frame_num,
-                    heatmap_raw=rb_heatmap_raw,
-                    yolo_boxes=rb_all_boxes,
-                    active_tracks=rb_active_tracks,
-                    identity=frame_data.identity,
-                    candidate_records=rb_candidate_records,
-                )
-                rb.append(snap)
-
-            if alert is not None:
-                _encode_and_append()
+        def _drain_pending_encode() -> None:
+            if encode_lock is not None:
+                with encode_lock:
+                    pending_fut = getattr(self, "_pending_ring_buffer_future", None)
+                    self._pending_ring_buffer_future = None
             else:
-                self._encode_executor.submit(_encode_and_append)
-        except Exception:
-            logger.debug(
-                "pipeline.ring_buffer_append_failed",
-                camera_id=frame_data.camera_id,
-                exc_info=True,
-            )
+                pending_fut = getattr(self, "_pending_ring_buffer_future", None)
+                self._pending_ring_buffer_future = None
+            if pending_fut is not None:
+                try:
+                    pending_fut.result(timeout=5.0)
+                except Exception:
+                    logger.debug(
+                        "pipeline.ring_buffer_pending_encode_failed",
+                        camera_id=frame_data.camera_id,
+                        exc_info=True,
+                    )
+
+        # Append current frame to ring buffer (once per frame even with multiple alerts)
+        if append_frame:
+            try:
+                # Build CUSUM evidence snapshot for all zones
+                rb_cusum: dict[str, float] = {}
+                for zone_cfg in self.camera_config.zones:
+                    zone_key = f"{frame_data.camera_id}:{zone_cfg.zone_id}"
+                    snap = self._alert_grader.get_cusum_state(zone_key)
+                    if snap is not None:
+                        rb_cusum[zone_key] = snap.evidence
+                if not rb_cusum:
+                    default_key = f"{frame_data.camera_id}:default"
+                    snap = self._alert_grader.get_cusum_state(default_key)
+                    if snap is not None:
+                        rb_cusum[default_key] = snap.evidence
+
+                rb_persons: list[dict] = [
+                    {
+                        "bbox": [int(p.x1), int(p.y1), int(p.x2), int(p.y2)],
+                        "confidence": p.confidence,
+                    }
+                    for p in detection_result.persons
+                ]
+
+                # §1.3: Store raw anomaly map — JPEG encoding deferred to solidify
+                rb_heatmap_raw: np.ndarray | None = None
+                if anomaly_result.anomaly_map is not None:
+                    try:
+                        amap = anomaly_result.anomaly_map
+                        if len(amap.shape) == 2:
+                            rb_heatmap_raw = (np.clip(amap, 0, 1) * 255).astype(np.uint8)
+                        else:
+                            rb_heatmap_raw = amap.copy() if amap.dtype == np.uint8 else amap
+                    except Exception:
+                        logger.debug("pipeline.heatmap_extraction_failed", exc_info=True)
+
+                rb_all_boxes: list[dict] = [
+                    {
+                        "bbox": [int(o.x1), int(o.y1), int(o.x2), int(o.y2)],
+                        "class": o.class_name,
+                        "confidence": round(o.confidence, 2),
+                    }
+                    for o in detection_result.objects
+                ]
+
+                snap_ts = float(alert.timestamp) if alert is not None else time.time()
+                snap_score = anomaly_result.anomaly_score
+                if simplex_score is not None:
+                    snap_simplex: float | None = float(simplex_score)
+                elif simplex_detected:
+                    raw_simplex = getattr(simplex_result, "max_score", None)
+                    snap_simplex = float(raw_simplex) if isinstance(raw_simplex, (int, float)) else 0.6
+                else:
+                    snap_simplex = None
+                snap_frame_num = frame_data.frame_number
+                quality = self._ring_buffer_jpeg_quality
+                rb = self._alert_ring_buffer
+
+                rb_active_tracks = list(active_tracks) if active_tracks else []
+                rb_candidate_records = list(candidate_records) if candidate_records else []
+
+                def _build_snapshot() -> FrameSnapshot:
+                    return FrameSnapshot(
+                        timestamp=snap_ts,
+                        frame_jpeg=compress_frame(frame, quality=quality),
+                        anomaly_score=snap_score,
+                        simplex_score=snap_simplex,
+                        cusum_evidence=rb_cusum,
+                        yolo_persons=rb_persons,
+                        frame_number=snap_frame_num,
+                        heatmap_raw=rb_heatmap_raw,
+                        yolo_boxes=rb_all_boxes,
+                        active_tracks=rb_active_tracks,
+                        identity=frame_data.identity,
+                        candidate_records=rb_candidate_records,
+                    )
+
+                if alert is not None:
+                    # Drain all in-flight pre-trigger frames BEFORE appending the
+                    # trigger frame and solidifying so pre-trigger frames are never
+                    # missing or reordered into post-capture.
+                    _drain_pending_encode()
+                    rb.append(_build_snapshot())
+                else:
+                    def _encode_and_append_ordered(prev_future: Future | None) -> None:
+                        # Encode JPEG concurrently, then wait on previous frame
+                        # before rb.append() to preserve strict chronological order.
+                        snap = _build_snapshot()
+                        if prev_future is not None:
+                            try:
+                                prev_future.result(timeout=5.0)
+                            except Exception:
+                                pass
+                        rb.append(snap)
+
+                    if encode_lock is not None:
+                        with encode_lock:
+                            prev = getattr(self, "_pending_ring_buffer_future", None)
+                            self._pending_ring_buffer_future = self._encode_executor.submit(
+                                _encode_and_append_ordered, prev,
+                            )
+                    else:
+                        prev = getattr(self, "_pending_ring_buffer_future", None)
+                        self._pending_ring_buffer_future = self._encode_executor.submit(
+                            _encode_and_append_ordered, prev,
+                        )
+            except Exception:
+                logger.debug(
+                    "pipeline.ring_buffer_append_failed",
+                    camera_id=frame_data.camera_id,
+                    exc_info=True,
+                )
+        elif alert is not None:
+            _drain_pending_encode()
 
         self._flush_expired_post_captures()
 
@@ -8439,6 +9123,11 @@ class DetectionPipeline:
         return self._last_detection_failed
 
     @property
+    def last_appearance_blocked_by_person_filter(self) -> bool:
+        """Whether the last appearance block was caused solely by YOLO unavailability."""
+        return self._last_appearance_blocked_by_person_filter
+
+    @property
     def segmenter_consecutive_failures(self) -> int:
         """Number of consecutive segmentation failures."""
         return self._segmenter_consecutive_failures
@@ -8487,6 +9176,7 @@ class DetectionPipeline:
         if old != mode:
             self._reset_candidate_model_evidence_state()
             self._alert_grader.reset()
+            self._glass_shadow_call("reset")
             self._incident_associations.clear()
         logger.info(
             "pipeline.mode_changed",
@@ -8510,6 +9200,7 @@ class DetectionPipeline:
             return
         ts = time.monotonic() if now is None else now
         self._fast_motion.reset()
+        self._detection_shadow.reset()
         self._fast_motion_suppress_until = max(
             self._fast_motion_suppress_until,
             ts + self._fast_motion_recovery_seconds,
@@ -8524,14 +9215,18 @@ class DetectionPipeline:
 
     def get_learning_progress(self) -> dict:
         """Return learning mode progress for dashboard display (DET-010)."""
-        if self._learning_start_time is None:
-            return {"active": False, "complete": self._auto_learning_complete}
-        elapsed = time.monotonic() - self._learning_start_time
+        with self._mode_lock:
+            start_time = self._learning_start_time
+            duration = self._learning_duration
+            complete = self._auto_learning_complete
+        if start_time is None:
+            return {"active": False, "complete": complete}
+        elapsed = time.monotonic() - start_time
         return {
             "active": True,
             "elapsed_seconds": round(elapsed, 1),
-            "total_seconds": round(self._learning_duration, 1),
-            "progress": min(1.0, elapsed / self._learning_duration) if self._learning_duration > 0 else 1.0,
+            "total_seconds": round(duration, 1),
+            "progress": min(1.0, elapsed / duration) if duration > 0 else 1.0,
             "complete": False,
         }
 
@@ -8571,9 +9266,37 @@ class DetectionPipeline:
                 # Refresh derived heartbeat caches from the (already-mutated)
                 # alert_config.temporal reference.
                 try:
-                    new_max_gap = self._alert_grader._config.temporal.max_gap_seconds
-                    self._heartbeat_seconds = new_max_gap
+                    temporal_cfg = self._alert_grader._config.temporal
+                    new_max_gap = float(temporal_cfg.max_gap_seconds)
+                    raw_heartbeat = (
+                        self.camera_config.mog2.heartbeat_frames
+                        / max(self.camera_config.fps_target, 1)
+                    )
+                    self._heartbeat_seconds = min(raw_heartbeat, new_max_gap * 0.8)
                     self._low_light_heartbeat_seconds = new_max_gap / 2
+                    self._incident_association_max_gap_seconds = new_max_gap
+                    if (
+                        self._simplex is not None
+                        and math.isfinite(new_max_gap)
+                        and new_max_gap > 0
+                    ):
+                        self._simplex._max_gap_seconds = new_max_gap
+                    tracker = getattr(self, "_physics_tracker", None)
+                    if tracker is not None:
+                        enabled = bool(
+                            getattr(temporal_cfg, "stationary_suppress_enabled", True)
+                        )
+                        after_s = float(
+                            getattr(temporal_cfg, "stationary_suppress_after_s", 10.0)
+                        )
+                        tracker_lock = getattr(tracker, "_lock", None)
+                        if tracker_lock is not None:
+                            with tracker_lock:
+                                tracker._stationary_suppress_enabled = enabled
+                                tracker._stationary_suppress_after_s = after_s
+                        else:
+                            tracker._stationary_suppress_enabled = enabled
+                            tracker._stationary_suppress_after_s = after_s
                     applied["temporal"] = True
                 except AttributeError:
                     applied["temporal"] = False
@@ -8792,23 +9515,39 @@ class DetectionPipeline:
             except BaseException:
                 self.abort_anomaly_model_release(prepared)
                 raise
+            self._exit_anomaly_degraded("model_release_committed")
             return True
 
     def _snapshot_model_release_scene_state(self) -> dict[str, object]:
         """Retain immutable reference/status values while processing is locked."""
-        return {
+        state: dict[str, object] = {
             name: value
             for name, value in vars(self).items()
             if name == "_scene_guard"
             or (name.startswith("_scene_guard_") and name != "_scene_guard_lock")
             or name == "_scene_sensitive_rois"
         }
+        metadata = getattr(self, "_managed_scene_reference_metadata", None)
+        state["_managed_scene_reference_metadata"] = (
+            dict(metadata) if isinstance(metadata, dict) else {}
+        )
+        evidence = getattr(self, "_managed_scene_evidence", None)
+        state["_managed_scene_evidence"] = (
+            dict(evidence) if isinstance(evidence, dict) else None
+        )
+        return state
 
     def _restore_model_release_scene_state(self, state: dict[str, object]) -> None:
         # Reference setters assign new arrays/lists instead of mutating the
         # retained values. Never copy synchronization primitives or cv2 handles.
         for name, value in state.items():
-            setattr(self, name, value)
+            if name in ("_managed_scene_reference_metadata", "_managed_scene_evidence") and isinstance(value, dict):
+                setattr(self, name, dict(value))
+            else:
+                setattr(self, name, value)
+        if shadow := getattr(self, "_detection_shadow", None):
+            shadow.bind(self._scene_guard_reference_frame, self._scene_guard_reference_sha256)
+            shadow.reset()
 
     def abort_anomaly_model_release(
         self,
@@ -8848,6 +9587,7 @@ class DetectionPipeline:
                 self._scene_guard_last_usable = False
                 self._scene_guard_policy_recovery_required = True
                 self._scene_guard_policy_recovery_count = 0
+                self._managed_scene_evidence = None
                 try:
                     if self._scene_guard is not None:
                         self._scene_guard.require_reconfirmation()
@@ -8960,6 +9700,7 @@ class DetectionPipeline:
                 # binding, but a hot-loaded artifact must still re-run scene
                 # profile authority checks before the processing lock opens.
                 self._revalidate_scene_guard_reference()
+            self._exit_anomaly_degraded("model_reloaded")
             return True
 
     def reload_module(self, key: str, enabled: bool) -> bool:
@@ -9210,6 +9951,7 @@ class DetectionPipeline:
                 tuple(int(value) for value in roi)
                 for roi in self.camera_config.static_confirmation.sensitive_rois
             ]
+        self._detection_shadow.bind(None, None)
         self._reset_scene_sensitive_state()
         logger.error(
             "pipeline.scene_profile_rejected",
@@ -9298,6 +10040,10 @@ class DetectionPipeline:
         errors = []
         with self._scene_processing_lock:
             self._auxiliary_shutdown = True
+            self._glass_alert_shadow = None
+            if shadow := getattr(self, "_detection_shadow", None):
+                shadow.reset()
+                shadow.bind(None, None)
             for name in ("classifier", "segmenter"):
                 if not self._stop_auxiliary_module(name):
                     errors.append(self._auxiliary_errors[name])
@@ -9305,6 +10051,17 @@ class DetectionPipeline:
             self._camera.stop()
         except Exception as exc:
             errors.append(f"camera stop failed: {exc}")
+        encode_lock = getattr(self, "_ring_buffer_encode_lock", None)
+        pending_rb: Future | None = None
+        if encode_lock is not None:
+            with encode_lock:
+                pending_rb = getattr(self, "_pending_ring_buffer_future", None)
+                self._pending_ring_buffer_future = None
+        if pending_rb is not None:
+            try:
+                pending_rb.result(timeout=5.0)
+            except Exception:
+                pass
         if not hasattr(self, "_shadow_runner_lock"):
             self._shadow_runner_lock = threading.RLock()
         with self._shadow_runner_lock:
@@ -9337,6 +10094,7 @@ class DetectionPipeline:
         decay_detection_types: set[str] | None = None,
     ) -> None:
         """Decay active incidents for channels observed on a normal frame."""
+        self._glass_shadow_call("defer_decay", camera_id, decay_detection_types)
         if not isinstance(self._alert_grader, AlertGrader):
             return
         include_zones = self._zone_mask.get_include_zones()
@@ -9361,6 +10119,8 @@ class DetectionPipeline:
         appearance_result: AnomalyResult | None = None,
         incident_support_maps: dict[str, np.ndarray] | None = None,
         decay_detection_types: set[str] | None = None,
+        recovered_projectiles: list[dict] | None = None,
+        mirror_to_shadow: bool = True,
     ) -> Alert | None:
         """Evaluate appearance and localized incident scores by include zone.
 
@@ -9458,6 +10218,7 @@ class DetectionPipeline:
         best_grade = None
         best_rank = -1
         emitted_alerts: list[Alert] = []
+        frame_grades = []
         for zone, zone_id, priority in scopes:
             zone_polygon = getattr(zone, "polygon", None)
             if zone is not None and zone_polygon:
@@ -9487,10 +10248,14 @@ class DetectionPipeline:
                 ]
             ] = []
 
-            if raw_detection_type == DetectionType.PROJECTILE.value:
+            projectile_only = raw_detection_type == DetectionType.PROJECTILE.value
+            if projectile_only or recovered_projectiles:
+                candidates = zone_objects if projectile_only else self._detected_objects_for_zone(
+                    recovered_projectiles, zone_mask=zone_mask if zone_polygon else None,
+                )
                 projectile_objects = [
                     item
-                    for item in zone_objects
+                    for item in candidates
                     if str(item.get("class_name") or "").lower()
                     == "fast_projectile"
                 ]
@@ -9526,7 +10291,7 @@ class DetectionPipeline:
                         False,
                         incident_key,
                     ))
-            else:
+            if not projectile_only:
                 appearance_zone_score = 0.0
                 if appearance.is_anomalous:
                     if appearance.anomaly_map is not None and zone_polygon:
@@ -9747,8 +10512,22 @@ class DetectionPipeline:
                     include_classification=include_classification,
                 )
                 alert = grade.alert
+                if recorder := getattr(self, "_event_evidence", None):
+                    try:
+                        recorder.grade(
+                            zone_id, channel_type, incident_key, channel_score,
+                            channel_objects, grade,
+                        )
+                    except Exception:
+                        # A broken comparison invalidates its evidence only.
+                        # It must never consume a real graded notification.
+                        recorder.failed = True
+                        logger.exception(
+                            "pipeline.event_grade_record_failed", frame=frame_data.frame_number,
+                        )
                 if alert is not None:
                     emitted_alerts.append(alert)
+                    frame_grades.append(grade)
                     rank = _severity_rank(alert.severity)
                     if best_alert is None or rank > best_rank or (
                         rank == best_rank
@@ -9768,8 +10547,30 @@ class DetectionPipeline:
                     decay_detection_types=decay_detection_types,
                 )
 
+        if getattr(self, "_primary_incidents", None) is not None:
+            grouped = self._group_primary_projectiles(frame_data, emitted_alerts)
+            grouped = self._review_primary_glints(frame_data, frame, grouped)
+            if len(grouped) != len(emitted_alerts):
+                emitted_alerts = grouped
+                best_alert = max(
+                    grouped,
+                    key=lambda a: (_severity_rank(a.severity), a.anomaly_score),
+                    default=None,
+                )
+                best_grade = next(
+                    (g for g in frame_grades if g.alert is best_alert), None
+                ) if best_alert is not None else None
         self._last_grade_result = best_grade
         self._last_zone_alerts = emitted_alerts
+        if mirror_to_shadow and getattr(self, "_glass_alert_shadow", None) is not None:
+            self._glass_shadow_call(
+                "grade", frame_data, anomaly_result, frame,
+                detection_type=detection_type, detected_objects=detected_objects,
+                classification_label=classification_label,
+                classification_confidence=classification_confidence,
+                appearance_result=appearance_result, incident_support_maps=incident_support_maps,
+                decay_detection_types=decay_detection_types,
+            )
         if best_alert is not None:
             best_alert._secondary_zone_alerts = [
                 candidate
@@ -9793,6 +10594,7 @@ class DetectionPipeline:
             "confidence": round(confidence, 3),
             "track_id": obj.track_id,
             "bbox": [obj.x1, obj.y1, obj.x2, obj.y2],
+            "corroborator_source": "yolo",
             "object_safety_alert_eligible": eligible,
             # Keep scoring exact: the rounded display confidence can cross a
             # configured threshold in either direction.
@@ -9813,6 +10615,7 @@ class DetectionPipeline:
             and math.isfinite(score)
             and score > 0.0
         )
+        payload["corroborator_source"] = "synthetic"
         payload["independent_visual_alert_eligible"] = eligible
         payload["independent_visual_score"] = score if eligible else None
         return payload
@@ -9832,16 +10635,19 @@ class DetectionPipeline:
             and math.isfinite(finite_score)
             and finite_score > 0.0
         )
+        observed_sec = getattr(region, "observed_seconds", None)
+        if isinstance(observed_sec, (int, float)) and observed_sec > 0.0:
+            persistence_seconds = float(observed_sec)
+        else:
+            persistence_seconds = max(0.0, float(region.last_seen) - float(region.first_seen))
         return {
             "class_name": "simplex_static",
             "confidence": round(finite_score, 3) if eligible else 0.0,
             "track_id": f"simplex-{payload_track_id}",
             "bbox": [x, y, x + width, y + height],
             "area_px": int(region.area_px),
-            "persistence_seconds": round(
-                max(0.0, float(region.last_seen) - float(region.first_seen)),
-                3,
-            ),
+            "persistence_seconds": round(persistence_seconds, 3),
+            "corroborator_source": "synthetic",
             "independent_visual_alert_eligible": eligible,
             "independent_visual_score": finite_score if eligible else None,
         }
@@ -10399,23 +11205,24 @@ class DetectionPipeline:
         mask_h, mask_w = shape
         source_h, source_w = source_shape
         cache_key = (zone_id, mask_h, mask_w, source_h, source_w)
-        zone_mask = self._zone_mask_cache.get(cache_key)
-        if zone_mask is not None:
-            self._zone_mask_cache.move_to_end(cache_key)
-            return zone_mask
+        with self._config_lock:
+            zone_mask = self._zone_mask_cache.get(cache_key)
+            if zone_mask is not None:
+                self._zone_mask_cache.move_to_end(cache_key)
+                return zone_mask
 
-        scale_x = mask_w / max(source_w, 1)
-        scale_y = mask_h / max(source_h, 1)
-        scaled_pts = np.array(
-            [(int(x * scale_x), int(y * scale_y)) for x, y in polygon],
-            dtype=np.int32,
-        )
-        zone_mask = np.zeros((mask_h, mask_w), dtype=np.uint8)
-        cv2.fillPoly(zone_mask, [scaled_pts], 255)
-        if len(self._zone_mask_cache) >= self._zone_mask_cache_limit:
-            self._zone_mask_cache.popitem(last=False)
-        self._zone_mask_cache[cache_key] = zone_mask
-        return zone_mask
+            scale_x = mask_w / max(source_w, 1)
+            scale_y = mask_h / max(source_h, 1)
+            scaled_pts = np.array(
+                [(int(x * scale_x), int(y * scale_y)) for x, y in polygon],
+                dtype=np.int32,
+            )
+            zone_mask = np.zeros((mask_h, mask_w), dtype=np.uint8)
+            cv2.fillPoly(zone_mask, [scaled_pts], 255)
+            if len(self._zone_mask_cache) >= self._zone_mask_cache_limit:
+                self._zone_mask_cache.popitem(last=False)
+            self._zone_mask_cache[cache_key] = zone_mask
+            return zone_mask
 
     def _compute_zone_score(
         self,
@@ -10440,7 +11247,10 @@ class DetectionPipeline:
         zone_values = anomaly_map[zone_mask > 0]
         if zone_values.size == 0:
             return 0.0
-        return float(zone_values.max())
+        finite_values = zone_values[np.isfinite(zone_values)]
+        if finite_values.size == 0:
+            return 0.0
+        return float(finite_values.max())
 
     def _mask_anomaly_map_to_zone(
         self,
@@ -10677,7 +11487,10 @@ class DetectionPipeline:
 
         if status.is_drifted:
             now = time.monotonic()
-            if (now - self._drift_last_alert_time) >= self._drift_cooldown_seconds:
+            if (
+                self._drift_last_alert_time is None
+                or (now - self._drift_last_alert_time) >= self._drift_cooldown_seconds
+            ):
                 self._drift_last_alert_time = now
                 logger.warning(
                     "drift.detected",

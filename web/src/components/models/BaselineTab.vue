@@ -84,8 +84,12 @@ defineExpose({
 })
 
 onMounted(() => {
-  store.loadBaselines()
-  store.loadCameraGroups()
+  void store.loadBaselines().catch((e) => {
+    message.error(extractErrorMessage(e, '加载基线列表失败'))
+  })
+  void store.loadCameraGroups().catch((e) => {
+    message.error(extractErrorMessage(e, '加载摄像头分组失败'))
+  })
 })
 </script>
 

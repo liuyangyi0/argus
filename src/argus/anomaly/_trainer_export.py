@@ -129,6 +129,65 @@ def assert_openvino_static(export_path: Path) -> None:
             )
 
 
+def compress_openvino_fp16(export_path: Path) -> bool:
+    """Atomically compress exported OpenVINO IR weights to FP16.
+
+    Writes to sibling temporary files before replacing ``model.xml``/``model.bin``
+    so a save error never corrupts the FP32 IR on disk. Returns True only if
+    FP16 compression actually succeeded.
+    """
+    try:
+        import openvino as ov
+    except ImportError:
+        logger.warning("training.fp16_skipped", reason="openvino not installed")
+        return False
+
+    xml_files = sorted(export_path.rglob("*.xml"))
+    if not xml_files:
+        return False
+
+    model_xml = xml_files[0]
+    model_bin = model_xml.with_suffix(".bin")
+    tmp_xml = model_xml.with_name(model_xml.stem + ".fp16_tmp.xml")
+    tmp_bin = tmp_xml.with_suffix(".bin")
+    backup_xml = model_xml.with_name(model_xml.stem + ".fp16_bak.xml")
+    backup_bin = backup_xml.with_suffix(".bin")
+
+    try:
+        ov_model = ov.Core().read_model(str(model_xml))
+        ov.save_model(ov_model, str(tmp_xml), compress_to_fp16=True)
+        if not tmp_xml.is_file() or tmp_xml.stat().st_size == 0:
+            raise RuntimeError("FP16 save produced empty XML")
+        if model_bin.exists() and (not tmp_bin.is_file() or tmp_bin.stat().st_size == 0):
+            raise RuntimeError("FP16 save produced empty BIN")
+
+        shutil.copy2(str(model_xml), str(backup_xml))
+        if model_bin.exists():
+            shutil.copy2(str(model_bin), str(backup_bin))
+        try:
+            tmp_xml.replace(model_xml)
+            if tmp_bin.exists():
+                tmp_bin.replace(model_bin)
+        except Exception:
+            if backup_xml.exists():
+                shutil.copy2(str(backup_xml), str(model_xml))
+            if backup_bin.exists():
+                shutil.copy2(str(backup_bin), str(model_bin))
+            raise
+        logger.info("training.fp16_compressed", model=str(model_xml))
+        return True
+    except Exception as e:
+        logger.warning("training.fp16_compress_failed", model=str(model_xml), error=str(e))
+        return False
+    finally:
+        for leftover in (tmp_xml, tmp_bin, backup_xml, backup_bin):
+            try:
+                if leftover.exists():
+                    leftover.unlink()
+            except OSError:
+                pass
+
+
 def quantize_int8(
     export_path: Path,
     val_dir: Path | None = None,
@@ -193,11 +252,21 @@ def quantize_int8(
             preset=nncf.QuantizationPreset.MIXED,
         )
 
-        # Backup FP model before overwriting with INT8 version
+        # Save quantized IR to sibling temp files first, then backup FP and
+        # atomically swap so a mid-write save failure can never corrupt the FP IR.
         model_bin = model_xml.with_suffix(".bin")
         fp_backup_xml = model_xml.with_name(model_xml.stem + "_fp32.xml")
         fp_backup_bin = model_xml.with_name(model_xml.stem + "_fp32.bin")
+        tmp_xml = model_xml.with_name(model_xml.stem + ".int8_tmp.xml")
+        tmp_bin = tmp_xml.with_suffix(".bin")
+
         try:
+            ov.save_model(quantized_model, str(tmp_xml))
+            if not tmp_xml.is_file() or tmp_xml.stat().st_size == 0:
+                raise RuntimeError("INT8 save produced empty XML")
+            if model_bin.exists() and (not tmp_bin.is_file() or tmp_bin.stat().st_size == 0):
+                raise RuntimeError("INT8 save produced empty BIN")
+
             shutil.copy2(str(model_xml), str(fp_backup_xml))
             if model_bin.exists():
                 shutil.copy2(str(model_bin), str(fp_backup_bin))
@@ -206,10 +275,25 @@ def quantize_int8(
                 xml=str(fp_backup_xml),
                 bin=str(fp_backup_bin),
             )
-        except OSError as backup_err:
-            logger.warning("training.int8_backup_failed", error=str(backup_err))
 
-        ov.save_model(quantized_model, str(model_xml))
+            try:
+                tmp_xml.replace(model_xml)
+                if tmp_bin.exists():
+                    tmp_bin.replace(model_bin)
+            except Exception:
+                # Restore original FP IR if partial replacement occurred
+                if fp_backup_xml.exists():
+                    shutil.copy2(str(fp_backup_xml), str(model_xml))
+                if fp_backup_bin.exists():
+                    shutil.copy2(str(fp_backup_bin), str(model_bin))
+                raise
+        finally:
+            for leftover in (tmp_xml, tmp_bin):
+                try:
+                    if leftover.exists():
+                        leftover.unlink()
+                except OSError:
+                    pass
 
         logger.info(
             "training.int8_complete",
@@ -299,23 +383,32 @@ def export_model(
     if actual_format == "openvino":
         assert_openvino_static(Path(export_path))
 
-    actual_quantization = quantization
+    actual_quantization = "fp32"
     if quantization == "int8" and actual_format == "openvino":
         int8_ok = quantize_int8(
             export_path=Path(export_path),
             val_dir=val_dir,
             calibration_images=calibration_images,
         )
-        if not int8_ok:
+        if int8_ok:
+            actual_quantization = "int8"
+        else:
             actual_quantization = "fp32"
             logger.warning(
                 "training.quantization_downgraded",
                 requested="int8",
                 actual="fp32",
             )
-    elif actual_format != "openvino":
-        # No quantization transform was applied to Torch/ONNX exports.
-        actual_quantization = "fp32"
+    elif quantization == "fp16" and actual_format == "openvino":
+        if compress_openvino_fp16(Path(export_path)):
+            actual_quantization = "fp16"
+        else:
+            actual_quantization = "fp32"
+            logger.warning(
+                "training.quantization_downgraded",
+                requested="fp16",
+                actual="fp32",
+            )
 
     return {
         "actual_format": actual_format,

@@ -2,16 +2,25 @@
 
 from __future__ import annotations
 
+import asyncio
 import csv
 import io
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
+from xml.sax.saxutils import escape as _xml_escape
 
 import structlog
 from fastapi import APIRouter, Query, Request
 from fastapi.responses import StreamingResponse
 
-from argus.dashboard.api_response import api_error, api_success, api_unavailable
+from argus.dashboard._security import redact_url_credentials, sanitize_csv_cell
+from argus.dashboard.api_response import (
+    api_error,
+    api_forbidden,
+    api_success,
+    api_unavailable,
+)
+from argus.dashboard.auth import require_permission, require_role
 
 logger = structlog.get_logger()
 
@@ -28,22 +37,24 @@ async def reports_json(
     if not db:
         return api_unavailable("数据库不可用")
 
-    all_alerts = db.get_alerts(limit=50000)
-    scoped_alerts = _filter_alerts_by_days(all_alerts, days)
-    total = len(scoped_alerts)
-    fp_count = sum(1 for a in scoped_alerts if a.false_positive)
-    ack_count = sum(1 for a in scoped_alerts if a.acknowledged)
-    evidence = _compute_evidence_stats(scoped_alerts, db)
+    def _compute() -> dict:
+        all_alerts = db.get_alerts(limit=50000)
+        scoped_alerts = _filter_alerts_by_days(all_alerts, days)
+        total = len(scoped_alerts)
+        fp_count = sum(1 for a in scoped_alerts if a.false_positive)
+        ack_count = sum(1 for a in scoped_alerts if a.acknowledged)
+        evidence = _compute_evidence_stats(scoped_alerts, db)
+        return {
+            "total_alerts": total,
+            "by_severity": _compute_severity_counts(scoped_alerts),
+            "false_positive_count": fp_count,
+            "false_positive_rate": _rate(fp_count, total),
+            "acknowledged_count": ack_count,
+            "acknowledged_rate": _rate(ack_count, total),
+            "evidence": evidence,
+        }
 
-    return api_success({
-        "total_alerts": total,
-        "by_severity": _compute_severity_counts(scoped_alerts),
-        "false_positive_count": fp_count,
-        "false_positive_rate": _rate(fp_count, total),
-        "acknowledged_count": ack_count,
-        "acknowledged_rate": _rate(ack_count, total),
-        "evidence": evidence,
-    })
+    return api_success(await asyncio.to_thread(_compute))
 
 
 # ── Shared query helpers ──────────
@@ -174,7 +185,8 @@ async def daily_trend_json(request: Request, days: int = Query(30, ge=7, le=90))
     db = request.app.state.db
     if not db:
         return api_unavailable("数据库不可用")
-    return api_success(_compute_daily_trend(db.get_alerts(limit=50000), days))
+    payload = await asyncio.to_thread(lambda: _compute_daily_trend(db.get_alerts(limit=50000), days))
+    return api_success(payload)
 
 
 @router.get("/severity-dist/json")
@@ -186,8 +198,10 @@ async def severity_dist_json(
     db = request.app.state.db
     if not db:
         return api_unavailable("数据库不可用")
-    alerts = _filter_alerts_by_days(db.get_alerts(limit=50000), days)
-    return api_success(_compute_severity_counts(alerts))
+    payload = await asyncio.to_thread(
+        lambda: _compute_severity_counts(_filter_alerts_by_days(db.get_alerts(limit=50000), days))
+    )
+    return api_success(payload)
 
 
 @router.get("/camera-dist/json")
@@ -199,8 +213,10 @@ async def camera_dist_json(
     db = request.app.state.db
     if not db:
         return api_unavailable("数据库不可用")
-    alerts = _filter_alerts_by_days(db.get_alerts(limit=50000), days)
-    return api_success({"cameras": _compute_camera_dist(alerts)})
+    cameras = await asyncio.to_thread(
+        lambda: _compute_camera_dist(_filter_alerts_by_days(db.get_alerts(limit=50000), days))
+    )
+    return api_success({"cameras": cameras})
 
 
 @router.get("/fp-trend/json")
@@ -209,7 +225,8 @@ async def fp_trend_json(request: Request, days: int = Query(30, ge=7, le=90)):
     db = request.app.state.db
     if not db:
         return api_unavailable("数据库不可用")
-    return api_success(_compute_fp_trend(db.get_alerts(limit=50000), days))
+    payload = await asyncio.to_thread(lambda: _compute_fp_trend(db.get_alerts(limit=50000), days))
+    return api_success(payload)
 
 
 # ── Compliance report generation ──────────
@@ -221,6 +238,9 @@ def _generate_compliance_data(
     health_monitor,
     camera_manager,
     days: int,
+    *,
+    node_id: str | None = None,
+    include_audit: bool = False,
 ) -> dict:
     """Collect all data needed for a compliance report."""
     from argus.storage.model_registry import ModelRegistry
@@ -230,7 +250,7 @@ def _generate_compliance_data(
     # SQLite timestamps are stored without tzinfo
     since_naive = since.replace(tzinfo=None)
 
-    node_id = "argus-node-01"
+    resolved_node_id = str(node_id).strip() if node_id else "argus-node-01"
 
     # ── System summary ──
     camera_count = 0
@@ -293,9 +313,9 @@ def _generate_compliance_data(
         except Exception:
             logger.debug("compliance.model_status_failed", exc_info=True)
 
-    # ── Audit trail summary ──
+    # ── Audit trail summary (admin-only) ──
     audit_summary: dict | None = None
-    if audit_logger:
+    if include_audit and audit_logger:
         try:
             total_actions = audit_logger.count_logs()
             # Get recent logs to compute by-type and by-user
@@ -324,13 +344,13 @@ def _generate_compliance_data(
                 "frames_captured": cam.frames_captured,
                 "avg_latency_ms": round(cam.avg_latency_ms, 1),
                 "reconnect_count": cam.reconnect_count,
-                "error": cam.error or "",
+                "error": redact_url_credentials(cam.error or ""),
             })
 
     return {
         "header": {
             "title": "Argus 异物检测系统 — 合规报告",
-            "node_id": node_id,
+            "node_id": resolved_node_id,
             "generated_at": now.strftime("%Y-%m-%d %H:%M:%S UTC"),
             "period_days": days,
             "period_start": since.strftime("%Y-%m-%d"),
@@ -359,7 +379,15 @@ def _generate_compliance_data(
 def _render_csv(data: dict) -> str:
     """Render compliance data as a multi-section CSV string."""
     buf = io.StringIO()
-    w = csv.writer(buf)
+    raw_writer = csv.writer(buf)
+
+    def _writerow(row: list) -> None:
+        raw_writer.writerow([sanitize_csv_cell(cell) for cell in row])
+
+    class _SafeWriter:
+        writerow = staticmethod(_writerow)
+
+    w = _SafeWriter()
 
     h = data["header"]
     w.writerow([h["title"]])
@@ -507,7 +535,7 @@ def _render_pdf(data: dict) -> bytes:
 
     def _add_heading(text: str):
         elements.append(Spacer(1, 6 * mm))
-        elements.append(Paragraph(text, heading_style))
+        elements.append(Paragraph(_xml_escape(str(text)), heading_style))
         elements.append(Spacer(1, 2 * mm))
 
     def _add_table(headers: list[str], rows: list[list], col_widths=None):
@@ -526,10 +554,12 @@ def _render_pdf(data: dict) -> bytes:
 
     # Header
     h = data["header"]
-    elements.append(Paragraph(h["title"], title_style))
+    elements.append(Paragraph(_xml_escape(str(h["title"])), title_style))
     elements.append(Paragraph(
-        f'节点: {h["node_id"]} | 生成: {h["generated_at"]} | '
-        f'周期: {h["period_start"]} ~ {h["period_end"]} ({h["period_days"]}天)',
+        _xml_escape(
+            f'节点: {h["node_id"]} | 生成: {h["generated_at"]} | '
+            f'周期: {h["period_start"]} ~ {h["period_end"]} ({h["period_days"]}天)'
+        ),
         body_style,
     ))
 
@@ -590,7 +620,7 @@ def _render_pdf(data: dict) -> bytes:
     if data["audit_summary"]:
         au = data["audit_summary"]
         _add_heading("审计摘要")
-        elements.append(Paragraph(f'操作总数: {au["total_actions"]}', body_style))
+        elements.append(Paragraph(_xml_escape(f'操作总数: {au["total_actions"]}'), body_style))
         if au["by_type"]:
             _add_table(
                 ["操作类型", "次数"],
@@ -628,6 +658,9 @@ async def compliance_report(
     format: str = Query("csv"),
 ):
     """Generate a downloadable compliance report (CSV or PDF)."""
+    if not require_permission(request, "read_alerts"):
+        return api_forbidden("权限不足")
+
     if format not in {"csv", "pdf"}:
         return api_error(
             40000,
@@ -642,14 +675,26 @@ async def compliance_report(
     audit_logger = getattr(request.app.state, "audit_logger", None)
     health_monitor = getattr(request.app.state, "health_monitor", None)
     camera_manager = getattr(request.app.state, "camera_manager", None)
+    config = getattr(request.app.state, "config", None)
+    node_id = getattr(config, "node_id", None) if config is not None else None
+    include_audit = require_role(request, "admin")
 
-    data = _generate_compliance_data(db, audit_logger, health_monitor, camera_manager, days)
+    data = await asyncio.to_thread(
+        _generate_compliance_data,
+        db,
+        audit_logger,
+        health_monitor,
+        camera_manager,
+        days,
+        node_id=node_id,
+        include_audit=include_audit,
+    )
 
     now_str = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
 
     if format == "pdf":
         try:
-            pdf_bytes = _render_pdf(data)
+            pdf_bytes = await asyncio.to_thread(_render_pdf, data)
         except ImportError:
             return api_error(
                 40000,
@@ -665,7 +710,7 @@ async def compliance_report(
         )
 
     # Default: CSV
-    csv_text = _render_csv(data)
+    csv_text = await asyncio.to_thread(_render_csv, data)
     # Use UTF-8 BOM so Excel opens Chinese correctly
     csv_bytes = b"\xef\xbb\xbf" + csv_text.encode("utf-8")
     return StreamingResponse(

@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import json
 import re
 from enum import Enum
 from pathlib import Path
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from argus.prefilter.glass_regions import GlassRegions
 
 
 def _default_foe_vocab() -> list[str]:
@@ -39,7 +42,8 @@ class ZoneConfig(BaseModel):
     zone_id: str
     name: str
     polygon: list[tuple[int, int]] = Field(
-        description="ROI polygon vertices in pixel coordinates"
+        min_length=3,
+        description="ROI polygon vertices in pixel coordinates",
     )
     zone_type: Literal["include", "exclude"] = "include"
     priority: ZonePriority = ZonePriority.STANDARD
@@ -49,6 +53,25 @@ class ZoneConfig(BaseModel):
         description="F4: Drop uncorroborated alerts entirely for this zone instead of "
         "severity downgrade. Strict mode for zones that must have cross-camera confirmation.",
     )
+
+    @field_validator("zone_id")
+    @classmethod
+    def validate_zone_id(cls, v: str) -> str:
+        from pathlib import PureWindowsPath
+        import unicodedata
+
+        if not isinstance(v, str) or not (0 < len(v) <= 128):
+            raise ValueError("zone_id must be a non-empty string up to 128 characters")
+        if v in {".", ".."} or ".." in v or v.rstrip(" .") != v:
+            raise ValueError(f"zone_id contains invalid path segment characters: {v!r}")
+        if any(
+            ch in '/\\:*?[]<>"|\x00' or unicodedata.category(ch) in {"Cc", "Cf", "Cs"}
+            for ch in v
+        ):
+            raise ValueError(f"zone_id contains forbidden characters: {v!r}")
+        if PureWindowsPath(v).is_reserved():
+            raise ValueError(f"zone_id uses a reserved device name: {v!r}")
+        return v
 
 
 class MOG2Config(BaseModel):
@@ -243,6 +266,10 @@ class USBCaptureConfig(BaseModel):
 
 class FastMotionConfig(BaseModel):
     """Lightweight detector for tiny, fast fly-through objects."""
+
+    recover_trajectories: bool = Field(
+        default=False, description="Grade causal three-point projectile candidates in the primary lane.",
+    )
 
     enabled: bool = Field(
         default=False,
@@ -1092,6 +1119,24 @@ class StaticCandidateConfirmationConfig(BaseModel):
         return self
 
 
+class ReflectionReferenceConfig(BaseModel):
+    """Bind a second empty view to one decoded SceneGuard reference."""
+
+    model_config = ConfigDict(extra="forbid")
+    scene_sha256: str = Field(pattern=r"^[0-9a-f]{64}$", strict=True)
+    image_sha256: str = Field(pattern=r"^[0-9a-f]{64}$", strict=True)
+
+
+class DetectionShadowConfig(BaseModel):
+    """Diagnostics only. Neither observer can enforce a decision."""
+
+    model_config = ConfigDict(extra="forbid")
+    trajectory: bool = False
+    reflection: bool = False
+    reflection_reference: ReflectionReferenceConfig | None = None
+    reflection_max_pixels: int = Field(default=65536, ge=1, le=2073600)
+
+
 class CameraConfig(BaseModel):
     """Configuration for a single camera."""
 
@@ -1100,6 +1145,25 @@ class CameraConfig(BaseModel):
     camera_id: str
     name: str
     region_id: int | None = Field(default=None, description="Linked business region id")
+    auto_glass_regions: bool = Field(
+        default=True, description="Propose framed glass overlays on the camera preview"
+    )
+    glass_regions: GlassRegions | None = Field(
+        default=None, description="Reviewed normalized glass polygons for this camera view"
+    )
+
+    @field_validator("glass_regions", mode="before")
+    @classmethod
+    def _reviewed_panes(cls, value):
+        if isinstance(value, dict):
+            return GlassRegions.model_validate_json(json.dumps(value))
+        return value
+
+    @model_validator(mode="after")
+    def _same_glass_camera(self):
+        if self.glass_regions is not None and self.glass_regions.camera_id != self.camera_id:
+            raise ValueError("glass regions belong to another camera")
+        return self
 
     @model_validator(mode="before")
     @classmethod
@@ -1157,6 +1221,7 @@ class CameraConfig(BaseModel):
         default_factory=StaticCandidateConfirmationConfig,
         description="Second-stage confirmation for persistent scene-change candidates",
     )
+    detection_shadow: DetectionShadowConfig = Field(default_factory=DetectionShadowConfig)
     water_leak: WaterLeakConfig = Field(
         default_factory=WaterLeakConfig,
         description="Visible drip/leak/pooling detection for RGB cameras",

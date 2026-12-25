@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -287,6 +288,34 @@ def test_failed_calibration_never_registers_partial_candidate(mocked_trainer, mo
     registry.register.assert_not_called()
 
 
+@pytest.mark.parametrize("scores", [[1.0] * 60, [0.1] * 40 + [0.9999998] * 20])
+def test_training_rejects_unusable_runtime_score_table(mocked_trainer, monkeypatch, scores):
+    trainer, registry = mocked_trainer
+    monkeypatch.setattr(trainer, "_validate_on_val_set", lambda *a, **k: {"scores": scores})
+    result = trainer.train(
+        "cam", "zone", export_format="torch", quantization="fp32", require_calibration=True,
+        anomaly_config=SimpleNamespace(threshold=0.7, inference_backend="torch-cuda"),
+    )
+    assert result.status == TrainingStatus.FAILED
+    assert result.calibration_status == "failed"
+    assert "calibration" in result.error and "未注册模型" in result.error
+    registry.register.assert_not_called()
+
+
+def test_training_does_not_use_uncalibrated_recommendation_as_image_cutoff(mocked_trainer, monkeypatch):
+    trainer, registry = mocked_trainer
+    monkeypatch.setattr(trainer, "_validate_on_val_set", lambda *a, **k: {
+        "scores": [0.1] * 42 + [1.0] * 18,
+    })
+    monkeypatch.setattr(trainer, "_recommend_threshold", lambda *_a: 0.95)
+    result = trainer.train(
+        "cam", "zone", export_format="torch", quantization="fp32", require_calibration=True,
+        anomaly_config=SimpleNamespace(threshold=0.7, inference_backend="torch-cuda"),
+    )
+    assert result.status == TrainingStatus.COMPLETE and result.calibration_status == "ok"
+    registry.register.assert_called_once()
+
+
 def test_failed_registry_write_does_not_report_training_complete(mocked_trainer):
     trainer, registry = mocked_trainer
     registry.register.side_effect = RuntimeError("database unavailable")
@@ -295,6 +324,39 @@ def test_failed_registry_write_does_not_report_training_complete(mocked_trainer)
 
     assert result.status == TrainingStatus.FAILED
     assert "database unavailable" in result.error
+
+
+@pytest.mark.parametrize("operation", ["reexport", "recalibrate"])
+def test_derived_calibration_must_reach_camera_threshold(mocked_trainer, monkeypatch, operation):
+    trainer, registry = mocked_trainer
+    source = trainer.train("cam", "zone", export_format="torch", quantization="fp32")
+    source_path = Path(source.model_path)
+    baseline = trainer._baseline_manager.get_baseline_dir()
+    scores = [0.1] * 30 + [1.0] * 20
+    for index in range(len(scores)):
+        (baseline / f"frame_{index}.png").touch()
+    detector = MagicMock(_minmax_broken=False)
+    detector.load.return_value = True
+    monkeypatch.setattr("argus.anomaly.detector.AnomalibDetector", lambda **_kw: detector)
+    if operation == "reexport":
+        def export(**kwargs):
+            artifact = Path(kwargs["export_root"]) / "model.pt"
+            artifact.write_bytes(b"runtime model")
+            return artifact
+
+        engine = SimpleNamespace(export=export)
+        monkeypatch.setitem(sys.modules, "anomalib.engine", SimpleNamespace(Engine=lambda **kw: engine))
+        monkeypatch.setattr(trainer, "_instantiate_model", lambda *_a: object())
+        monkeypatch.setattr(trainer, "_validate_on_val_set", lambda *a, **kw: {"scores": scores})
+        result = trainer.reexport_model(source_path, export_format="torch", image_threshold=0.7)
+    else:
+        monkeypatch.setattr("argus.anomaly.trainer.cv2.imread", lambda *_a: np.zeros((4, 4, 3)))
+        detector.predict.side_effect = [SimpleNamespace(anomaly_score=s) for s in scores]
+        result = trainer.recalibrate_model(source_path, baseline, "cam", "zone", image_threshold=0.7)
+
+    assert result["status"] == "error"
+    assert "maximum image score 0.6 cannot reach threshold 0.7" in result["error"]
+    assert registry.register.call_count == 1  # Only the original version.
 
 
 def test_reexport_from_exact_artifact_creates_a_new_candidate(mocked_trainer, monkeypatch):

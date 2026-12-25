@@ -23,6 +23,27 @@ from argus.storage.models import InferenceRecord
 logger = structlog.get_logger()
 
 
+def _clone_inference_record(record: InferenceRecord) -> InferenceRecord:
+    """Build a fresh transient ORM instance so retries never reuse detached state."""
+    if not isinstance(record, InferenceRecord):
+        return record
+    kwargs = {
+        "camera_id": record.camera_id,
+        "zone_id": record.zone_id,
+        "frame_number": record.frame_number,
+        "timestamp": record.timestamp,
+        "model_version_id": record.model_version_id,
+        "anomaly_score": record.anomaly_score,
+        "inference_latency_ms": record.inference_latency_ms,
+        "was_alert": record.was_alert,
+        "alert_id": record.alert_id,
+        "deployment_stage": record.deployment_stage,
+    }
+    if record.created_at is not None:
+        kwargs["created_at"] = record.created_at
+    return InferenceRecord(**kwargs)
+
+
 class InferenceBuffer:
     """Thread-safe write-behind buffer for inference record DB persistence.
 
@@ -46,6 +67,7 @@ class InferenceBuffer:
         self._max_size = max_size
         self._buffer: deque[InferenceRecord] = deque()
         self._lock = threading.Lock()
+        self._flush_lock = threading.Lock()
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._total_flushed = 0
@@ -59,7 +81,7 @@ class InferenceBuffer:
         self._thread = threading.Thread(
             target=self._flush_loop,
             name="inference-buffer",
-            daemon=False,
+            daemon=True,
         )
         self._thread.start()
         logger.info(
@@ -112,35 +134,36 @@ class InferenceBuffer:
         Records are only removed from the buffer after a successful
         DB commit, preventing data loss on transient DB failures.
         """
-        with self._lock:
-            if not self._buffer:
-                return
-            batch = list(self._buffer)
-
-        try:
-            count = self._db.save_inference_batch(batch)
-            # Success — now safe to remove the flushed records.
+        with self._flush_lock:
             with self._lock:
-                n = min(len(batch), len(self._buffer))
-                if n >= len(self._buffer):
-                    self._buffer.clear()
-                else:
-                    for _ in range(n):
+                if not self._buffer:
+                    return
+                batch = list(self._buffer)
+
+            fresh_batch = [_clone_inference_record(rec) for rec in batch]
+            try:
+                count = self._db.save_inference_batch(fresh_batch)
+                # Success — remove only the exact records from this batch,
+                # preserving newer unflushed records if append() overflowed
+                # max_size while save_inference_batch() was running.
+                flushed_ids = {id(rec) for rec in batch}
+                with self._lock:
+                    while self._buffer and id(self._buffer[0]) in flushed_ids:
                         self._buffer.popleft()
-                self._last_overflow_warn = 0.0
-            self._total_flushed += count
-            logger.debug(
-                "inference_buffer.flushed",
-                count=count,
-                total=self._total_flushed,
-            )
-        except Exception:
-            logger.error(
-                "inference_buffer.flush_failed",
-                batch_size=len(batch),
-                exc_info=True,
-            )
-            # Records remain in the buffer for the next flush attempt.
+                    self._last_overflow_warn = 0.0
+                self._total_flushed += count
+                logger.debug(
+                    "inference_buffer.flushed",
+                    count=count,
+                    total=self._total_flushed,
+                )
+            except Exception:
+                logger.error(
+                    "inference_buffer.flush_failed",
+                    batch_size=len(batch),
+                    exc_info=True,
+                )
+                # Records remain untouched in the buffer for the next flush attempt.
 
     @property
     def pending_count(self) -> int:

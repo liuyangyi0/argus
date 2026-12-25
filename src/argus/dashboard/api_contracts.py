@@ -21,6 +21,7 @@ from pydantic import (
     StrictBool,
     StrictInt,
     StrictStr,
+    model_serializer,
     model_validator,
 )
 
@@ -254,6 +255,38 @@ class CameraSourceResponse(ApiContractModel):
     cleanup_pending: bool = False
     frames_published: int | None = Field(default=None, ge=0)
     reason_code: str | None = None
+
+
+class SurfaceRegionResponse(ApiContractModel):
+    """Single preview surface polygon region."""
+
+    material: str
+    id: str
+    polygon: list[list[float]]
+    carried: bool | None = None
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler):
+        data = handler(self)
+        if isinstance(data, dict) and data.get("carried") is None:
+            data.pop("carried", None)
+        return data
+
+
+class CameraSurfacesResponse(ApiContractModel):
+    """Current-view preview surface overlay snapshot."""
+
+    camera_id: str
+    state: Literal[
+        "collecting",
+        "confirmed",
+        "candidate",
+        "empty",
+        "disabled",
+        "unavailable",
+    ]
+    reference_size: list[int] | None
+    regions: list[SurfaceRegionResponse]
 
 
 class CameraSummaryResponse(ApiContractModel):
@@ -618,3 +651,25 @@ class AlertTrajectoryResponse(ApiContractModel):
     primary: TrajectoryPrimaryResponse | None
     trajectories: list[TrajectoryFitResponse]
     classification: TrajectoryClassificationResponse | None
+
+
+# ---------------------------------------------------------------------------
+# System configuration read contracts
+
+
+class DetectionParamsConfigResponse(ApiContractModel):
+    anomaly_threshold: float
+    sev_info: float
+    sev_low: float
+    sev_medium: float
+    sev_high: float
+    temp_gap: float
+    temp_overlap: float
+    supp_zone: float
+    supp_cam: float
+
+
+class NotificationsConfigResponse(ApiContractModel):
+    webhook_enabled: bool
+    webhook_url: str
+    webhook_timeout: float

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed, reactive, watch } from 'vue'
+import { ref, computed, reactive, watch, onUnmounted } from 'vue'
 import { storeToRefs } from 'pinia'
 import {
   Tag, Button, Space, Typography, Tooltip,
@@ -12,6 +12,7 @@ import {
 } from '@ant-design/icons-vue'
 import { getAlertGroup } from '../../api'
 import { useAlertStore } from '../../stores/useAlertStore'
+import { useAuthStore } from '../../stores/useAuthStore'
 import { formatRelativeTime, formatTimestamp } from '../../utils/time'
 import { scoreColor } from '../../utils/colors'
 import { extractErrorMessage } from '../../utils/error'
@@ -35,6 +36,8 @@ const emit = defineEmits<{
 }>()
 
 const store = useAlertStore()
+const auth = useAuthStore()
+const canMutateAlert = computed(() => auth.hasRole(['admin', 'operator', 'engineer']))
 const { alerts, loading, totalAlerts, selectedAlert, filters } = storeToRefs(store)
 
 // Bulk selection lives here because the bulk action bar is part of the table region.
@@ -59,27 +62,38 @@ async function fetchCurrentPage() {
 const groupAlerts = ref<any[]>([])
 const groupLoading = ref(false)
 const groupPopoverVisible = ref<Record<string, boolean>>({})
+let groupRequestSeq = 0
 
 async function loadGroupAlerts(eventGroupId: string) {
+  const seq = ++groupRequestSeq
   groupLoading.value = true
   try {
     const data = await getAlertGroup(eventGroupId)
+    if (seq !== groupRequestSeq) return
     groupAlerts.value = data.alerts || []
   } catch {
+    if (seq !== groupRequestSeq) return
     groupAlerts.value = []
   } finally {
-    groupLoading.value = false
+    if (seq === groupRequestSeq) groupLoading.value = false
   }
 }
 
 function toggleGroupPopover(eventGroupId: string) {
   const isOpen = groupPopoverVisible.value[eventGroupId]
   groupPopoverVisible.value = {}
+  groupRequestSeq++
   if (!isOpen) {
     groupPopoverVisible.value[eventGroupId] = true
-    loadGroupAlerts(eventGroupId)
+    void loadGroupAlerts(eventGroupId)
+  } else {
+    groupLoading.value = false
   }
 }
+
+onUnmounted(() => {
+  groupRequestSeq++
+})
 
 function handleRowClick(record: any) {
   emit('select', record)
@@ -167,11 +181,13 @@ const categoryMeta: Record<string, { label: string; color: string }> = {
 }
 const workflowLabel: Record<string, string> = {
   new: '待处理', acknowledged: '已确认', investigating: '调查中',
-  resolved: '已解决', closed: '已关闭', false_positive: '误报', uncertain: '待定',
+  resolved: '已解决', closed: '已关闭', false_positive: '误报',
+  confirmed_anomaly: '真异常', uncertain: '待定',
 }
 const workflowColor: Record<string, string> = {
   new: 'default', acknowledged: 'green', investigating: 'blue',
-  resolved: 'cyan', closed: 'default', false_positive: 'orange', uncertain: 'gold',
+  resolved: 'cyan', closed: 'default', false_positive: 'orange',
+  confirmed_anomaly: 'red', uncertain: 'gold',
 }
 
 function rowClassName(record: any) {
@@ -250,7 +266,6 @@ watch(
   () => {
     tablePagination.current = 1
     selectedRowKeys.value = []
-    void fetchCurrentPage()
   },
 )
 
@@ -267,12 +282,6 @@ const columns = computed(() => {
       title: '严重度',
       key: 'severity',
       width: compact ? 60 : 72,
-      filters: [
-        { text: '高', value: 'high' },
-        { text: '中', value: 'medium' },
-        { text: '低', value: 'low' },
-        { text: '提示', value: 'info' },
-      ],
     },
     { title: '分类', key: 'category', width: compact ? 64 : 76 },
     { title: '摄像头', dataIndex: 'camera_id', key: 'camera_id', width: compact ? 80 : 100, ellipsis: true },
@@ -281,21 +290,30 @@ const columns = computed(() => {
   ]
   if (!compact) {
     base.splice(3, 0, { title: '区域', dataIndex: 'zone_id', key: 'zone_id', width: 80, ellipsis: true })
-    base.push(
-      { title: '状态', key: 'status', width: 90 },
-      { title: '操作', key: 'action', width: 160 },
-    )
+    base.push({ title: '状态', key: 'status', width: 90 })
+    if (canMutateAlert.value) {
+      base.push({ title: '操作', key: 'action', width: 160 })
+    }
   } else {
     base.push({ title: '状态', key: 'status', width: 70 })
   }
   return base
 })
+
+const rowSelection = computed(() => (
+  canMutateAlert.value
+    ? {
+        selectedRowKeys: selectedRowKeys.value,
+        onChange: (keys: (string | number)[]) => { selectedRowKeys.value = keys },
+      }
+    : undefined
+))
 </script>
 
 <template>
   <div class="alert-list-body">
     <!-- Bulk action bar -->
-    <div v-if="selectedRowKeys.length > 0" class="bulk-action-bar">
+    <div v-if="canMutateAlert && selectedRowKeys.length > 0" class="bulk-action-bar">
       <Typography.Text style="font-size: 12px">
         已选 {{ selectedRowKeys.length }} 条
       </Typography.Text>
@@ -328,7 +346,7 @@ const columns = computed(() => {
       :loading="loading"
       row-key="alert_id"
       size="small"
-      :row-selection="{ selectedRowKeys, onChange: (keys: (string | number)[]) => { selectedRowKeys = keys } }"
+      :row-selection="rowSelection"
       :pagination="tablePaginationConfig"
       :custom-row="tableRowProps"
       :scroll="{ x: 800, y: selectedAlert ? 'calc(100vh - 160px)' : undefined }"
@@ -342,7 +360,7 @@ const columns = computed(() => {
           <div class="alert-thumb">
             <img
               v-if="record.snapshot_path"
-              :src="`/api/alerts/${record.alert_id}/image/snapshot`"
+              :src="`/api/alerts/${encodeURIComponent(record.alert_id)}/image/snapshot`"
               :alt="`告警 ${record.alert_id} 快照`"
               class="alert-thumb-img"
               loading="lazy"
@@ -431,7 +449,7 @@ const columns = computed(() => {
           </Tag>
         </template>
 
-        <template v-if="column.key === 'action'">
+        <template v-if="column.key === 'action' && canMutateAlert">
           <Space size="small" @click.stop>
             <Button
               v-if="record.workflow_status === 'new'"

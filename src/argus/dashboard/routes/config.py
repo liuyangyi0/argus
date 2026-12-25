@@ -5,17 +5,33 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import shutil
 from pathlib import Path
 
 import structlog
 from fastapi import APIRouter, Request
-from pydantic import BaseModel, StrictBool
+from pydantic import BaseModel, StrictBool, ValidationError
 
+from argus.dashboard._security import (
+    get_config_lock,
+    has_redacted_url_credentials,
+    has_symlink_between,
+    is_link_or_reparse,
+    redact_url_credentials,
+    restore_redacted_url_credentials,
+    validate_webhook_url,
+)
+from argus.dashboard.api_contracts import (
+    DetectionParamsConfigResponse,
+    NotificationsConfigResponse,
+)
 from argus.dashboard.api_response import (
+    ApiEnvelope,
     api_conflict,
     api_forbidden,
     api_success,
+    api_typed_success,
     api_internal_error,
     api_not_found,
     api_unavailable,
@@ -142,9 +158,49 @@ class ModelReloadRequest(BaseModel):
     model_path: str
 
 
+@router.get(
+    "/detection-params",
+    response_model=ApiEnvelope[DetectionParamsConfigResponse],
+)
+def get_detection_params(request: Request):
+    """Return current server-side detection thresholds and alert parameters."""
+    denied = _deny_without_permission(request, "edit_config")
+    if denied:
+        return denied
+
+    config = request.app.state.config
+    if not config:
+        return api_unavailable("不可用")
+
+    with get_config_lock(request):
+        anomaly_threshold = 0.7
+        for cam in getattr(config, "cameras", []) or []:
+            cam_anomaly = getattr(cam, "anomaly", None)
+            cam_thresh = getattr(cam_anomaly, "threshold", None)
+            if isinstance(cam_thresh, (int, float)) and not isinstance(cam_thresh, bool):
+                anomaly_threshold = float(cam_thresh)
+                break
+        st = config.alerts.severity_thresholds
+        temp = config.alerts.temporal
+        supp = config.alerts.suppression
+        payload = {
+            "anomaly_threshold": float(anomaly_threshold),
+            "sev_info": float(st.info),
+            "sev_low": float(st.low),
+            "sev_medium": float(st.medium),
+            "sev_high": float(st.high),
+            "temp_gap": float(temp.max_gap_seconds),
+            "temp_overlap": float(temp.min_spatial_overlap),
+            "supp_zone": float(supp.same_zone_window_seconds),
+            "supp_cam": float(supp.same_camera_window_seconds),
+        }
+
+    return api_typed_success(payload, DetectionParamsConfigResponse)
+
+
 @router.post("/detection-params")
 async def update_detection_params(request: Request):
-    """Update detection parameters from JSON or form data."""
+    """Update detection parameters atomically from JSON or form data."""
     denied = _deny_without_permission(request, "edit_config")
     if denied:
         return denied
@@ -156,48 +212,74 @@ async def update_detection_params(request: Request):
 
     form = await _parse_form_or_json(request)
 
-    # Update severity thresholds
-    try:
-        st = config.alerts.severity_thresholds
-        if _has_value(form, "sev_info"):
-            st.info = float(form["sev_info"])
-        if _has_value(form, "sev_low"):
-            st.low = float(form["sev_low"])
-        if _has_value(form, "sev_medium"):
-            st.medium = float(form["sev_medium"])
-        if _has_value(form, "sev_high"):
-            st.high = float(form["sev_high"])
-    except (ValueError, Exception) as e:
-        return api_validation_error(f"阈值参数无效: {e}")
+    from argus.config.schema import (
+        SeverityThresholds,
+        SuppressionConfig,
+        TemporalConfirmation,
+    )
 
-    # Update temporal
-    temp = config.alerts.temporal
-    if _has_value(form, "temp_gap"):
-        temp.max_gap_seconds = float(form["temp_gap"])
-    if _has_value(form, "temp_overlap"):
-        temp.min_spatial_overlap = float(form["temp_overlap"])
-
-    # Update suppression
-    supp = config.alerts.suppression
-    if _has_value(form, "supp_zone"):
-        supp.same_zone_window_seconds = float(form["supp_zone"])
-
-    # Determine which sections changed so we can tell the pipelines to
-    # refresh their derived caches AND tell the UI which knobs took effect.
     severity_changed = any(
         _has_value(form, k)
         for k in ("sev_info", "sev_low", "sev_medium", "sev_high")
     )
     temporal_changed = any(_has_value(form, k) for k in ("temp_gap", "temp_overlap"))
     suppression_changed = _has_value(form, "supp_zone")
-    anomaly_threshold = float(form["anomaly_threshold"]) if _has_value(form, "anomaly_threshold") else None
 
-    # Apply to pipelines
+    anomaly_threshold: float | None = None
+    if _has_value(form, "anomaly_threshold"):
+        try:
+            anomaly_threshold = float(form["anomaly_threshold"])
+        except (TypeError, ValueError):
+            return api_validation_error("anomaly_threshold 参数无效")
+        if not math.isfinite(anomaly_threshold) or not (0.1 <= anomaly_threshold <= 0.99):
+            return api_validation_error("anomaly_threshold 必须在 [0.1, 0.99] 范围内")
+
     update_runtime = getattr(camera_manager, "update_pipeline_thresholds", None)
     if not callable(update_runtime):
         return api_unavailable("运行时阈值更新接口不可用")
-    updated, section_hot = update_runtime(
-        camera_ids=[cam.camera_id for cam in config.cameras],
+
+    config_lock = get_config_lock(request)
+    with config_lock:
+        try:
+            st_data = config.alerts.severity_thresholds.model_dump()
+            if _has_value(form, "sev_info"):
+                st_data["info"] = float(form["sev_info"])
+            if _has_value(form, "sev_low"):
+                st_data["low"] = float(form["sev_low"])
+            if _has_value(form, "sev_medium"):
+                st_data["medium"] = float(form["sev_medium"])
+            if _has_value(form, "sev_high"):
+                st_data["high"] = float(form["sev_high"])
+            new_st = SeverityThresholds.model_validate(st_data)
+
+            temp_data = config.alerts.temporal.model_dump()
+            if _has_value(form, "temp_gap"):
+                temp_data["max_gap_seconds"] = float(form["temp_gap"])
+            if _has_value(form, "temp_overlap"):
+                temp_data["min_spatial_overlap"] = float(form["temp_overlap"])
+            new_temp = TemporalConfirmation.model_validate(temp_data)
+
+            supp_data = config.alerts.suppression.model_dump()
+            if _has_value(form, "supp_zone"):
+                supp_data["same_zone_window_seconds"] = float(form["supp_zone"])
+            new_supp = SuppressionConfig.model_validate(supp_data)
+        except (ValidationError, ValueError, TypeError) as exc:
+            return api_validation_error(f"阈值参数无效: {exc}")
+
+        # Apply validated models atomically only after all sections pass validation.
+        config.alerts.severity_thresholds = new_st
+        config.alerts.temporal = new_temp
+        config.alerts.suppression = new_supp
+        if anomaly_threshold is not None:
+            for cam in config.cameras:
+                cam_anomaly = getattr(cam, "anomaly", None)
+                if cam_anomaly is not None and hasattr(cam_anomaly, "threshold"):
+                    cam_anomaly.threshold = anomaly_threshold
+        camera_ids = [cam.camera_id for cam in config.cameras]
+
+    updated, section_hot = await asyncio.to_thread(
+        update_runtime,
+        camera_ids=camera_ids,
         anomaly_threshold=anomaly_threshold,
         severity_changed=severity_changed,
         temporal_changed=temporal_changed,
@@ -208,7 +290,8 @@ async def update_detection_params(request: Request):
     audit = getattr(request.app.state, "audit_logger", None)
     client_ip = request.client.host if request.client else ""
     if audit:
-        audit.log(
+        await asyncio.to_thread(
+            audit.log,
             user=current_username(request),
             action="update_config",
             target_type="detection_params",
@@ -239,9 +322,34 @@ async def update_detection_params(request: Request):
     )
 
 
+@router.get(
+    "/notifications",
+    response_model=ApiEnvelope[NotificationsConfigResponse],
+)
+def get_notifications(request: Request):
+    """Return current webhook notification settings with URL credentials redacted."""
+    denied = _deny_without_permission(request, "edit_config")
+    if denied:
+        return denied
+
+    config = request.app.state.config
+    if not config:
+        return api_unavailable("不可用")
+
+    with get_config_lock(request):
+        wh = config.alerts.webhook
+        payload = {
+            "webhook_enabled": bool(wh.enabled),
+            "webhook_url": redact_url_credentials(str(wh.url or "")),
+            "webhook_timeout": float(wh.timeout),
+        }
+
+    return api_typed_success(payload, NotificationsConfigResponse)
+
+
 @router.post("/notifications")
 async def update_notifications(request: Request):
-    """Update webhook config (email surface was removed in 2026-05)."""
+    """Update webhook config with SSRF validation (email surface removed in 2026-05)."""
     denied = _deny_without_permission(request, "edit_config")
     if denied:
         return denied
@@ -252,25 +360,62 @@ async def update_notifications(request: Request):
 
     form = await _parse_form_or_json(request)
 
-    # Webhook settings
-    webhook = config.alerts.webhook
+    from argus.config.schema import WebhookConfig
+
+    config_lock = get_config_lock(request)
+    with config_lock:
+        existing_webhook = config.alerts.webhook.model_dump()
+
+    candidate = dict(existing_webhook)
     if "webhook_enabled" in form:
-        webhook.enabled = _as_bool(form["webhook_enabled"])
-    if "webhook_url" in form:
-        webhook.url = str(form["webhook_url"])
+        candidate["enabled"] = _as_bool(form["webhook_enabled"])
     if "webhook_timeout" in form:
-        webhook.timeout = float(form["webhook_timeout"])
+        try:
+            timeout_val = float(form["webhook_timeout"])
+        except (TypeError, ValueError):
+            return api_validation_error("webhook_timeout 参数无效")
+        if not math.isfinite(timeout_val):
+            return api_validation_error("webhook_timeout 参数无效")
+        candidate["timeout"] = timeout_val
+
+    url_supplied = "webhook_url" in form
+    if url_supplied:
+        raw_url = str(form["webhook_url"] or "").strip()
+        if raw_url:
+            stored_url = str(existing_webhook.get("url") or "")
+            resolved_url = restore_redacted_url_credentials(raw_url, stored_url)
+            if has_redacted_url_credentials(resolved_url):
+                return api_validation_error("无法还原已脱敏的 Webhook 凭证，请重新输入完整 URL")
+            candidate["url"] = resolved_url
+        else:
+            candidate["url"] = ""
+
+    try:
+        new_webhook = WebhookConfig.model_validate(candidate)
+    except (ValidationError, ValueError) as exc:
+        return api_validation_error(f"通知配置无效: {exc}")
+
+    # Run URL / DNS SSRF validation off the event loop and outside config_lock.
+    if new_webhook.url and (url_supplied or new_webhook.enabled):
+        validated_url, url_err = await asyncio.to_thread(
+            validate_webhook_url, new_webhook.url, resolve_dns=False,
+        )
+        if url_err is not None:
+            return api_validation_error(url_err)
+        if validated_url is not None:
+            new_webhook = new_webhook.model_copy(update={"url": validated_url})
+
+    with config_lock:
+        config.alerts.webhook = new_webhook
 
     return api_success(
         headers=htmx_toast_headers("通知设置已更新"),
     )
 
 
-
-
 @router.post("/test-webhook")
 async def test_webhook(request: Request):
-    """Send a test webhook."""
+    """Send a test webhook with SSRF protection and no redirect following."""
     denied = _deny_without_permission(request, "edit_config")
     if denied:
         return denied
@@ -279,11 +424,18 @@ async def test_webhook(request: Request):
     if not config:
         return api_unavailable("不可用")
 
-    webhook = config.alerts.webhook
-    if not webhook.url:
+    with get_config_lock(request):
+        webhook_url = str(config.alerts.webhook.url or "").strip()
+        webhook_timeout = float(config.alerts.webhook.timeout)
+
+    if not webhook_url:
         return api_validation_error("请先配置 Webhook URL")
 
-    def _send():
+    def _send() -> str | None:
+        normalized_url, url_err = validate_webhook_url(webhook_url, resolve_dns=True)
+        if url_err is not None or normalized_url is None:
+            return url_err or "Webhook URL 无效"
+
         import httpx
         payload = {
             "alert_id": "TEST-000",
@@ -291,17 +443,25 @@ async def test_webhook(request: Request):
             "message": "Argus 系统测试消息",
             "severity": "info",
         }
-        with httpx.Client(timeout=webhook.timeout) as client:
-            resp = client.post(webhook.url, json=payload)
+        with httpx.Client(timeout=webhook_timeout, follow_redirects=False) as client:
+            resp = client.post(normalized_url, json=payload)
+            if 300 <= resp.status_code < 400:
+                raise RuntimeError(f"unexpected redirect status {resp.status_code}")
             resp.raise_for_status()
+        return None
 
     try:
-        await asyncio.to_thread(_send)
-        return api_success(
-            headers=htmx_toast_headers("Webhook 测试成功"),
-        )
-    except Exception as e:
-        return api_internal_error(str(e))
+        validation_err = await asyncio.to_thread(_send)
+    except Exception as exc:
+        logger.warning("config.test_webhook_failed", error=str(exc))
+        return api_internal_error("Webhook 测试请求失败，请检查目标地址与网络连通性")
+
+    if validation_err is not None:
+        return api_validation_error(validation_err)
+
+    return api_success(
+        headers=htmx_toast_headers("Webhook 测试成功"),
+    )
 
 
 @router.get("/storage/info")
@@ -349,11 +509,28 @@ def cleanup_data(request: Request):
     days = config.storage.alert_retention_days if config else 90
     deleted, paths = db.delete_old_alerts(days=days)
 
-    # Delete image files
+    alerts_dir = Path(
+        getattr(request.app.state, "alerts_dir", None)
+        or (config.storage.alerts_dir if config else "data/alerts")
+    ).resolve()
+
+    # Delete only image files strictly contained inside alerts_dir (no symlink escapes).
     removed_files = 0
     for p in paths:
+        if not p:
+            continue
+        candidate = Path(p)
         try:
-            Path(p).unlink(missing_ok=True)
+            if has_symlink_between(candidate, alerts_dir) or (
+                candidate.exists() and is_link_or_reparse(candidate)
+            ):
+                logger.warning("config.alert_file_cleanup_symlink_rejected", path=str(p))
+                continue
+            resolved = candidate.resolve(strict=False)
+            if not resolved.is_relative_to(alerts_dir) or resolved == alerts_dir:
+                logger.warning("config.alert_file_cleanup_outside_root", path=str(p))
+                continue
+            candidate.unlink(missing_ok=True)
             removed_files += 1
         except Exception:
             logger.debug("config.alert_file_cleanup_failed", path=str(p), exc_info=True)
@@ -366,7 +543,7 @@ def cleanup_data(request: Request):
 
 @router.post("/thresholds")
 async def update_thresholds(request: Request, req: ThresholdUpdateRequest):
-    """Hot-update detection thresholds without restart."""
+    """Hot-update detection and severity thresholds without restart."""
     denied = _deny_without_permission(request, "edit_config")
     if denied:
         return denied
@@ -375,12 +552,56 @@ async def update_thresholds(request: Request, req: ThresholdUpdateRequest):
     if not camera_manager:
         return api_unavailable("不可用")
 
-    updated = 0
+    config = getattr(request.app.state, "config", None)
+
     if req.anomaly_threshold is not None:
+        if not math.isfinite(req.anomaly_threshold) or not (0.1 <= req.anomaly_threshold <= 0.99):
+            return api_validation_error("anomaly_threshold 必须在 [0.1, 0.99] 范围内")
+
+    severity_updates = {
+        "info": req.info_threshold,
+        "low": req.low_threshold,
+        "medium": req.medium_threshold,
+        "high": req.high_threshold,
+    }
+    severity_changed = any(v is not None for v in severity_updates.values())
+
+    camera_ids: list[str] | None = None
+    if severity_changed:
+        if not config:
+            return api_unavailable("配置不可用")
+        from argus.config.schema import SeverityThresholds
+
+        with get_config_lock(request):
+            st_data = config.alerts.severity_thresholds.model_dump()
+            for field_name, val in severity_updates.items():
+                if val is not None:
+                    if not math.isfinite(val):
+                        return api_validation_error(f"{field_name}_threshold 必须为有限数值")
+                    st_data[field_name] = float(val)
+            try:
+                new_st = SeverityThresholds.model_validate(st_data)
+            except (ValidationError, ValueError) as exc:
+                return api_validation_error(f"严重度阈值无效: {exc}")
+            config.alerts.severity_thresholds = new_st
+            camera_ids = [cam.camera_id for cam in config.cameras]
+    elif config is not None:
+        with get_config_lock(request):
+            camera_ids = [cam.camera_id for cam in config.cameras]
+
+    updated = 0
+    if req.anomaly_threshold is not None or severity_changed:
         update_runtime = getattr(camera_manager, "update_pipeline_thresholds", None)
         if not callable(update_runtime):
             return api_unavailable("运行时阈值更新接口不可用")
-        updated, _ = update_runtime(anomaly_threshold=req.anomaly_threshold)
+        kwargs: dict[str, object] = {}
+        if camera_ids is not None:
+            kwargs["camera_ids"] = camera_ids
+        if req.anomaly_threshold is not None:
+            kwargs["anomaly_threshold"] = req.anomaly_threshold
+        if severity_changed:
+            kwargs["severity_changed"] = True
+        updated, _ = update_runtime(**kwargs)
 
     return api_success({"pipelines_updated": updated})
 
@@ -492,28 +713,30 @@ async def _reload_config(request: Request, _payload):
     try:
         from argus.config.loader import load_config as _load_config
         new_config = await asyncio.to_thread(_load_config, config_path)
-    except Exception as e:
-        return api_validation_error(f"加载配置失败: {e}")
+    except Exception as exc:
+        logger.warning("config.reload_load_failed", error=str(exc))
+        return api_validation_error("加载配置文件失败，请检查 YAML 格式与参数约束")
 
-    current_config = getattr(request.app.state, "config", None)
-    if current_config is None:
-        return api_unavailable("当前配置不可用")
-    # Training enablement, maintenance approval and pickle provenance are
-    # startup-only authority. A generic engineer reload cannot replace them.
-    current_training = getattr(current_config, "task_training", None)
-    replacement_training = getattr(new_config, "task_training", None)
-    if (current_training is None or replacement_training is None
-            or current_training.model_dump() != replacement_training.model_dump()):
-        return api_conflict("任务训练配置仅能在服务启动时生效，请由运维修改配置并重启服务")
-    new_config.task_training = current_training
-    # Auxiliary SDKs and their risk policy retain references to these objects.
-    # Replacing the app configuration alone would leave stale runtime authority.
-    for section in ("classifier", "segmenter", "physics"):
-        current = getattr(current_config, section, None)
-        replacement = getattr(new_config, section, None)
-        if current is None or replacement is None or current.model_dump() != replacement.model_dump():
-            return api_conflict("辅助识别配置变更不能通过配置重载生效，请使用专用接口或重启服务")
-        setattr(new_config, section, current)
+    with get_config_lock(request):
+        current_config = getattr(request.app.state, "config", None)
+        if current_config is None:
+            return api_unavailable("当前配置不可用")
+        # Training enablement, maintenance approval and pickle provenance are
+        # startup-only authority. A generic engineer reload cannot replace them.
+        current_training = getattr(current_config, "task_training", None)
+        replacement_training = getattr(new_config, "task_training", None)
+        if (current_training is None or replacement_training is None
+                or current_training.model_dump() != replacement_training.model_dump()):
+            return api_conflict("任务训练配置仅能在服务启动时生效，请由运维修改配置并重启服务")
+        new_config.task_training = current_training
+        # Auxiliary SDKs and their risk policy retain references to these objects.
+        # Replacing the app configuration alone would leave stale runtime authority.
+        for section in ("classifier", "segmenter", "physics"):
+            current = getattr(current_config, section, None)
+            replacement = getattr(new_config, section, None)
+            if current is None or replacement is None or current.model_dump() != replacement.model_dump():
+                return api_conflict("辅助识别配置变更不能通过配置重载生效，请使用专用接口或重启服务")
+            setattr(new_config, section, current)
 
     apply_runtime_config = getattr(
         camera_manager,
@@ -526,7 +749,8 @@ async def _reload_config(request: Request, _payload):
         1 for cam_cfg in new_config.cameras if apply_runtime_config(cam_cfg) is True
     ))
 
-    request.app.state.config = new_config
+    with get_config_lock(request):
+        request.app.state.config = new_config
 
     return api_success(
         {"pipelines_updated": updated},
@@ -548,9 +772,11 @@ def save_config(request: Request):
 
     try:
         from argus.config.loader import save_config as _save
-        _save(config, config_path)
-    except Exception as e:
-        return api_internal_error(f"保存失败: {e}")
+        with get_config_lock(request):
+            _save(request.app.state.config, config_path)
+    except Exception as exc:
+        logger.warning("config.save_failed", error=str(exc))
+        return api_internal_error("保存配置文件失败，请查看服务端日志")
 
     return api_success(
         headers=htmx_toast_headers("配置已保存到文件"),
@@ -591,7 +817,12 @@ async def update_audio_alerts(request: Request):
     if not config:
         return api_unavailable("配置不可用")
 
-    data = await request.json()
+    try:
+        data = await request.json()
+    except Exception:
+        return api_validation_error("无效的 JSON 请求")
+    if not isinstance(data, dict):
+        return api_validation_error("JSON 请求必须是对象")
 
     from argus.config.schema import AudioAlertConfig
     try:
@@ -599,9 +830,10 @@ async def update_audio_alerts(request: Request):
     except Exception as e:
         return api_validation_error(f"无效配置: {e}")
 
-    dashboard_cfg = getattr(config, "dashboard", None)
-    if dashboard_cfg is not None:
-        dashboard_cfg.audio_alerts = new_audio_cfg
+    with get_config_lock(request):
+        dashboard_cfg = getattr(config, "dashboard", None)
+        if dashboard_cfg is not None:
+            dashboard_cfg.audio_alerts = new_audio_cfg
 
     return api_success({"audio_alerts": new_audio_cfg.model_dump()})
 
@@ -645,6 +877,10 @@ async def get_classifier_config(request: Request):
     already warmed up. When the toggle is off, both should be zero
     (except the total, which reflects how many cameras are running).
     """
+    denied = _deny_without_permission(request, "read_cameras")
+    if denied:
+        return denied
+
     config = request.app.state.config
     if not config:
         return api_unavailable("配置不可用")
@@ -655,6 +891,7 @@ async def get_classifier_config(request: Request):
 
     camera_manager = getattr(request.app.state, "camera_manager", None)
     runtime = _runtime_component_summary(camera_manager)
+    can_view_paths = require_permission(request, "edit_config")
 
     return api_success({
         "enabled": cfg.enabled,
@@ -666,7 +903,7 @@ async def get_classifier_config(request: Request):
         "high_risk_labels": list(cfg.high_risk_labels),
         "low_risk_labels": list(cfg.low_risk_labels),
         "suppress_labels": list(cfg.suppress_labels),
-        "custom_vocabulary_path": cfg.custom_vocabulary_path,
+        "custom_vocabulary_path": cfg.custom_vocabulary_path if can_view_paths else None,
         "runtime": {
             "total_pipelines": runtime["total_pipelines"],
             "pipelines_attached": runtime["classifier_attached"],
@@ -842,6 +1079,16 @@ async def update_cross_camera_config(
                 return api_validation_error(
                     f"homography 必须是 3×3 矩阵 ('{p.camera_a}' → '{p.camera_b}')"
                 )
+            if any(
+                isinstance(val, bool)
+                or not isinstance(val, (int, float))
+                or not math.isfinite(val)
+                for row in p.homography
+                for val in row
+            ):
+                return api_validation_error(
+                    f"homography 矩阵包含非法 NaN/Inf 值 ('{p.camera_a}' → '{p.camera_b}')"
+                )
             key = frozenset({p.camera_a, p.camera_b})
             if key in seen:
                 return api_validation_error(
@@ -850,12 +1097,14 @@ async def update_cross_camera_config(
             seen.add(key)
 
     # ── Validate scalar params ──
-    if req.corroboration_threshold is not None and not (
-        0.1 <= req.corroboration_threshold <= 0.9
+    if req.corroboration_threshold is not None and (
+        not math.isfinite(req.corroboration_threshold)
+        or not (0.1 <= req.corroboration_threshold <= 0.9)
     ):
         return api_validation_error("corroboration_threshold 必须在 [0.1, 0.9] 范围内")
-    if req.max_age_seconds is not None and not (
-        1.0 <= req.max_age_seconds <= 30.0
+    if req.max_age_seconds is not None and (
+        not math.isfinite(req.max_age_seconds)
+        or not (1.0 <= req.max_age_seconds <= 30.0)
     ):
         return api_validation_error("max_age_seconds 必须在 [1.0, 30.0] 范围内")
     if req.uncorroborated_severity_downgrade is not None and not (
@@ -864,21 +1113,23 @@ async def update_cross_camera_config(
         return api_validation_error("uncorroborated_severity_downgrade 必须在 [0, 2] 范围内")
 
     # ── Apply to in-memory config ──
-    if req.overlap_pairs is not None:
-        cfg.overlap_pairs = [
-            CameraOverlapConfig(
-                camera_a=p.camera_a,
-                camera_b=p.camera_b,
-                homography=p.homography,
-            )
-            for p in req.overlap_pairs
-        ]
-    if req.corroboration_threshold is not None:
-        cfg.corroboration_threshold = req.corroboration_threshold
-    if req.max_age_seconds is not None:
-        cfg.max_age_seconds = req.max_age_seconds
-    if req.uncorroborated_severity_downgrade is not None:
-        cfg.uncorroborated_severity_downgrade = req.uncorroborated_severity_downgrade
+    with get_config_lock(request):
+        if req.overlap_pairs is not None:
+            cfg.overlap_pairs = [
+                CameraOverlapConfig(
+                    camera_a=p.camera_a,
+                    camera_b=p.camera_b,
+                    homography=p.homography,
+                )
+                for p in req.overlap_pairs
+            ]
+        if req.corroboration_threshold is not None:
+            cfg.corroboration_threshold = req.corroboration_threshold
+        if req.max_age_seconds is not None:
+            cfg.max_age_seconds = req.max_age_seconds
+        if req.uncorroborated_severity_downgrade is not None:
+            cfg.uncorroborated_severity_downgrade = req.uncorroborated_severity_downgrade
+        overlap_snapshot = list(cfg.overlap_pairs)
 
     # ── Hot-push to correlator ──
     correlator_updated = False
@@ -893,7 +1144,7 @@ async def update_cross_camera_config(
                     camera_b=p.camera_b,
                     homography=p.homography,
                 )
-                for p in cfg.overlap_pairs
+                for p in overlap_snapshot
             ]
             correlator_updated = camera_manager.update_cross_camera_pairs(
                 pairs=pairs,
@@ -963,12 +1214,13 @@ async def _apply_segmenter_params(request: Request, req: SegmenterParamsRequest)
     from argus.config.schema import SegmenterConfig
 
     updates = req.model_dump(exclude_none=True)
-    try:
-        candidate = SegmenterConfig.model_validate({**cfg.model_dump(), **updates})
-    except ValueError as exc:
-        return api_validation_error(str(exc))
-    for field in updates:
-        setattr(cfg, field, getattr(candidate, field))
+    with get_config_lock(request):
+        try:
+            candidate = SegmenterConfig.model_validate({**cfg.model_dump(), **updates})
+        except ValueError as exc:
+            return api_validation_error(str(exc))
+        for field in updates:
+            setattr(cfg, field, getattr(candidate, field))
 
     camera_manager = getattr(request.app.state, "camera_manager", None)
     pushed = 0
@@ -1078,19 +1330,20 @@ async def _apply_classifier_vocabulary(request: Request, req: ClassifierVocabula
     except ValueError as e:
         return api_validation_error(str(e))
 
-    active_high = set(high if high is not None else cfg.high_risk_labels) & seen
-    active_low = set(low if low is not None else cfg.low_risk_labels) & seen
-    active_suppress = set(suppress if suppress is not None else cfg.suppress_labels) & seen
-    if active_high & (active_low | active_suppress) or active_low & active_suppress:
-        return api_validation_error("同一有效标签不能同时属于高风险、低风险或抑制类别")
+    with get_config_lock(request):
+        active_high = set(high if high is not None else cfg.high_risk_labels) & seen
+        active_low = set(low if low is not None else cfg.low_risk_labels) & seen
+        active_suppress = set(suppress if suppress is not None else cfg.suppress_labels) & seen
+        if active_high & (active_low | active_suppress) or active_low & active_suppress:
+            return api_validation_error("同一有效标签不能同时属于高风险、低风险或抑制类别")
 
-    cfg.vocabulary = vocab_clean
-    if high is not None:
-        cfg.high_risk_labels = high
-    if low is not None:
-        cfg.low_risk_labels = low
-    if suppress is not None:
-        cfg.suppress_labels = suppress
+        cfg.vocabulary = vocab_clean
+        if high is not None:
+            cfg.high_risk_labels = high
+        if low is not None:
+            cfg.low_risk_labels = low
+        if suppress is not None:
+            cfg.suppress_labels = suppress
 
     camera_manager = getattr(request.app.state, "camera_manager", None)
     pushed = 0
@@ -1163,7 +1416,9 @@ async def _apply_module_toggle(request: Request, req: ModuleToggleRequest):
     if not hasattr(section_obj, field):
         return api_validation_error(f"Unknown field: {field} in {section}")
 
-    setattr(section_obj, field, req.value)
+    with get_config_lock(request):
+        setattr(section_obj, field, req.value)
+        camera_ids = [cam.camera_id for cam in getattr(config, "cameras", [])]
 
     # Try hot-reload into running pipelines
     _hot_reloadable_keys = {
@@ -1189,7 +1444,7 @@ async def _apply_module_toggle(request: Request, req: ModuleToggleRequest):
                 try:
                     result = await asyncio.to_thread(
                         reload_modules,
-                        [cam.camera_id for cam in getattr(config, "cameras", [])],
+                        camera_ids,
                         req.key, req.value,
                     )
                     if isinstance(result, dict):
@@ -1218,9 +1473,13 @@ async def _apply_module_toggle(request: Request, req: ModuleToggleRequest):
     persisted = False
     config_path = getattr(request.app.state, "config_path", None)
     if config_path:
-        try:
+        def _persist() -> None:
             from argus.config.loader import save_config as _save
-            _save(config, config_path)
+            with get_config_lock(request):
+                _save(config, config_path)
+
+        try:
+            await asyncio.to_thread(_persist)
             persisted = True
         except Exception as e:
             logger.warning("config.auto_persist_failed", error=str(e))

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+
 import structlog
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
@@ -24,7 +26,7 @@ router = APIRouter()
     "/{alert_id}/trajectory",
     response_model=ApiEnvelope[AlertTrajectoryResponse],
 )
-async def get_alert_trajectory(request: Request, alert_id: str) -> JSONResponse:
+def get_alert_trajectory(request: Request, alert_id: str) -> JSONResponse:
     """Get trajectory data for a specific alert.
 
     Returns both the primary-track scalars (mm-space, matches ORM fields) and
@@ -66,22 +68,43 @@ async def get_alert_trajectory(request: Request, alert_id: str) -> JSONResponse:
             except Exception:
                 points = None
 
+        has_origin = (
+            alert.origin_x_mm is not None
+            and alert.origin_y_mm is not None
+            and alert.origin_z_mm is not None
+        )
+        has_landing = (
+            alert.landing_x_mm is not None
+            and alert.landing_y_mm is not None
+            and alert.landing_z_mm is not None
+        )
+        origin_payload = (
+            {
+                "x_mm": alert.origin_x_mm,
+                "y_mm": alert.origin_y_mm,
+                "z_mm": alert.origin_z_mm,
+            }
+            if has_origin
+            else None
+        )
+        landing_payload = (
+            {
+                "x_mm": alert.landing_x_mm,
+                "y_mm": alert.landing_y_mm,
+                "z_mm": alert.landing_z_mm,
+            }
+            if has_landing
+            else None
+        )
+
         primary = None
         if alert.trajectory_model is not None:
             primary = {
                 "speed_ms": alert.speed_ms,
                 "speed_px_per_sec": alert.speed_px_per_sec,
                 "trajectory_model": alert.trajectory_model,
-                "origin": {
-                    "x_mm": alert.origin_x_mm,
-                    "y_mm": alert.origin_y_mm,
-                    "z_mm": alert.origin_z_mm,
-                } if alert.origin_x_mm is not None else None,
-                "landing": {
-                    "x_mm": alert.landing_x_mm,
-                    "y_mm": alert.landing_y_mm,
-                    "z_mm": alert.landing_z_mm,
-                } if alert.landing_x_mm is not None else None,
+                "origin": origin_payload,
+                "landing": landing_payload,
             }
 
         return api_typed_success(
@@ -92,16 +115,8 @@ async def get_alert_trajectory(request: Request, alert_id: str) -> JSONResponse:
                 "speed_px_per_sec": alert.speed_px_per_sec,
                 "trajectory_model": alert.trajectory_model,
                 "points": points,
-                "origin": {
-                    "x_mm": alert.origin_x_mm,
-                    "y_mm": alert.origin_y_mm,
-                    "z_mm": alert.origin_z_mm,
-                } if alert.origin_x_mm is not None else None,
-                "landing": {
-                    "x_mm": alert.landing_x_mm,
-                    "y_mm": alert.landing_y_mm,
-                    "z_mm": alert.landing_z_mm,
-                } if alert.landing_x_mm is not None else None,
+                "origin": origin_payload,
+                "landing": landing_payload,
                 # New multi-track view
                 "primary": primary,
                 "trajectories": trajectories,
@@ -126,7 +141,7 @@ async def get_active_tracks(request: Request, camera_id: str) -> JSONResponse:
         logger.error("physics.camera_runtime_contract_missing", camera_id=camera_id)
         return api_not_found(f"Camera {camera_id} not found")
 
-    tracks = get_tracks(camera_id)
+    tracks = await asyncio.to_thread(get_tracks, camera_id)
     if tracks is None:
         return api_not_found(f"Camera {camera_id} not found")
 
@@ -134,8 +149,11 @@ async def get_active_tracks(request: Request, camera_id: str) -> JSONResponse:
 
 
 @router.get("/{alert_id}/localization")
-async def get_alert_localization(request: Request, alert_id: str) -> JSONResponse:
+def get_alert_localization(request: Request, alert_id: str) -> JSONResponse:
     """Get origin/landing point estimates for an alert."""
+    if not require_permission(request, "view_replay"):
+        return api_forbidden("权限不足")
+
     db = getattr(request.app.state, "database", None)
     if db is None:
         return api_not_found("Database not available")
@@ -150,8 +168,16 @@ async def get_alert_localization(request: Request, alert_id: str) -> JSONRespons
         if alert is None:
             return api_not_found(f"Alert {alert_id} not found")
 
-        has_origin = alert.origin_x_mm is not None
-        has_landing = alert.landing_x_mm is not None
+        has_origin = (
+            alert.origin_x_mm is not None
+            and alert.origin_y_mm is not None
+            and alert.origin_z_mm is not None
+        )
+        has_landing = (
+            alert.landing_x_mm is not None
+            and alert.landing_y_mm is not None
+            and alert.landing_z_mm is not None
+        )
 
         return api_success({
             "alert_id": alert_id,

@@ -8,6 +8,7 @@ import pytest
 
 from scripts.run_regression_suite import (
     RegressionClip,
+    _equivalent_detection_types,
     _evidence_artifact_sha256_if_present,
     _evaluated_artifact_bindings,
     _evaluate_clip,
@@ -184,7 +185,7 @@ def _release_ready_summary(
     }
 
 
-def test_false_positive_events_group_by_gap_and_attribute_channels():
+def test_legacy_detector_gap_estimate_does_not_emit_sidecar_candidates():
     result = _result([
         {"frame_index": 0, "timestamp_sec": 0.0, "score": 0.9, "decision": "fp"},
         {"frame_index": 10, "timestamp_sec": 30.0, "score": 0.8, "decision": "fp"},
@@ -201,8 +202,126 @@ def test_false_positive_events_group_by_gap_and_attribute_channels():
     assert len(events) == 2
     assert events[0]["start_frame"] == 0
     assert events[0]["end_frame"] == 10
-    assert events[0]["channels"] == {"fast_motion": 1, "persistent_change": 1}
-    assert events[1]["primary_channel"] == "simplex"
+    assert events[0]["grouping_basis"] == "legacy_gap"
+    assert events[0]["identified_alert_count"] == 0
+    assert events[0]["channels"] == {"anomaly": 2}
+    assert events[0]["candidate_channels"] == {"fast_motion": 1, "persistent_change": 1}
+    assert events[1]["primary_channel"] == "anomaly"
+    assert events[1]["candidate_channels"] == {"simplex": 1}
+
+
+def test_false_positive_events_separate_incidents_and_keep_all_alerts_per_frame():
+    result = _result([
+        {"frame_index": 0, "timestamp_sec": 0, "decision": "fp", "alert_ids": ["a", "b", "c"]},
+        {"frame_index": 1, "timestamp_sec": 1, "decision": "fp", "alert_id": "d"},
+        {"frame_index": 60, "timestamp_sec": 60, "decision": "fp", "alert_id": "e"},
+        {"frame_index": 121, "timestamp_sec": 121, "decision": "fp", "alert_id": "f"},
+    ], fps=1, total_frames=122)
+    result["evaluation_mode"] = "pipeline"
+    result["alerts"] = [
+        {
+            "alert_id": key, "camera_id": "cam", "zone_id": "east",
+            "event_group_id": "zone-aggregate",
+            "detection_type": "projectile" if key == "c" else "persistent_change",
+            "evidence_json": {"features": {"incident_key": "second" if key == "b" else "first"}},
+            "anomaly_score": 0.7 if key == "a" else 0.9,
+        }
+        for key in "abcdef"
+    ]
+    result["alerts"][3]["zone_id"] = "west"
+    summary = summarize_clip_result(
+        result, RegressionClip("neg", "negative", "cam"),
+        candidate_events=[{"frame_index": 0, "candidate_type": "plume"}],
+    )
+    events = summary["false_positive_events"]
+    assert [(e["zone_id"], e["primary_channel"], e["grouping_id"]) for e in events] == [
+        ("east", "persistent_change", "first"),
+        ("east", "persistent_change", "second"),
+        ("east", "fast_motion", "first"),
+        ("west", "persistent_change", "first"),
+        ("east", "persistent_change", "first"),
+    ]
+    assert events[0]["frame_count"] == 2
+    assert events[0]["mean_score"] == pytest.approx(0.8)
+    assert events[0]["end_sec"] == 60
+    assert summary["channel_totals"] == {"persistent_change": 5, "fast_motion": 1}
+    assert summary["false_positive_event_count"] == 5
+    assert summary["identified_false_positive_alert_count"] == 6
+    assert summary["false_positive_alerts_per_hour"] == pytest.approx(6 * 3600 / 122)
+    assert aggregate_suite([summary])["false_positive_alerts_per_hour"] == (
+        summary["false_positive_alerts_per_hour"]
+    )
+    assert summary["false_positive_frame_count"] == 4
+    assert summary["longest_false_positive_span_sec"] == 60
+    assert summary["false_positive_grouping_counts"] == {"incident_key": 5}
+
+
+@pytest.mark.parametrize(("types", "identity", "expected"), [
+    (("anomaly", "hybrid"), {"incident_key": "anomaly:appearance_anomaly:runtime:2"}, 1),
+    (("hybrid", "anomaly"), {"incident_key": "anomaly:appearance_anomaly:runtime:2"}, 1),
+    (("anomaly", "object"), {"incident_key": "anomaly:appearance_anomaly:runtime:2"}, 2),
+    (("anomaly", "hybrid"), {"incident_key": "anomaly:other:runtime:2"}, 2),
+    (("anomaly", "hybrid"), {"track_id": "anomaly:appearance_anomaly:runtime:2"}, 2),
+])
+def test_fp_grouping_shares_only_explicit_appearance_incidents(types, identity, expected):
+    result = _result([
+        {
+            "frame_index": i, "timestamp_sec": i, "decision": "fp", "alert_id": f"a{i}",
+            "camera_id": "cam", "zone_id": "east", "detection_type": detection_type,
+            **identity,
+        }
+        for i, detection_type in enumerate(types)
+    ], fps=1)
+    summary = summarize_clip_result(result, RegressionClip("neg", "negative", "cam"))
+    assert summary["false_positive_event_count"] == expected
+    assert summary["identified_false_positive_alert_count"] == 2
+    assert summary["channel_totals"] == {"anomaly": 2}
+    if expected == 1:
+        assert summary["false_positive_events"][0]["detection_type"] == "anomaly"
+
+
+def test_distinct_emitted_alerts_without_incident_do_not_merge_by_zone_group():
+    result = _result([
+        {
+            "frame_index": i, "timestamp_sec": i, "decision": "fp", "alert_id": key,
+            "zone_id": "east", "event_group_id": "group", "detection_type": "projectile",
+        }
+        for i, key in enumerate("abcdef")
+    ])
+    for record, camera, track in zip(result["frames"], "aabbaa", [1, 1, 1, 2, None, None]):
+        record["camera_id"] = camera
+        record["detected_objects"] = [{"track_id": track}]
+    events = false_positive_events(result)
+    assert [(event["grouping_basis"], event["frame_count"]) for event in events] == [
+        ("track_id", 2), ("track_id", 1), ("track_id", 1),
+        ("alert_id", 1), ("alert_id", 1),
+    ]
+
+
+def test_legacy_gap_cannot_bridge_other_scopes_and_frame_fraction_is_weighted():
+    # A single shared clock used to merge all 62 observations into one event.
+    burst = _result([
+        {
+            "frame_index": i * 59, "timestamp_sec": i * 59, "decision": "fp",
+            "detection_type": "projectile" if i % 2 else "persistent_change",
+        }
+        for i in range(62)
+    ], fps=1, total_frames=3600)
+    first = summarize_clip_result(burst, RegressionClip("x", "negative", "cam"))
+    clean = _result([
+        {"frame_index": i, "timestamp_sec": i, "decision": value}
+        for i, value in enumerate(["tn", "tn", "tp", "fn", "excluded", "unlabeled"])
+    ])
+    clean["frames"].append({"frame_index": 6, "decision": "fp", "score_eligible": False})
+    second = summarize_clip_result(clean, RegressionClip("y", "static_foreign", "cam"))
+    suite = aggregate_suite([first, second])
+    assert first["false_positive_events_per_hour"] == pytest.approx(62)
+    assert suite["false_positive_frame_count"] == 62
+    assert suite["normal_frame_count"] == 64
+    assert suite["false_positive_frame_fraction"] == pytest.approx(62 / 64)
+    assert suite["false_positive_grouping_counts"] == {"legacy_gap": 62}
+    assert suite["false_positive_alerts_per_hour"] is None
+    assert suite["acceptance"]["false_positive_rate"] == "fail"
 
 
 def test_false_positive_events_exclude_non_score_eligible_frames():
@@ -653,6 +772,8 @@ def test_summarize_clip_result_accepts_actual_evaluator_contract_payloads(tmp_pa
     result = _result([], total_frames=0)
     result.update({
         "scene_reference": {"reference_approved": True},
+        "spatial_review": {"reviewed": 3},
+        "fast_motion_review": {"observations": 7},
         "model_identity": _runtime_model_identity(
             pipeline,
             requested_path=model_path,
@@ -671,6 +792,8 @@ def test_summarize_clip_result_accepts_actual_evaluator_contract_payloads(tmp_pa
     )
 
     assert summary["model_identity"]["release_approved"] is True
+    assert summary["spatial_review"] == {"reviewed": 3}
+    assert summary["fast_motion_review"] == {"observations": 7}
     assert summary["production_parity"]["supported"] is True
     assert summary["candidate_confirmation_contract"] == {
         "available": True,
@@ -833,6 +956,7 @@ def test_release_acceptance_requires_complete_sufficient_production_corpus():
         "false_positive_rate": "pass",
         "event_recall": "pass",
         "static_foreign_recall": "pass",
+        "projectile_recall": "pass",
         "delay_p95": "pass",
         "scene_guard_coverage": "pass",
         "trusted_scene_reference": "pass",
@@ -852,8 +976,62 @@ def test_release_corpus_requires_projectile_events():
 
     assert suite["static_foreign_event_count"] == 20
     assert suite["projectile_event_count"] == 0
+    assert suite["projectile_event_recall"] is None
+    assert suite["acceptance"]["projectile_recall"] == "insufficient_data"
     assert suite["positive_corpus_sufficient"] is False
     assert suite["acceptance"]["corpus_sufficiency"] == "fail"
+
+
+def test_projectile_recall_fails_even_when_overall_recall_passes():
+    static = _release_ready_summary("static", positive_events=20)
+    fast = _release_ready_summary("fast", kind="projectile", positive_events=20)
+    fast["positive_events"]["events_hit"] = 18
+    clips = [static, fast]
+    suite = aggregate_suite(clips)
+    assert suite["acceptance"]["event_recall"] == "pass"
+    assert suite["acceptance"]["static_foreign_recall"] == "pass"
+    assert suite["acceptance"]["projectile_recall"] == "fail"
+    assert suite["projectile_event_recall"] == pytest.approx(0.9)
+    report = build_markdown_report({
+        "generated_at": "now", "suite": suite, "clips": clips, "status": "ok",
+    })
+    assert "| Projectile recall | >= 0.95 | 0.9000 | fail |" in report
+
+
+def test_diagnostic_review_is_visible_without_granting_event_credit():
+    clip = _release_ready_summary("fast", kind="projectile", positive_events=20)
+    clip["positive_events"]["events_hit"] = 18
+    clip["spatial_review"] = {"events": [{
+        "name": "low-contrast", "status": "wrong_location", "best_iou": 0.0,
+        "frame_index": 5, "alert_id": "a1",
+        "motion": {"observed_labeled_frames": 4, "selected_on_target_frames": 0,
+                   "comparable_labeled_pairs": 3, "displaced_on_target_pairs": 3},
+    }]}
+    clip["fast_motion_review"] = {
+        "full_rate_59fps": True, "states": {"compared": 3},
+        "selected_frames": 0, "displaced_frames": 3, "additional_motion_frames": 3,
+    }
+    clip["detection_shadow"] = {"trajectory_shadow": {
+        "state_counts": {"reviewed": 3}, "frames_without_stage": 1,
+        "frames_with_evidence": 2, "observation_counts": {"triple_gap": 2},
+        "stage_p95_ms": 0.3,
+    }}
+    suite = aggregate_suite([clip])
+    report = build_markdown_report({
+        "generated_at": "now", "suite": suite, "clips": [clip], "status": "ok",
+    })
+    assert "| fast | low-contrast | wrong_location | 0.0000 | 5 | a1 |" in report
+    assert "| fast | True | 3 | 0 | 3 | 3 | 0 | 0 |" in report
+    assert "| fast | low-contrast | 0 / 4 | 3 / 3 |" in report
+    assert "trajectory_shadow" in report and "triple_gap" in report
+    assert suite["acceptance"]["projectile_recall"] == "fail"
+
+
+def test_motion_aliases_match_the_timing_policy():
+    assert _equivalent_detection_types(()) == ()
+    assert _equivalent_detection_types(("fast_motion",)) == (
+        "fast_motion", "fast_projectile", "projectile",
+    )
 
 
 def test_release_corpus_requires_unique_source_sessions():
@@ -2016,7 +2194,10 @@ def test_main_summarizes_existing_eval_json(tmp_path):
     assert code == 0
     report = json.loads((out_dir / "regression_report.json").read_text(encoding="utf-8"))
     assert report["suite"]["false_positive_event_count"] == 1
-    assert (out_dir / "regression_report.md").is_file()
+    assert report["fp_grouping_policy"] == "argus.incident-or-alert.v1"
+    markdown = (out_dir / "regression_report.md").read_text(encoding="utf-8")
+    assert "## False Positive Burden" in markdown
+    assert "| All | 1 / 1 | 1.0000 | 0 | - | 0.0000 | legacy_gap=1 |" in markdown
 
 
 def test_cached_evaluation_requires_schema_existing_sources_and_matching_hashes(
@@ -2346,11 +2527,12 @@ def test_evaluate_clip_passes_explicit_scene_reference_to_pipeline(monkeypatch, 
     )
     clip = RegressionClip(
         "case",
-        "negative",
+        "static_foreign",
         "cam_a",
         video_path=video,
         scene_reference_path=reference,
         scene_reference_frame_index=17,
+        expected_detection_types=("persistent_change",),
     )
 
     _evaluate_clip(
@@ -2367,3 +2549,6 @@ def test_evaluate_clip_passes_explicit_scene_reference_to_pipeline(monkeypatch, 
 
     assert calls[0]["scene_reference_path"] == reference
     assert calls[0]["scene_reference_frame_index"] == 17
+    assert calls[0]["expected_detection_types"] == (
+        "new_object", "persistent_change", "scene_change",
+    )

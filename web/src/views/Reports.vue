@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ref, computed, onMounted } from 'vue'
-import { Card, Statistic, Row, Col, Select, Spin, Typography, Empty, Button, Radio, message } from 'ant-design-vue'
+import { Alert, Card, Statistic, Row, Col, Select, Spin, Typography, Empty, Button, Radio, message } from 'ant-design-vue'
 import { DownloadOutlined } from '@ant-design/icons-vue'
 import { use } from 'echarts/core'
 import { BarChart, LineChart, PieChart } from 'echarts/charts'
@@ -13,11 +13,14 @@ use([CanvasRenderer, BarChart, LineChart, PieChart, GridComponent, TooltipCompon
 import { getReportStats, getDailyTrend, getSeverityDist, getCameraDist, getFPTrend, downloadComplianceReport } from '../api/reports'
 import type { ReportStats } from '../types/api'
 import { SEVERITY_COLORS } from '../utils/colors'
+import { extractErrorMessage } from '../utils/error'
 
 const loading = ref(true)
 // Show skeleton only on first load; subsequent days-change refreshes keep
 // previous data visible while the inline <Spin> overlays it.
 const initialLoading = ref(true)
+const loadError = ref<string | null>(null)
+let fetchSeq = 0
 const days = ref(30)
 const stats = ref<ReportStats | null>(null)
 const trendData = ref<any>(null)
@@ -25,13 +28,21 @@ const severityData = ref<any>(null)
 const cameraData = ref<any>(null)
 const fpData = ref<any>(null)
 
+function resolveCssColor(varName: string, fallback: string): string {
+  if (typeof window === 'undefined' || typeof getComputedStyle !== 'function') return fallback
+  const value = getComputedStyle(document.documentElement).getPropertyValue(varName).trim()
+  return value || fallback
+}
+
 // Compliance report controls
 const complianceDays = ref(30)
 const complianceFormat = ref<'csv' | 'pdf'>('csv')
 const complianceLoading = ref(false)
 
 async function fetchAll() {
+  const seq = ++fetchSeq
   loading.value = true
+  loadError.value = null
   try {
     const [s, t, sev, cam, fp] = await Promise.all([
       getReportStats(days.value),
@@ -40,15 +51,20 @@ async function fetchAll() {
       getCameraDist(days.value),
       getFPTrend(days.value),
     ])
+    if (seq !== fetchSeq) return
     stats.value = s
     trendData.value = t
     severityData.value = sev
     cameraData.value = cam
     fpData.value = fp
-  } catch { /* interceptor handles */ }
-  finally {
-    loading.value = false
-    initialLoading.value = false
+  } catch (e) {
+    if (seq !== fetchSeq) return
+    loadError.value = extractErrorMessage(e, '加载报表统计数据失败')
+  } finally {
+    if (seq === fetchSeq) {
+      loading.value = false
+      initialLoading.value = false
+    }
   }
 }
 
@@ -74,16 +90,20 @@ const evidence = computed(() => stats.value?.evidence ?? null)
 const trendOption = computed(() => {
   if (!trendData.value) return {}
   const d = trendData.value
+  const ink3 = resolveCssColor('--ink-3', '#4b5563')
+  const ink4 = resolveCssColor('--ink-4', '#6b7280')
   return {
     tooltip: { trigger: 'axis' as const },
-    legend: { data: ['高', '中', '低', '提示'], textStyle: { color: 'var(--ink-3)' }, 
-    top: '3%', // 垂直居中
-    right: '3%', // 距离右侧10%的位置 
-    orient: 'horizontal', // 垂直布局（默认是水平布局）
+    legend: {
+      data: ['高', '中', '低', '提示'],
+      textStyle: { color: ink3 },
+      top: '3%',
+      right: '3%',
+      orient: 'horizontal',
     },
     grid: { left: 40, right: 16, top: 40, bottom: 24 },
-    xAxis: { type: 'category' as const, data: d.labels, axisLabel: { color: 'var(--ink-4)' } },
-    yAxis: { type: 'value' as const, axisLabel: { color: 'var(--ink-4)' }, minInterval: 1 },
+    xAxis: { type: 'category' as const, data: d.labels, axisLabel: { color: ink4 } },
+    yAxis: { type: 'value' as const, axisLabel: { color: ink4 }, minInterval: 1 },
     series: [
       { name: '高', type: 'bar' as const, stack: 'total', data: d.high, color: SEVERITY_COLORS.high },
       { name: '中', type: 'bar' as const, stack: 'total', data: d.medium, color: SEVERITY_COLORS.medium },
@@ -96,17 +116,20 @@ const trendOption = computed(() => {
 const severityOption = computed(() => {
   if (!severityData.value) return {}
   const d = severityData.value
+  const ink3 = resolveCssColor('--ink-3', '#4b5563')
   return {
     tooltip: { trigger: 'item' as const },
-    legend: { bottom: 0, textStyle: { color: 'var(--ink-3)' },
-      top: '3%', // 垂直居中
-      right: '3%', // 距离右侧10%的位置 
-      orient: 'horizontal', // 垂直布局（默认是水平布局） 
+    legend: {
+      bottom: 0,
+      textStyle: { color: ink3 },
+      top: '3%',
+      right: '3%',
+      orient: 'horizontal',
     },
     series: [{
       type: 'pie' as const,
       radius: ['40%', '70%'],
-      label: { color: 'var(--ink-3)' },
+      label: { color: ink3 },
       data: [
         { value: d.high, name: '高', itemStyle: { color: SEVERITY_COLORS.high } },
         { value: d.medium, name: '中', itemStyle: { color: SEVERITY_COLORS.medium } },
@@ -120,11 +143,12 @@ const severityOption = computed(() => {
 const cameraOption = computed(() => {
   if (!cameraData.value?.cameras?.length) return {}
   const cams = cameraData.value.cameras
+  const ink4 = resolveCssColor('--ink-4', '#6b7280')
   return {
     tooltip: { trigger: 'axis' as const },
     grid: { left: 100, right: 24, top: 8, bottom: 24 },
-    xAxis: { type: 'value' as const, axisLabel: { color: 'var(--ink-4)' }, minInterval: 1 },
-    yAxis: { type: 'category' as const, data: cams.map((c: any) => c.camera_id), axisLabel: { color: 'var(--ink-4)' } },
+    xAxis: { type: 'value' as const, axisLabel: { color: ink4 }, minInterval: 1 },
+    yAxis: { type: 'category' as const, data: cams.map((c: any) => c.camera_id), axisLabel: { color: ink4 } },
     series: [{ type: 'bar' as const, data: cams.map((c: any) => c.count), color: '#4fc3f7' }],
   }
 })
@@ -132,11 +156,12 @@ const cameraOption = computed(() => {
 const fpOption = computed(() => {
   if (!fpData.value) return {}
   const d = fpData.value
+  const ink4 = resolveCssColor('--ink-4', '#6b7280')
   return {
     tooltip: { trigger: 'axis' as const, formatter: '{b}: {c}%' },
     grid: { left: 40, right: 16, top: 16, bottom: 24 },
-    xAxis: { type: 'category' as const, data: d.labels, axisLabel: { color: 'var(--ink-4)' } },
-    yAxis: { type: 'value' as const, max: 100, axisLabel: { color: 'var(--ink-4)', formatter: '{value}%' } },
+    xAxis: { type: 'category' as const, data: d.labels, axisLabel: { color: ink4 } },
+    yAxis: { type: 'value' as const, max: 100, axisLabel: { color: ink4, formatter: '{value}%' } },
     series: [{
       type: 'line' as const,
       data: d.rates,
@@ -183,6 +208,18 @@ const fpOption = computed(() => {
         </Button>
       </div>
     </Card>
+
+    <Alert
+      v-if="loadError"
+      type="error"
+      :message="loadError"
+      show-icon
+      style="margin-bottom: 12px"
+    >
+      <template #action>
+        <Button size="small" :loading="loading" @click="fetchAll">重试</Button>
+      </template>
+    </Alert>
 
     <ContentSkeleton v-if="initialLoading" type="card" :rows="6" />
     <Spin v-else :spinning="loading">

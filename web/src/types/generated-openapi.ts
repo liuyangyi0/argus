@@ -215,6 +215,18 @@ export type ApiEnvelope_CameraSourceResponse_ = {
   msg: string
 }
 
+export type ApiEnvelope_CameraSurfacesResponse_ = {
+  code: number
+  data: (CameraSurfacesResponse) | (null)
+  msg: string
+}
+
+export type ApiEnvelope_DetectionParamsConfigResponse_ = {
+  code: number
+  data: (DetectionParamsConfigResponse) | (null)
+  msg: string
+}
+
 export type ApiEnvelope_DetectionReadinessResponse_ = {
   code: number
   data: (DetectionReadinessResponse) | (null)
@@ -224,6 +236,12 @@ export type ApiEnvelope_DetectionReadinessResponse_ = {
 export type ApiEnvelope_LivenessResponse_ = {
   code: number
   data: (LivenessResponse) | (null)
+  msg: string
+}
+
+export type ApiEnvelope_NotificationsConfigResponse_ = {
+  code: number
+  data: (NotificationsConfigResponse) | (null)
   msg: string
 }
 
@@ -548,6 +566,13 @@ export type CameraSummaryResponse = {
   stats: (CameraStatsResponse) | (null)
 }
 
+export type CameraSurfacesResponse = {
+  camera_id: string
+  reference_size: (Array<number>) | (null)
+  regions: Array<SurfaceRegionResponse>
+  state: "collecting" | "confirmed" | "candidate" | "empty" | "disabled" | "unavailable"
+}
+
 export type ClassifierVocabularyRequest = {
   high_risk_labels?: (Array<string>) | (null)
   low_risk_labels?: (Array<string>) | (null)
@@ -566,6 +591,18 @@ export type CrossCameraUpdateRequest = {
   max_age_seconds?: (number) | (null)
   overlap_pairs?: (Array<CrossCameraPairEntry>) | (null)
   uncorroborated_severity_downgrade?: (number) | (null)
+}
+
+export type DetectionParamsConfigResponse = {
+  anomaly_threshold: number
+  sev_high: number
+  sev_info: number
+  sev_low: number
+  sev_medium: number
+  supp_cam: number
+  supp_zone: number
+  temp_gap: number
+  temp_overlap: number
 }
 
 export type DetectionReadinessResponse = {
@@ -644,6 +681,12 @@ export type ModuleToggleRequest = {
 export type NormalSource = {
   annotations: string
   video: string
+}
+
+export type NotificationsConfigResponse = {
+  webhook_enabled: boolean
+  webhook_timeout: number
+  webhook_url: string
 }
 
 export type ProfileApprovalRequest = {
@@ -940,6 +983,13 @@ export type StrictBaselineRequest = {
   max_images?: number
   sample_every?: number
   sources: Array<NormalSource>
+}
+
+export type SurfaceRegionResponse = {
+  carried?: (boolean) | (null)
+  id: string
+  material: string
+  polygon: Array<Array<number>>
 }
 
 export type TaskBundleCreateRequest = {
@@ -1291,7 +1341,9 @@ export type WorkflowSummary = {
 
 export type ZoneBulkItem = {
   anomaly_threshold?: number
+  name?: (string) | (null)
   priority?: string
+  require_corroboration?: boolean
   vertices: Array<{
   [key: string]: unknown
 }>
@@ -1305,6 +1357,7 @@ export type ZoneCreateRequest = {
   name: string
   polygon: Array<Array<unknown>>
   priority?: string
+  require_corroboration?: boolean
   zone_id: string
   zone_type?: string
 }
@@ -1466,9 +1519,7 @@ export interface CoreApiOperations {
   }
   "GET /api/analysis-tasks/{task_id}/events/{event_id}/evidence": {
     request: void
-    response: (ApiEnvelope) & ({
-  data?: (unknown) | (null)
-})
+    response: Blob
   }
   "GET /api/analysis-tasks/{task_id}/events/{event_id}/replay": {
     request: void
@@ -1704,6 +1755,10 @@ export interface CoreApiOperations {
     request: void
     response: Blob
   }
+  "GET /api/cameras/{camera_id}/surfaces": {
+    request: void
+    response: ApiEnvelope_CameraSurfacesResponse_
+  }
   "POST /api/cameras/{camera_id}/test-connection": {
     request: void
     response: (ApiEnvelope) & ({
@@ -1764,6 +1819,10 @@ export interface CoreApiOperations {
   data?: (unknown) | (null)
 })
   }
+  "GET /api/config/detection-params": {
+    request: void
+    response: ApiEnvelope_DetectionParamsConfigResponse_
+  }
   "POST /api/config/detection-params": {
     request: void
     response: (ApiEnvelope) & ({
@@ -1787,6 +1846,10 @@ export interface CoreApiOperations {
     response: (ApiEnvelope) & ({
   data?: (unknown) | (null)
 })
+  }
+  "GET /api/config/notifications": {
+    request: void
+    response: ApiEnvelope_NotificationsConfigResponse_
   }
   "POST /api/config/notifications": {
     request: void

@@ -47,11 +47,13 @@ class FeedbackManager:
         baselines_dir: str | Path = "data/baselines",
         alerts_dir: str | Path = "data/alerts",
         config: FeedbackConfig | None = None,
+        lifecycle: object | None = None,
     ):
         self._db = database
         self._baselines_dir = Path(baselines_dir)
         self._alerts_dir = Path(alerts_dir)
         self._config = config or FeedbackConfig()
+        self._lifecycle = lifecycle
         self._file_lock = threading.Lock()
 
     # ── Core feedback submission ──
@@ -224,7 +226,10 @@ class FeedbackManager:
                         "submitted_by": fb.submitted_by,
                     }
                     meta_path = dst.with_suffix(".meta.json")
-                    meta_path.write_text(json.dumps(meta, indent=2, ensure_ascii=False))
+                    meta_path.write_text(
+                        json.dumps(meta, indent=2, ensure_ascii=False),
+                        encoding="utf-8",
+                    )
                     copied += 1
 
         if copied:
@@ -273,8 +278,41 @@ class FeedbackManager:
             list(current_dir.glob("*.png")) + list(current_dir.glob("*.jpg"))
         ) if current_dir.is_dir() else []
 
+        # Resolve lifecycle: prefer baseline_manager's lifecycle, fall back to self._lifecycle
+        lifecycle = getattr(baseline_manager, "_lifecycle", None) or self._lifecycle
+
         # Create new version (registered as Draft via lifecycle)
-        new_version_dir = baseline_manager.create_new_version(camera_id, zone_id)
+        try:
+            new_version_dir = baseline_manager.create_new_version(camera_id, zone_id)
+        except ValueError as exc:
+            logger.warning(
+                "feedback.fp_merge_rejected",
+                camera_id=camera_id,
+                zone_id=zone_id,
+                error=str(exc),
+            )
+            return {"error": str(exc), "fp_count": 0}
+
+        if lifecycle is not None:
+            existing_rec = lifecycle.get_version(camera_id, zone_id, new_version_dir.name)
+            if existing_rec is not None and existing_rec.state == BaselineState.ACTIVE:
+                msg = (
+                    f"Cannot write to Active baseline "
+                    f"{camera_id}/{zone_id}/{new_version_dir.name}. "
+                    "Active baselines are immutable."
+                )
+                logger.warning(
+                    "feedback.fp_merge_active_rejected",
+                    camera_id=camera_id,
+                    zone_id=zone_id,
+                    version=new_version_dir.name,
+                )
+                return {
+                    "error": msg,
+                    "version": new_version_dir.name,
+                    "state": BaselineState.ACTIVE,
+                    "fp_count": 0,
+                }
 
         # Copy current baseline images
         idx = 0
@@ -318,8 +356,7 @@ class FeedbackManager:
                 total_after = len(selected)
 
         # Update lifecycle record with final count
-        lifecycle = getattr(baseline_manager, "_lifecycle", None)
-        if lifecycle:
+        if lifecycle is not None:
             lifecycle.register_version(
                 camera_id, zone_id, new_version_dir.name,
                 image_count=total_after,
@@ -353,6 +390,7 @@ class FeedbackManager:
         total = len(alerts)
         acknowledged = sum(1 for a in alerts if a.acknowledged)
         false_positives = sum(1 for a in alerts if a.false_positive)
+        unreviewed = sum(1 for a in alerts if not a.acknowledged and not a.false_positive)
         fp_rate = false_positives / total if total > 0 else 0
 
         # New queue-based summary
@@ -363,7 +401,7 @@ class FeedbackManager:
             "acknowledged": acknowledged,
             "false_positives": false_positives,
             "false_positive_rate": round(fp_rate, 4),
-            "unreviewed": total - acknowledged - false_positives,
+            "unreviewed": unreviewed,
             "feedback_queue": queue_summary,
         }
 
@@ -377,17 +415,21 @@ class FeedbackManager:
         Uses a temp file for the copy to minimize lock hold time — the lock
         only guards the exists-check and atomic rename.
         """
-        tmp = dst.with_suffix(".tmp")
-        shutil.copy2(src, tmp)
+        tmp = dst.parent / f"{dst.name}.{uuid.uuid4().hex}.tmp"
         meta_path = dst.with_suffix(".meta.json")
         meta_text = json.dumps(meta, indent=2, ensure_ascii=False)
 
-        with self._file_lock:
-            if dst.exists():
-                tmp.unlink(missing_ok=True)
-                return
-            tmp.rename(dst)
-            meta_path.write_text(meta_text)
+        try:
+            shutil.copy2(src, tmp)
+            with self._file_lock:
+                if dst.exists():
+                    tmp.unlink(missing_ok=True)
+                    return
+                tmp.rename(dst)
+                meta_path.write_text(meta_text, encoding="utf-8")
+        except Exception:
+            tmp.unlink(missing_ok=True)
+            raise
 
         logger.debug(log_event, feedback_id=feedback_id, dst=str(dst))
 

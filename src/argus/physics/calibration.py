@@ -93,9 +93,11 @@ class CameraCalibration:
         self._pool_z = pool_surface_z_mm
 
         # Precompute projection matrix P = K @ [R | t]
-        self._K = self._data.camera_matrix
-        self._R = self._data.rotation_matrix
-        self._t = self._data.translation_vector.reshape(3, 1)
+        self._K = np.asarray(self._data.camera_matrix, dtype=np.float64)
+        self._R = np.asarray(self._data.rotation_matrix, dtype=np.float64)
+        self._t = np.asarray(self._data.translation_vector, dtype=np.float64).reshape(3, 1)
+        self._dist = np.asarray(self._data.dist_coeffs, dtype=np.float64)
+        self._rvec, _ = cv2.Rodrigues(self._R)
         self._Rt = np.hstack([self._R, self._t])  # 3x4
         self._P = self._K @ self._Rt  # 3x4 projection matrix
 
@@ -158,18 +160,41 @@ class CameraCalibration:
             return WorldPoint(x_mm=float(origin[0]), y_mm=float(origin[1]), z_mm=z_plane)
 
         t_param = (z_plane - origin[2]) / dz
+        if t_param <= 0.0:
+            raise ValueError(
+                f"Ray from pixel ({px}, {py}) intersects plane Z={z_plane} "
+                f"behind camera (t={t_param})"
+            )
         world = origin + t_param * ray_world
 
         return WorldPoint(x_mm=float(world[0]), y_mm=float(world[1]), z_mm=z_plane)
 
     def world_to_pixel(self, x_mm: float, y_mm: float, z_mm: float) -> tuple[float, float]:
-        """Project a world point back to image pixel coordinates."""
-        pt = np.array([x_mm, y_mm, z_mm, 1.0])
-        projected = self._P @ pt  # homogeneous image coords
-        if abs(projected[2]) < 1e-9:
-            return 0.0, 0.0
-        px = projected[0] / projected[2]
-        py = projected[1] / projected[2]
+        """Project a world point back to image pixel coordinates.
+
+        Rejects points on or behind the camera image plane (``z_cam <= 0``)
+        and applies lens distortion via ``cv2.projectPoints`` when
+        ``dist_coeffs`` is non-zero.
+        """
+        pt_world = np.array([[x_mm], [y_mm], [z_mm]], dtype=np.float64)
+        pt_cam = self._R @ pt_world + self._t
+        z_cam = float(pt_cam[2, 0])
+        if not np.isfinite(z_cam) or z_cam <= 1e-9:
+            raise ValueError(
+                f"World point ({x_mm}, {y_mm}, {z_mm}) is behind or on the "
+                f"camera plane (z_cam={z_cam})"
+            )
+
+        if np.any(self._dist != 0):
+            obj_pt = np.array([[[float(x_mm), float(y_mm), float(z_mm)]]], dtype=np.float64)
+            img_pts, _ = cv2.projectPoints(
+                obj_pt, self._rvec, self._t, self._K, self._dist,
+            )
+            return float(img_pts[0, 0, 0]), float(img_pts[0, 0, 1])
+
+        projected = self._K @ pt_cam
+        px = projected[0, 0] / projected[2, 0]
+        py = projected[1, 0] / projected[2, 0]
         return float(px), float(py)
 
     def pixel_distance_to_mm(self, px1: float, py1: float, px2: float, py2: float) -> float:
@@ -204,10 +229,18 @@ class CalibrationTool:
     def add_frame(self, frame: np.ndarray) -> bool:
         """Detect checkerboard corners in *frame* and store them.
 
-        Returns True if corners were found.
+        Returns True if corners were found and the frame resolution matches
+        any previously accepted frames.
         """
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) if len(frame.shape) == 3 else frame
-        self._image_size = (gray.shape[1], gray.shape[0])
+        frame_size = (int(gray.shape[1]), int(gray.shape[0]))
+        if self._image_size is not None and frame_size != self._image_size:
+            logger.warning(
+                "calibration_tool.resolution_mismatch",
+                expected=self._image_size,
+                actual=frame_size,
+            )
+            return False
 
         found, corners = cv2.findChessboardCorners(gray, self._board_size, None)
         if not found:
@@ -225,6 +258,8 @@ class CalibrationTool:
             * self._square_mm
         )
 
+        if self._image_size is None:
+            self._image_size = frame_size
         self._obj_points.append(obj_p)
         self._img_points.append(corners)
         logger.info("calibration_tool.frame_added", count=len(self._obj_points))

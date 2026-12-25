@@ -258,7 +258,7 @@ class TestWebSocketBroadcaster:
             assert d._on_alert_ws is not None
 
             d.dispatch(make_alert(severity=AlertSeverity.HIGH))
-            time.sleep(0.05)  # let background db worker finish
+            d.flush_db_queue()
 
             topics = [t for t, _ in captured]
             assert "alerts" in topics  # main alert push

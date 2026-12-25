@@ -217,11 +217,14 @@ function scheduleReleaseOperationRefresh(operation: ReleaseOperation): boolean {
   }
   const timer = setTimeout(async () => {
     releaseOperationTimers.delete(operation.operation_id)
+    if (releaseTrackingDisposed) return
     try {
       const current = await getReleaseOperation(operation.operation_id)
+      if (releaseTrackingDisposed) return
       scheduleReleaseOperationRefresh(current)
       if (current.status !== 'pending') emit('changed')
     } catch {
+      if (releaseTrackingDisposed) return
       // Keep the accepted operation visible. The WS channel and the next
       // explicit registry refresh remain independent recovery paths.
       scheduleReleaseOperationRefresh(operation)
@@ -231,11 +234,15 @@ function scheduleReleaseOperationRefresh(operation: ReleaseOperation): boolean {
   return true
 }
 
+const transitionTimers = new Map<string, ReturnType<typeof setTimeout>>()
+
 onUnmounted(() => {
   ++rollbackGeneration
   releaseTrackingDisposed = true
   for (const timer of releaseOperationTimers.values()) clearTimeout(timer)
   releaseOperationTimers.clear()
+  for (const timer of transitionTimers.values()) clearTimeout(timer)
+  transitionTimers.clear()
 })
 
 // The durable registry read carries the latest operation, including commands
@@ -288,15 +295,20 @@ useWebSocket({
     const stageLabel = (s: string) => STAGE_MAP[s]?.text || s || '?'
     message.info(`模型 ${shortVid(vid)} 进入 ${stageLabel(to)} 阶段`)
     // 记录此行的过渡事件,触发 stepper 流光 1.2s,然后清除并刷新表格
-    transitioningEvents[vid] = { from, to, ts: Date.now() }
-    setTimeout(() => {
-      const cur = transitioningEvents[vid]
+    const eventTs = Date.now()
+    transitioningEvents[vid] = { from, to, ts: eventTs }
+    const existingTransitionTimer = transitionTimers.get(vid)
+    if (existingTransitionTimer) clearTimeout(existingTransitionTimer)
+    const transitionTimer = setTimeout(() => {
+      transitionTimers.delete(vid)
+      if (releaseTrackingDisposed) return
       // 只有当事件还是同一次过渡时才清除(避免短时间内多次过渡互相覆盖)
-      if (cur && cur.ts === transitioningEvents[vid]?.ts) {
+      if (transitioningEvents[vid]?.ts === eventTs) {
         delete transitioningEvents[vid]
       }
       emit('changed')
     }, FLOW_DURATION_MS)
+    transitionTimers.set(vid, transitionTimer)
   },
 })
 

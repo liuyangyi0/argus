@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, nextTick, onActivated, onDeactivated, onMounted, onUnmounted, ref, watch } from 'vue'
 import { storeToRefs } from 'pinia'
 import { useRoute, useRouter } from 'vue-router'
 import { Button } from 'ant-design-vue'
@@ -146,7 +146,7 @@ function showDetail(record: any) {
     try {
       const detail = await getAlert(alertId)
       if (seq !== detailFetchSeq || selectedAlert.value?.alert_id !== alertId) return
-      if (detail) {
+      if (detail && selectedAlert.value) {
         selectedAlert.value = { ...selectedAlert.value, ...detail }
       }
     } catch (e) {
@@ -202,14 +202,46 @@ function handleKeydown(e: KeyboardEvent) {
   }
 }
 
+const isPageActive = ref(true)
+let keydownBound = false
+
+function bindKeydown() {
+  if (keydownBound) return
+  document.addEventListener('keydown', handleKeydown)
+  keydownBound = true
+}
+
+function unbindKeydown() {
+  if (!keydownBound) return
+  document.removeEventListener('keydown', handleKeydown)
+  keydownBound = false
+}
+
 onMounted(async () => {
+  isPageActive.value = true
+  bindKeydown()
   await fetchData()
   // Support URL query: ?id=xxx to auto-open alert detail
   await selectAlertById(routeAlertId())
-  document.addEventListener('keydown', handleKeydown)
+})
+
+onActivated(() => {
+  isPageActive.value = true
+  bindKeydown()
+  const alertId = routeAlertId()
+  if (alertId && selectedAlert.value?.alert_id !== alertId) {
+    void selectAlertById(alertId)
+  }
+})
+
+onDeactivated(() => {
+  isPageActive.value = false
+  unbindKeydown()
 })
 
 watch(() => route.query.id, (id) => {
+  if (!isPageActive.value) return
+  if (route.name !== undefined && route.name !== 'alerts') return
   const alertId = typeof id === 'string' ? id : ''
   if (alertId) {
     void selectAlertById(alertId)
@@ -219,7 +251,8 @@ watch(() => route.query.id, (id) => {
 })
 
 onUnmounted(() => {
-  document.removeEventListener('keydown', handleKeydown)
+  isPageActive.value = false
+  unbindKeydown()
 })
 </script>
 

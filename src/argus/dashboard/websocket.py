@@ -44,6 +44,7 @@ logger = structlog.get_logger()
 
 WS_SCHEMA_VERSION = 1
 CONTROL_TOPIC = "control"
+_MAX_WS_MESSAGE_BYTES = 64 * 1024
 
 VALID_TOPICS = frozenset({
     "health", "cameras", "alerts", "tasks", "wall", "degradation", "heatmap",
@@ -442,6 +443,20 @@ class ConnectionManager:
         try:
             while True:
                 raw = await client.websocket.receive_text()
+                if len(raw.encode("utf-8")) > _MAX_WS_MESSAGE_BYTES:
+                    logger.warning(
+                        "ws.message_too_large",
+                        client_id=client.client_id,
+                        size_bytes=len(raw.encode("utf-8")),
+                    )
+                    try:
+                        await client.websocket.close(
+                            code=1009,
+                            reason="Message too large",
+                        )
+                    except Exception:
+                        pass
+                    break
                 try:
                     msg = json.loads(raw)
                 except (json.JSONDecodeError, TypeError):
@@ -467,7 +482,7 @@ class ConnectionManager:
         client: _ClientConnection,
         msg: dict[str, Any],
     ) -> None:
-        if not self._client_identity_is_current(client):
+        if not await self._check_client_identity_is_current(client):
             await self.disconnect(client.client_id)
             return
         client.subscription_generation += 1
@@ -657,6 +672,14 @@ class ConnectionManager:
             and identity.get("role") == client.role
         )
 
+    async def _check_client_identity_is_current(
+        self,
+        client: _ClientConnection,
+    ) -> bool:
+        if client.identity_resolver is None:
+            return True
+        return await asyncio.to_thread(self._client_identity_is_current, client)
+
     async def _handle_unsubscribe(
         self,
         client: _ClientConnection,
@@ -791,7 +814,7 @@ class ConnectionManager:
                 client_id: str,
                 client: _ClientConnection,
             ) -> str | None:
-                if not self._client_identity_is_current(client):
+                if not await self._check_client_identity_is_current(client):
                     return client_id
                 # If no pong received within 2x heartbeat interval, consider dead
                 if (

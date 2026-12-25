@@ -38,13 +38,13 @@ export const createUser = (data: CreateUserPayload) =>
   api.post('/users/json', data).then(u) as Promise<{ user: UserItem }>
 
 export const updateUser = (username: string, data: UpdateUserPayload) =>
-  api.put(`/users/${username}/json`, data).then(u) as Promise<{ user: UserItem }>
+  api.put(`/users/${encodeURIComponent(username)}/json`, data).then(u) as Promise<{ user: UserItem }>
 
 export const deleteUser = (username: string) =>
-  api.delete(`/users/${username}/json`).then(u) as Promise<{ username: string }>
+  api.delete(`/users/${encodeURIComponent(username)}/json`).then(u) as Promise<{ username: string }>
 
 export const toggleUserActive = (username: string) =>
-  api.post(`/users/${username}/toggle-active/json`).then(u) as Promise<{ username: string; active: boolean }>
+  api.post(`/users/${encodeURIComponent(username)}/toggle-active/json`).then(u) as Promise<{ username: string; active: boolean }>
 
 export const getAuditLogs = (params?: { page?: number; page_size?: number; user?: string; action?: string }) =>
   api

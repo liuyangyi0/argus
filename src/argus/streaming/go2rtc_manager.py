@@ -212,10 +212,18 @@ class Go2RTCManager:
         self._stdout_thread: threading.Thread | None = None
         self._auto_config_dir = config_dir is None  # track for cleanup
         self._replace_stale_process = replace_stale_process
+        self._http_lock = threading.RLock()
         self._http = httpx.Client(base_url=self._base_url, timeout=5.0)
 
         # Safety net: ensure cleanup even on unexpected interpreter shutdown
         atexit.register(self.close)
+
+    def _get_http_lock(self) -> threading.RLock:
+        lock = getattr(self, "_http_lock", None)
+        if lock is None:
+            lock = threading.RLock()
+            self._http_lock = lock
+        return lock
 
     # ------------------------------------------------------------------
     # Config generation
@@ -242,6 +250,7 @@ class Go2RTCManager:
                 for k, v in streams.items()
             }
 
+        self._config_dir.mkdir(parents=True, exist_ok=True)
         config_path = self._config_dir / "go2rtc.json"
         config_path.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
         logger.info(
@@ -258,7 +267,8 @@ class Go2RTCManager:
     def _kill_stale_process(self) -> None:
         """Kill any orphaned go2rtc still occupying our API port."""
         try:
-            resp = self._http.get("/api", timeout=2)
+            with self._get_http_lock():
+                resp = self._http.get("/api", timeout=2)
             if not self._replace_stale_process:
                 raise RuntimeError(
                     "go2rtc API port "
@@ -269,7 +279,8 @@ class Go2RTCManager:
                 logger.warning("go2rtc.killing_stale", port=self.api_port)
                 # Try graceful exit via API first
                 try:
-                    self._http.post("/api/exit", timeout=2)
+                    with self._get_http_lock():
+                        self._http.post("/api/exit", timeout=2)
                 except Exception:
                     logger.debug("go2rtc.graceful_exit_failed", exc_info=True)
                 time.sleep(1)
@@ -280,9 +291,16 @@ class Go2RTCManager:
                             ["netstat", "-ano"],
                             capture_output=True, text=True, timeout=5,
                         )
+                        port_suffix = f":{self.api_port}"
                         for line in result.stdout.splitlines():
-                            if f":{self.api_port}" in line and "LISTENING" in line:
-                                pid = line.strip().split()[-1]
+                            parts = line.split()
+                            if (
+                                len(parts) >= 5
+                                and "LISTENING" in parts
+                                and parts[1].endswith(port_suffix)
+                                and parts[-1].isdigit()
+                            ):
+                                pid = parts[-1]
                                 subprocess.run(
                                     ["taskkill", "/F", "/PID", pid],
                                     capture_output=True, timeout=5,
@@ -321,10 +339,12 @@ class Go2RTCManager:
             logger.warning("go2rtc.already_running", pid=self._process.pid)
             return
 
-        # Re-create HTTP client if it was closed (e.g. after close() or crash)
-        if self._http.is_closed:
-            self._http = httpx.Client(base_url=self._base_url, timeout=5.0)
-            self._closed = False
+        # Re-create HTTP client and config dir if closed (e.g. after close() or crash)
+        with self._get_http_lock():
+            if self._http.is_closed:
+                self._http = httpx.Client(base_url=self._base_url, timeout=5.0)
+                self._closed = False
+        self._config_dir.mkdir(parents=True, exist_ok=True)
 
         # Kill orphaned go2rtc from a previous run that wasn't cleaned up
         self._kill_stale_process()
@@ -369,25 +389,37 @@ class Go2RTCManager:
 
     def stop(self) -> None:
         """Stop the go2rtc process gracefully."""
-        if self._process is None:
-            return
+        proc = self._process
+        if proc is not None:
+            if proc.poll() is not None:
+                logger.info("go2rtc.already_stopped", returncode=proc.returncode)
+            else:
+                logger.info("go2rtc.stopping", pid=proc.pid)
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    logger.warning("go2rtc.force_kill", pid=proc.pid)
+                    proc.kill()
+                    proc.wait(timeout=3)
+                logger.info("go2rtc.stopped")
 
-        if self._process.poll() is not None:
-            logger.info("go2rtc.already_stopped", returncode=self._process.returncode)
+            stdout = getattr(proc, "stdout", None)
+            if stdout is not None and hasattr(stdout, "close"):
+                try:
+                    stdout.close()
+                except Exception:
+                    logger.debug("go2rtc.stdout_close_failed", exc_info=True)
             self._process = None
-            return
 
-        logger.info("go2rtc.stopping", pid=self._process.pid)
-        self._process.terminate()
-        try:
-            self._process.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            logger.warning("go2rtc.force_kill", pid=self._process.pid)
-            self._process.kill()
-            self._process.wait(timeout=3)
-
-        self._process = None
-        logger.info("go2rtc.stopped")
+        stdout_thread = self._stdout_thread
+        if (
+            stdout_thread is not None
+            and stdout_thread.is_alive()
+            and stdout_thread is not threading.current_thread()
+        ):
+            stdout_thread.join(timeout=2.0)
+        self._stdout_thread = None
 
     @property
     def running(self) -> bool:
@@ -397,11 +429,23 @@ class Go2RTCManager:
         """Poll the health endpoint until go2rtc is responsive."""
         deadline = time.monotonic() + _HEALTH_POLL_TIMEOUT
         while time.monotonic() < deadline:
+            proc = getattr(self, "_process", None)
+            if proc is not None and proc.poll() is not None:
+                raise RuntimeError(
+                    f"go2rtc exited prematurely with code {proc.returncode}"
+                )
             try:
-                resp = self._http.get("/api")
+                with self._get_http_lock():
+                    resp = self._http.get("/api")
                 if resp.status_code == 200:
                     break
-            except httpx.ConnectError:
+            except (
+                httpx.ConnectError,
+                httpx.ConnectTimeout,
+                httpx.ReadTimeout,
+                httpx.RemoteProtocolError,
+                httpx.TimeoutException,
+            ):
                 pass
             time.sleep(_HEALTH_POLL_INTERVAL)
         else:
@@ -409,16 +453,31 @@ class Go2RTCManager:
                 f"go2rtc API did not become ready within {_HEALTH_POLL_TIMEOUT}s"
             )
 
-        self._wait_for_tcp_listener("rtsp", self.rtsp_port, deadline)
+        self._wait_for_tcp_listener(
+            "rtsp",
+            self.rtsp_port,
+            deadline,
+            process=getattr(self, "_process", None),
+        )
 
     @staticmethod
-    def _wait_for_tcp_listener(label: str, port: int, deadline: float) -> None:
+    def _wait_for_tcp_listener(
+        label: str,
+        port: int,
+        deadline: float,
+        *,
+        process: subprocess.Popen | None = None,
+    ) -> None:
         """Wait until a local go2rtc TCP listener is accepting connections."""
         if port <= 0:
             return
 
         last_error: Exception | None = None
         while time.monotonic() < deadline:
+            if process is not None and process.poll() is not None:
+                raise RuntimeError(
+                    f"go2rtc exited prematurely with code {process.returncode}"
+                )
             try:
                 with socket.create_connection(("127.0.0.1", port), timeout=0.5):
                     return
@@ -472,22 +531,25 @@ class Go2RTCManager:
         source:
             Source URL, e.g. ``rtsp://192.0.2.10:554/stream1``.
         """
-        resp = self._http.put(
-            "/api/streams",
-            params={"name": name, "src": source},
-        )
+        with self._get_http_lock():
+            resp = self._http.put(
+                "/api/streams",
+                params={"name": name, "src": source},
+            )
         resp.raise_for_status()
         logger.info("go2rtc.stream_added", name=name, source=source)
 
     def remove_stream(self, name: str) -> None:
         """Remove a stream by name."""
-        resp = self._http.delete("/api/streams", params={"name": name})
+        with self._get_http_lock():
+            resp = self._http.delete("/api/streams", params={"name": name})
         resp.raise_for_status()
         logger.info("go2rtc.stream_removed", name=name)
 
     def list_streams(self) -> dict[str, Any]:
         """Return all registered streams and their state."""
-        resp = self._http.get("/api/streams")
+        with self._get_http_lock():
+            resp = self._http.get("/api/streams")
         resp.raise_for_status()
         return resp.json()
 
@@ -555,11 +617,14 @@ class Go2RTCManager:
 
     def _drain_stdout(self) -> None:
         """Read go2rtc stdout until EOF, forwarding lines to the logger."""
-        assert self._process is not None and self._process.stdout is not None
+        proc = self._process
+        stdout = getattr(proc, "stdout", None) if proc is not None else None
+        if stdout is None:
+            return
         try:
-            for line in self._process.stdout:
+            for line in stdout:
                 logger.debug("go2rtc.output", line=line.rstrip())
-        except ValueError:
+        except (ValueError, OSError):
             pass  # stdout closed
 
     _closed = False
@@ -571,7 +636,8 @@ class Go2RTCManager:
         self._closed = True
         self.stop()
         try:
-            self._http.close()
+            with self._get_http_lock():
+                self._http.close()
         except Exception:
             logger.debug("go2rtc.http_client_close_failed", exc_info=True)
         # Clean up auto-created temp config directory

@@ -135,9 +135,9 @@
             </div>
 
             <div class="action-group">
-              <a-button type="primary" block>查看实时视频</a-button>
-              <a-button block>查看历史录像</a-button>
-              <a-button danger block v-if="selectedCamera.status === 'alarm'">
+              <a-button type="primary" block @click="openLiveCameras">查看实时视频</a-button>
+              <a-button block @click="openAlertHistory">查看历史录像</a-button>
+              <a-button danger block v-if="selectedCamera.status === 'alarm'" @click="openAlertHistory">
                 处理告警
               </a-button>
             </div>
@@ -152,9 +152,20 @@
 
 <script setup>
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { useRouter } from 'vue-router'
 import * as THREE from 'three'
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js'
 import monitoringIconUrl from '../assets/monitoring.png'
+
+const router = useRouter()
+
+function openLiveCameras() {
+  router.push('/cameras')
+}
+
+function openAlertHistory() {
+  router.push('/alerts')
+}
 
 const warehouseSize = {
   width: 182,
@@ -1086,18 +1097,21 @@ function animate() {
   controls.update()
 
   const time = Date.now() * 0.004
+  const selectedId = selectedCamera.value?.id
   cameraMeshMap.forEach((group, id) => {
     const item = cameraList.value.find((cameraItem) => cameraItem.id === id)
     const icon = group.userData.icon
     const ring = group.userData.ring
     if (!item || !icon || !ring) return
 
-    const pulse = 1 + Math.sin(time + id) * 0.08
+    const baseRingScale = id === selectedId ? 1.32 : 1
+    const pulse = baseRingScale * (1 + Math.sin(time + id) * 0.08)
     ring.scale.set(pulse, pulse, pulse)
 
     if (item.status === 'alarm') {
+      const baseIconScale = id === selectedId ? 9 : 7.2
       const alarmScale = 1 + Math.sin(time * 1.35) * 0.18
-      icon.scale.set(7.2 * alarmScale, 7.2 * alarmScale, 1)
+      icon.scale.set(baseIconScale * alarmScale, baseIconScale * alarmScale, 1)
     }
   })
 
@@ -1116,9 +1130,24 @@ onMounted(() => {
   highlightCamera(cameraList.value[0].id)
 })
 
+function disposeMaterialResource(material) {
+  if (!material) return
+  if (Array.isArray(material)) {
+    material.forEach(disposeMaterialResource)
+    return
+  }
+  if (material.map && typeof material.map.dispose === 'function') {
+    material.map.dispose()
+  }
+  if (typeof material.dispose === 'function') {
+    material.dispose()
+  }
+}
+
 onBeforeUnmount(() => {
   if (animationId) {
     cancelAnimationFrame(animationId)
+    animationId = 0
   }
 
   if (renderer?.domElement) {
@@ -1126,12 +1155,39 @@ onBeforeUnmount(() => {
   }
 
   window.removeEventListener('resize', onWindowResize)
+
+  if (controls) {
+    controls.dispose()
+    controls = null
+  }
+
+  if (scene) {
+    scene.traverse((obj) => {
+      if (typeof obj.dispose === 'function') {
+        obj.dispose()
+      }
+      if (obj.geometry && typeof obj.geometry.dispose === 'function') {
+        obj.geometry.dispose()
+      }
+      if (obj.material) {
+        disposeMaterialResource(obj.material)
+      }
+    })
+  }
+
   disposableTextures.forEach((texture) => texture.dispose())
   disposableMaterials.forEach((material) => material.dispose())
   disposableGeometries.forEach((geometry) => geometry.dispose())
+  disposableTextures.length = 0
+  disposableMaterials.length = 0
+  disposableGeometries.length = 0
 
   if (renderer) {
+    if (renderer.domElement?.parentNode) {
+      renderer.domElement.parentNode.removeChild(renderer.domElement)
+    }
     renderer.dispose()
+    renderer = null
   }
 })
 </script>

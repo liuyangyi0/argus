@@ -23,9 +23,9 @@ from __future__ import annotations
 
 import threading
 import time
-from concurrent.futures import Future
+from concurrent.futures import Future, InvalidStateError
 from dataclasses import dataclass, field
-from queue import Empty, Queue
+from queue import Empty, Full, Queue
 from typing import Any, Callable
 
 import numpy as np
@@ -77,52 +77,116 @@ class InferenceQueue:
         self._queue: Queue[_InferenceRequest] = Queue(maxsize=64)
         self._thread: threading.Thread | None = None
         self._stop_event = threading.Event()
+        self._state_lock = threading.Lock()
+        self._predict_lock = threading.Lock()
+        self._running = False
         self._total_batches = 0
         self._total_frames = 0
         self._batched_frames = 0  # frames processed via batch fn
 
+    @staticmethod
+    def _safe_set_result(future: Future, value: Any) -> None:
+        try:
+            if not future.cancelled():
+                future.set_result(value)
+        except InvalidStateError:
+            pass
+
+    @staticmethod
+    def _safe_set_exception(future: Future, exc: BaseException) -> None:
+        try:
+            if not future.cancelled():
+                future.set_exception(exc)
+        except InvalidStateError:
+            pass
+
     def start(self) -> None:
         """Start the background inference worker thread."""
-        if self._thread is not None and self._thread.is_alive():
-            return
-        self._stop_event.clear()
-        self._thread = threading.Thread(
-            target=self._worker_loop,
-            name="argus-inference-queue",
-            daemon=True,
-        )
-        self._thread.start()
+        with self._state_lock:
+            if self._running and self._thread is not None and self._thread.is_alive():
+                return
+            if self._thread is not None and self._thread.is_alive():
+                raise RuntimeError(
+                    "Previous inference worker thread is still running after stop timeout"
+                )
+            worker_stop = threading.Event()
+            self._stop_event = worker_stop
+            self._running = True
+            self._thread = threading.Thread(
+                target=self._worker_loop,
+                args=(worker_stop,),
+                name="argus-inference-queue",
+                daemon=True,
+            )
+            self._thread.start()
 
-    def stop(self) -> None:
+    def stop(self, timeout: float = 5.0) -> None:
         """Signal the worker to stop and wait for it."""
-        self._stop_event.set()
-        if self._thread is not None:
-            self._thread.join(timeout=5.0)
-            self._thread = None
+        with self._state_lock:
+            self._running = False
+            self._stop_event.set()
+            thread = self._thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=timeout)
+        with self._state_lock:
+            if self._thread is thread and (thread is None or not thread.is_alive()):
+                self._thread = None
+            elif thread is not None and thread.is_alive():
+                logger.warning(
+                    "inference_queue.worker_stop_timeout",
+                    msg="Inference worker still active after join timeout",
+                )
+        # Drain any requests queued right before stop transitioned _running=False
+        while True:
+            try:
+                req = self._queue.get_nowait()
+                req.future.cancel()
+            except Empty:
+                break
 
     def submit(self, camera_id: str, frame: np.ndarray) -> Future:
         """Submit a frame for inference, returning a Future for the result.
 
-        If the queue is full, runs inference synchronously in the
-        caller's thread (backpressure strategy).
+        Rejects submissions cleanly when the queue is not running.
+        If the queue is full, runs inference synchronously serialized under
+        ``_predict_lock`` so non-thread-safe models are never invoked
+        concurrently across worker and caller threads.
         """
         request = _InferenceRequest(camera_id=camera_id, frame=frame)
+        overflow = False
 
-        try:
-            self._queue.put_nowait(request)
-        except Exception:
-            # Queue full: run synchronously as fallback
+        with self._state_lock:
+            if not self._running:
+                self._safe_set_exception(
+                    request.future,
+                    RuntimeError("InferenceQueue is not running"),
+                )
+                return request.future
             try:
-                result = self._predict_fn(request.frame)
-                request.future.set_result(result)
-            except Exception as e:
-                request.future.set_exception(e)
+                self._queue.put_nowait(request)
+            except Full:
+                overflow = True
+
+        if overflow:
+            with self._predict_lock:
+                if not self._running:
+                    self._safe_set_exception(
+                        request.future,
+                        RuntimeError("InferenceQueue is not running"),
+                    )
+                    return request.future
+                try:
+                    result = self._predict_fn(request.frame)
+                    self._safe_set_result(request.future, result)
+                except Exception as e:
+                    self._safe_set_exception(request.future, e)
 
         return request.future
 
-    def _worker_loop(self) -> None:
+    def _worker_loop(self, stop_event: threading.Event | None = None) -> None:
         """Background thread: collect batch -> run inference -> deliver results."""
-        while not self._stop_event.is_set():
+        local_stop = stop_event if stop_event is not None else self._stop_event
+        while not local_stop.is_set():
             batch: list[_InferenceRequest] = []
 
             # Wait for first request (blocks up to 100ms)
@@ -167,7 +231,8 @@ class InferenceQueue:
         """Run true batched inference using predict_batch_fn."""
         frames = [req.frame for req in batch]
         try:
-            results = self._predict_batch_fn(frames)  # type: ignore[misc]
+            with self._predict_lock:
+                results = self._predict_batch_fn(frames)  # type: ignore[misc]
             self._batched_frames += len(batch)
             if len(results) != len(batch):
                 logger.warning(
@@ -175,20 +240,19 @@ class InferenceQueue:
                     expected=len(batch),
                     got=len(results),
                 )
-                # Pad with None or trim
                 for i, req in enumerate(batch):
                     if req.future.cancelled():
                         continue
                     if i < len(results):
-                        req.future.set_result(results[i])
+                        self._safe_set_result(req.future, results[i])
                     else:
-                        req.future.set_exception(
-                            RuntimeError("Batch result missing for this frame")
+                        self._safe_set_exception(
+                            req.future,
+                            RuntimeError("Batch result missing for this frame"),
                         )
             else:
                 for req, result in zip(batch, results):
-                    if not req.future.cancelled():
-                        req.future.set_result(result)
+                    self._safe_set_result(req.future, result)
         except Exception as e:
             # Batch failed — fall back to sequential
             logger.warning(
@@ -204,12 +268,11 @@ class InferenceQueue:
             if req.future.cancelled():
                 continue
             try:
-                result = self._predict_fn(req.frame)
-                if not req.future.cancelled():
-                    req.future.set_result(result)
+                with self._predict_lock:
+                    result = self._predict_fn(req.frame)
+                self._safe_set_result(req.future, result)
             except Exception as e:
-                if not req.future.cancelled():
-                    req.future.set_exception(e)
+                self._safe_set_exception(req.future, e)
 
     @property
     def pending(self) -> int:

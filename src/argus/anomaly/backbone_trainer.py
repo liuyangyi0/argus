@@ -9,7 +9,9 @@ checkpoint that all per-camera anomaly heads (Level 2) build upon.
 
 from __future__ import annotations
 
+import gc
 import hashlib
+import json
 import sys
 import time
 from dataclasses import dataclass
@@ -21,7 +23,15 @@ import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader, Dataset
 
+from argus.storage.models import BaselineState
+
 logger = structlog.get_logger()
+
+_DINOMALY_ENCODER_MAP = {
+    "dinov2_vits14": "dinov2reg_vit_small_14",
+    "dinov2_vitb14": "dinov2reg_vit_base_14",
+    "dinov2_vitl14": "dinov2reg_vit_large_14",
+}
 
 
 @dataclass
@@ -37,6 +47,8 @@ class BackboneTrainingResult:
     final_loss: float = 0.0
     duration_seconds: float = 0.0
     error: str | None = None
+    backbone_type: str = ""
+    metadata_path: str | None = None
 
 
 class _BaselineImageDataset(Dataset):
@@ -92,23 +104,81 @@ class _SSLHead(nn.Module):
         return nn.functional.normalize(self.mlp(x), dim=-1)
 
 
+def _nt_xent_loss(
+    z1: torch.Tensor,
+    z2: torch.Tensor,
+    temperature: float = 0.2,
+) -> torch.Tensor:
+    """Symmetric NT-Xent (SimCLR) contrastive loss over L2-normalized pairs.
+
+    In-batch negatives prevent representation collapse to a constant vector:
+    a collapsed encoder incurs ~log(2N - 1) loss instead of 0.0.
+    """
+    batch_size = z1.shape[0]
+    if batch_size < 2:
+        raise ValueError("NT-Xent loss requires batch_size >= 2")
+    z1 = nn.functional.normalize(z1, dim=-1)
+    z2 = nn.functional.normalize(z2, dim=-1)
+    z = torch.cat([z1, z2], dim=0)  # (2N, D)
+    sim = torch.matmul(z, z.T) / temperature
+    eye = torch.eye(2 * batch_size, device=z.device, dtype=torch.bool)
+    sim = sim.masked_fill(eye, -1e9)
+    targets = torch.cat(
+        [
+            torch.arange(batch_size, 2 * batch_size, device=z.device),
+            torch.arange(0, batch_size, device=z.device),
+        ],
+        dim=0,
+    )
+    return nn.functional.cross_entropy(sim, targets)
+
+
 def _collect_baseline_images(
     camera_ids: list[str],
     baselines_dir: Path,
     max_per_camera: int = 5000,
     max_total: int = 50000,
+    *,
+    lifecycle=None,
 ) -> list[Path]:
-    """Collect baseline images from all cameras for pooled training."""
+    """Collect verified/active baseline images from cameras for pooled SSL training."""
     all_paths: list[Path] = []
+    version_allowed_cache: dict[tuple[str, str, str], bool] = {}
+
     for cam_id in camera_ids:
-        cam_dir = baselines_dir / cam_id
-        if not cam_dir.exists():
+        if not cam_id or cam_id.startswith(("_", ".")):
             continue
-        # Search recursively for images
-        images = sorted(
+        cam_dir = baselines_dir / cam_id
+        if not cam_dir.is_dir():
+            continue
+        # Search recursively for images, excluding false_positives and non-trainable versions
+        raw_images = sorted(
             list(cam_dir.rglob("*.png")) + list(cam_dir.rglob("*.jpg"))
         )
-        all_paths.extend(images[:max_per_camera])
+        filtered: list[Path] = []
+        for img in raw_images:
+            try:
+                rel_parts = img.relative_to(cam_dir).parts
+            except ValueError:
+                continue
+            if "false_positives" in rel_parts:
+                continue
+            if lifecycle is not None and len(rel_parts) >= 3:
+                key = (cam_id, rel_parts[0], rel_parts[1])
+                allowed = version_allowed_cache.get(key)
+                if allowed is None:
+                    rec = lifecycle.get_version(cam_id, rel_parts[0], rel_parts[1])
+                    allowed = rec is None or rec.state in {
+                        BaselineState.VERIFIED,
+                        BaselineState.ACTIVE,
+                    }
+                    version_allowed_cache[key] = allowed
+                if not allowed:
+                    continue
+            filtered.append(img)
+            if len(filtered) >= max_per_camera:
+                break
+        all_paths.extend(filtered)
 
     # Enforce total image cap to prevent OOM
     if len(all_paths) > max_total:
@@ -128,9 +198,11 @@ def _collect_baseline_images(
 
 
 def _compute_hash(path: Path) -> str:
-    """Compute SHA256 hash of a file."""
+    """Compute truncated SHA256 hash of a file using streaming chunks."""
     h = hashlib.sha256()
-    h.update(path.read_bytes())
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
     return h.hexdigest()[:16]
 
 
@@ -168,6 +240,7 @@ class BackboneTrainer:
         lr: float = 1e-5,
         batch_size: int = 16,
         progress_callback: callable | None = None,
+        lifecycle=None,
     ) -> BackboneTrainingResult:
         """Fine-tune DINOv2 backbone on pooled baseline images.
 
@@ -180,6 +253,7 @@ class BackboneTrainer:
             lr: Learning rate for AdamW optimizer.
             batch_size: Training batch size.
             progress_callback: Optional (pct, msg) callback.
+            lifecycle: Optional BaselineLifecycle to exclude DRAFT/RETIRED versions.
 
         Returns:
             BackboneTrainingResult with checkpoint path and metadata.
@@ -192,8 +266,10 @@ class BackboneTrainer:
 
         _progress(5, "收集基线图片...")
 
-        # Collect all baseline images
-        image_paths = _collect_baseline_images(camera_ids, baselines_dir)
+        # Collect all eligible baseline images
+        image_paths = _collect_baseline_images(
+            camera_ids, baselines_dir, lifecycle=lifecycle,
+        )
         if len(image_paths) < 50:
             return BackboneTrainingResult(
                 success=False,
@@ -220,135 +296,172 @@ class BackboneTrainer:
 
         # Move to GPU when available — training on CPU is 10-50x slower
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        backbone = backbone.to(device)
-        backbone.train()
-        logger.info("backbone_trainer.device", device=str(device))
+        ssl_head = None
+        optimizer = None
+        try:
+            backbone = backbone.to(device)
+            backbone.train()
+            logger.info("backbone_trainer.device", device=str(device))
 
-        # Determine feature dimension from backbone
-        embed_dim = backbone.embed_dim  # 384 for vits14, 768 for vitb14, 1024 for vitl14
-        ssl_head = _SSLHead(in_dim=embed_dim, out_dim=256).to(device)
+            # Determine feature dimension from backbone
+            embed_dim = backbone.embed_dim  # 384 for vits14, 768 for vitb14, 1024 for vitl14
+            ssl_head = _SSLHead(in_dim=embed_dim, out_dim=256).to(device)
 
-        # Create dataset and dataloader
-        dataset = _BaselineImageDataset(image_paths, image_size=image_size)
+            # Create dataset and dataloader
+            dataset = _BaselineImageDataset(image_paths, image_size=image_size)
 
-        def _skip_none_collate(batch: list[torch.Tensor | None]) -> torch.Tensor | None:
-            """Filter out None entries (failed reads) and stack the rest."""
-            valid = [t for t in batch if t is not None]
-            if not valid:
-                return None
-            return torch.stack(valid)
+            def _skip_none_collate(batch: list[torch.Tensor | None]) -> torch.Tensor | None:
+                """Filter out None entries (failed reads) and stack the rest."""
+                valid = [t for t in batch if t is not None]
+                if not valid:
+                    return None
+                return torch.stack(valid)
 
-        # Windows spawn-based multiprocessing can cause issues; use 0 workers there
-        num_workers = 0 if sys.platform == "win32" else 2
-        dataloader = DataLoader(
-            dataset,
-            batch_size=batch_size,
-            shuffle=True,
-            num_workers=num_workers,
-            drop_last=True,
-            collate_fn=_skip_none_collate,
-        )
-
-        # Abort if corruption rate exceeds 10% (sample-based check to avoid
-        # reading every image twice — DataLoader will read them during training)
-        sample_size = min(200, len(dataset))
-        sample_indices = list(range(sample_size))  # first N images
-        corrupt_count = sum(1 for i in sample_indices if dataset[i] is None)
-        if corrupt_count > 0:
-            corrupt_rate = corrupt_count / sample_size
-            logger.warning(
-                "backbone_trainer.corrupt_images",
-                corrupt=corrupt_count,
-                sampled=sample_size,
-                total=len(dataset),
-                rate=f"{corrupt_rate:.1%}",
+            # Windows spawn-based multiprocessing can cause issues; use 0 workers there
+            num_workers = 0 if sys.platform == "win32" else 2
+            dataloader = DataLoader(
+                dataset,
+                batch_size=batch_size,
+                shuffle=True,
+                num_workers=num_workers,
+                drop_last=True,
+                collate_fn=_skip_none_collate,
             )
-            if corrupt_rate > 0.10:
-                return BackboneTrainingResult(
-                    success=False,
-                    error=f"图像损坏率过高: {corrupt_count}/{sample_size} 抽样 ({corrupt_rate:.1%} > 10%)",
-                    total_images=len(image_paths),
-                    duration_seconds=time.monotonic() - start,
+
+            # Abort if corruption rate exceeds 10% (sample-based check to avoid
+            # reading every image twice — DataLoader will read them during training)
+            sample_size = min(200, len(dataset))
+            sample_indices = list(range(sample_size))  # first N images
+            corrupt_count = sum(1 for i in sample_indices if dataset[i] is None)
+            if corrupt_count > 0:
+                corrupt_rate = corrupt_count / sample_size
+                logger.warning(
+                    "backbone_trainer.corrupt_images",
+                    corrupt=corrupt_count,
+                    sampled=sample_size,
+                    total=len(dataset),
+                    rate=f"{corrupt_rate:.1%}",
+                )
+                if corrupt_rate > 0.10:
+                    return BackboneTrainingResult(
+                        success=False,
+                        error=f"图像损坏率过高: {corrupt_count}/{sample_size} 抽样 ({corrupt_rate:.1%} > 10%)",
+                        total_images=len(image_paths),
+                        duration_seconds=time.monotonic() - start,
+                    )
+
+            # Optimizer: only fine-tune last few transformer blocks + SSL head
+            # Freeze early layers for efficiency
+            for name, param in backbone.named_parameters():
+                param.requires_grad = False
+            # Unfreeze last 2 transformer blocks
+            for name, param in backbone.named_parameters():
+                if any(f"blocks.{i}." in name for i in range(max(0, backbone.n_blocks - 2), backbone.n_blocks)):
+                    param.requires_grad = True
+
+            optimizer = torch.optim.AdamW(
+                list(filter(lambda p: p.requires_grad, backbone.parameters()))
+                + list(ssl_head.parameters()),
+                lr=lr,
+                weight_decay=0.05,
+            )
+
+            _progress(15, f"开始训练 ({epochs} epochs, {len(image_paths)} 张图片)...")
+
+            # Training loop: symmetric NT-Xent (SimCLR) contrastive loss with in-batch negatives
+            total_batches = len(dataloader) * epochs
+            batch_count = 0
+            final_loss = 0.0
+
+            for epoch in range(epochs):
+                epoch_loss = 0.0
+                n_batches = 0
+
+                for batch in dataloader:
+                    if batch is None or batch.shape[0] < 2:
+                        continue  # entire batch corrupt or < 2 samples for negatives
+                    batch = batch.to(device)
+                    # Two distinct views: original vs horizontally flipped + mild brightness/contrast jitter
+                    view1 = batch
+                    scale = 0.85 + 0.30 * torch.rand(
+                        batch.shape[0], 1, 1, 1, device=batch.device, dtype=batch.dtype,
+                    )
+                    shift = (
+                        torch.rand(batch.shape[0], 1, 1, 1, device=batch.device, dtype=batch.dtype)
+                        - 0.5
+                    ) * 0.2
+                    view2 = torch.flip(batch, dims=[3]) * scale + shift
+
+                    # Forward through backbone
+                    feat1 = backbone(view1)  # CLS token features
+                    feat2 = backbone(view2)
+
+                    # Project through SSL head
+                    z1 = ssl_head(feat1)
+                    z2 = ssl_head(feat2)
+
+                    loss = _nt_xent_loss(z1, z2, temperature=0.2)
+
+                    optimizer.zero_grad()
+                    loss.backward()
+                    optimizer.step()
+
+                    epoch_loss += loss.item()
+                    n_batches += 1
+                    batch_count += 1
+
+                    if batch_count % 10 == 0 and total_batches > 0:
+                        pct = 15 + int(80 * batch_count / total_batches)
+                        _progress(pct, f"Epoch {epoch + 1}/{epochs} — loss: {loss.item():.4f}")
+
+                avg_loss = epoch_loss / max(n_batches, 1)
+                final_loss = avg_loss
+                logger.info(
+                    "backbone_trainer.epoch",
+                    epoch=epoch + 1,
+                    avg_loss=round(avg_loss, 4),
+                    batches=n_batches,
                 )
 
-        # Optimizer: only fine-tune last few transformer blocks + SSL head
-        # Freeze early layers for efficiency
-        for name, param in backbone.named_parameters():
-            param.requires_grad = False
-        # Unfreeze last 2 transformer blocks
-        for name, param in backbone.named_parameters():
-            if any(f"blocks.{i}." in name for i in range(max(0, backbone.n_blocks - 2), backbone.n_blocks)):
-                param.requires_grad = True
+            # Save checkpoint (backbone weights only, no SSL head)
+            _progress(95, "保存骨干 checkpoint...")
 
-        optimizer = torch.optim.AdamW(
-            list(filter(lambda p: p.requires_grad, backbone.parameters()))
-            + list(ssl_head.parameters()),
-            lr=lr,
-            weight_decay=0.05,
-        )
+            ts = time.strftime("%Y%m%d-%H%M%S")
+            checkpoint_name = f"{backbone_type}_{ts}.pth"
+            checkpoint_path = self._output_dir / checkpoint_name
 
-        _progress(15, f"开始训练 ({epochs} epochs, {len(image_paths)} 张图片)...")
+            # Save only backbone state dict (encoder weights) plus architecture metadata
+            state_dict = backbone.state_dict()
+            has_register_tokens = "register_tokens" in state_dict
+            torch.save(state_dict, str(checkpoint_path))
+            checkpoint_hash = _compute_hash(checkpoint_path)
 
-        # Training loop: self-supervised contrastive loss
-        # Two augmented views of same image should have similar features
-        total_batches = len(dataloader) * epochs
-        batch_count = 0
-        final_loss = 0.0
-
-        for epoch in range(epochs):
-            epoch_loss = 0.0
-            n_batches = 0
-
-            for batch in dataloader:
-                if batch is None:
-                    continue  # entire batch was corrupt — skip
-                batch = batch.to(device)
-                # Create two augmented views (simple: horizontal flip)
-                view1 = batch
-                view2 = torch.flip(batch, dims=[3])  # Horizontal flip
-
-                # Forward through backbone
-                feat1 = backbone(view1)  # CLS token features
-                feat2 = backbone(view2)
-
-                # Project through SSL head
-                z1 = ssl_head(feat1)
-                z2 = ssl_head(feat2)
-
-                # Cosine similarity loss (simplified DINO)
-                loss = 2 - 2 * (z1 * z2).sum(dim=-1).mean()
-
-                optimizer.zero_grad()
-                loss.backward()
-                optimizer.step()
-
-                epoch_loss += loss.item()
-                n_batches += 1
-                batch_count += 1
-
-                if batch_count % 10 == 0 and total_batches > 0:
-                    pct = 15 + int(80 * batch_count / total_batches)
-                    _progress(pct, f"Epoch {epoch + 1}/{epochs} — loss: {loss.item():.4f}")
-
-            avg_loss = epoch_loss / max(n_batches, 1)
-            final_loss = avg_loss
-            logger.info(
-                "backbone_trainer.epoch",
-                epoch=epoch + 1,
-                avg_loss=round(avg_loss, 4),
-                batches=n_batches,
+            metadata_path = checkpoint_path.with_suffix(".meta.json")
+            metadata_payload = {
+                "schema_version": 1,
+                "backbone_type": backbone_type,
+                "dinomaly_encoder_name": _DINOMALY_ENCODER_MAP.get(backbone_type, backbone_type),
+                "has_register_tokens": has_register_tokens,
+                "embed_dim": int(embed_dim),
+                "n_blocks": int(getattr(backbone, "n_blocks", 0)),
+                "image_size": int(image_size),
+                "checkpoint_file": checkpoint_path.name,
+                "checkpoint_hash": checkpoint_hash,
+                "dataset_hash": dataset_hash,
+                "total_images": len(image_paths),
+                "epochs_completed": int(epochs),
+                "camera_ids": list(camera_ids),
+                "created_at": ts,
+            }
+            metadata_path.write_text(
+                json.dumps(metadata_payload, indent=2, ensure_ascii=False),
+                encoding="utf-8",
             )
-
-        # Save checkpoint (backbone weights only, no SSL head)
-        _progress(95, "保存骨干 checkpoint...")
-
-        ts = time.strftime("%Y%m%d-%H%M%S")
-        checkpoint_name = f"{backbone_type}_{ts}.pth"
-        checkpoint_path = self._output_dir / checkpoint_name
-
-        # Save only backbone state dict (encoder weights)
-        torch.save(backbone.state_dict(), str(checkpoint_path))
-        checkpoint_hash = _compute_hash(checkpoint_path)
+        finally:
+            del backbone, ssl_head, optimizer
+            gc.collect()
+            if device.type == "cuda" and torch.cuda.is_available():
+                torch.cuda.empty_cache()
 
         duration = time.monotonic() - start
         _progress(100, f"骨干训练完成 — {duration:.0f}s")
@@ -356,6 +469,8 @@ class BackboneTrainer:
         logger.info(
             "backbone_trainer.complete",
             checkpoint=str(checkpoint_path),
+            metadata=str(metadata_path),
+            backbone_type=backbone_type,
             hash=checkpoint_hash,
             images=len(image_paths),
             epochs=epochs,
@@ -372,4 +487,6 @@ class BackboneTrainer:
             epochs_completed=epochs,
             final_loss=final_loss,
             duration_seconds=duration,
+            backbone_type=backbone_type,
+            metadata_path=str(metadata_path),
         )

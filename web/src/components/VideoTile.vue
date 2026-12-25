@@ -7,6 +7,7 @@ import {
   CheckCircleOutlined,
 } from '@ant-design/icons-vue'
 import Sparkline from './Sparkline.vue'
+import SurfaceOverlay from './cameras/SurfaceOverlay.vue'
 import { streamFallbackReasonLabel, useGo2RTC } from '../composables/useGo2RTC'
 
 export interface CameraTileData {
@@ -86,67 +87,77 @@ const modelBackendWarning = computed(() => {
 // go2rtc WebRTC/MSE player
 const cameraIdRef = computed(() => props.camera.camera_id)
 const _go2rtc = useGo2RTC(cameraIdRef)
-// @ts-expect-error TS6133 — used as template ref="videoRef"
 const videoRef = _go2rtc.videoRef
 const mjpegRef = _go2rtc.mjpegRef
 const streamStatus = _go2rtc.status
+const activeMedia = computed(() => streamStatus.value === 'fallback' ? mjpegRef.value : videoRef.value)
 const streamFallbackReason = _go2rtc.fallbackReason
 const streamFallbackDetail = computed(() => streamFallbackReasonLabel(streamFallbackReason.value))
 const { start, stop } = _go2rtc
 
 // Legacy MJPEG fallback URL
-const mjpegUrl = computed(() => `/api/cameras/${props.camera.camera_id}/stream`)
+const mjpegUrl = computed(() => `/api/cameras/${encodeURIComponent(props.camera.camera_id)}/stream`)
 
-// Visibility-based streaming: stop when tile is not visible
+// Visibility & KeepAlive-based streaming: release budget when deactivated or scrolled out of view
 const tileRef = ref<HTMLElement | null>(null)
+const isActive = ref(true)
+const isIntersecting = ref(false)
 let observer: IntersectionObserver | null = null
 
+function syncStream() {
+  if (isActive.value && isIntersecting.value && props.camera.status === 'online') {
+    if (streamStatus.value === 'idle' || streamStatus.value === 'error') {
+      start()
+    }
+    return
+  }
+  stop()
+}
+
 onMounted(() => {
-  if (tileRef.value) {
+  if (tileRef.value && typeof IntersectionObserver !== 'undefined') {
     observer = new IntersectionObserver(
       ([entry]) => {
-        if (entry.isIntersecting && props.camera.status === 'online') {
-          if (streamStatus.value === 'idle') start()
-        } else if (!entry.isIntersecting) {
-          stop()
-        }
+        isIntersecting.value = Boolean(entry?.isIntersecting)
+        syncStream()
       },
       { threshold: 0.1 },
     )
     observer.observe(tileRef.value)
+  } else {
+    isIntersecting.value = true
+    syncStream()
   }
 })
 
 watch(() => props.camera.status, (newStatus, oldStatus) => {
   if (newStatus === oldStatus) return
-  if (newStatus === 'online') {
+  syncStream()
+})
+
+watch(() => props.camera.camera_id, (newId, oldId) => {
+  if (newId === oldId) return
+  stop()
+  if (isActive.value && isIntersecting.value && props.camera.status === 'online') {
     start()
-  } else {
-    stop()
   }
 })
 
 onUnmounted(() => {
   observer?.disconnect()
+  observer = null
+  stop()
 })
 
-// KeepAlive support: pause MJPEG fallback when page is cached (saves HTTP connections),
-// but keep WebRTC/MSE alive (they use go2rtc's separate port, no resource cost).
+// KeepAlive support: stop active streams completely when cached so StreamManager slots are freed.
 onDeactivated(() => {
-  if (streamStatus.value === 'fallback' && mjpegRef.value) {
-    mjpegRef.value.src = ''
-  }
+  isActive.value = false
+  stop()
 })
 
 onActivated(() => {
-  // Re-attach MJPEG src if was in fallback mode
-  if (streamStatus.value === 'fallback' && mjpegRef.value) {
-    mjpegRef.value.src = mjpegUrl.value
-  }
-  // Restart stream if idle or error (e.g., WebRTC died while page was cached)
-  if ((streamStatus.value === 'idle' || streamStatus.value === 'error') && props.camera.status === 'online') {
-    start()
-  }
+  isActive.value = true
+  syncStream()
 })
 
 function handleAlertBadgeClick(e: MouseEvent) {
@@ -217,6 +228,13 @@ function handleAlertBadgeClick(e: MouseEvent) {
         :src="mjpegUrl"
         class="w-full h-full object-cover block"
         :alt="camera.camera_id"
+      />
+      <SurfaceOverlay
+        v-if="camera.status === 'online' && (streamStatus === 'playing' || streamStatus === 'fallback')"
+        :camera-id="camera.camera_id"
+        :media="activeMedia"
+        style="--surface-top: 28px"
+        fit="cover"
       />
       <!-- Offline state -->
       <div

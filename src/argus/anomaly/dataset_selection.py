@@ -13,8 +13,31 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Iterable, Iterator
+
+
+def _validate_path_segment(value: str, label: str) -> str:
+    """Reject traversal, separators, drive prefixes, and control chars."""
+    if not isinstance(value, str) or not value:
+        raise ValueError(f"DatasetSelectionItem requires non-empty {label}")
+    if value != value.strip():
+        raise ValueError(
+            f"DatasetSelectionItem {label} cannot contain leading or trailing whitespace"
+        )
+    if (
+        value in {".", ".."}
+        or ".." in value
+        or "/" in value
+        or "\\" in value
+        or "\x00" in value
+        or ":" in value
+        or PureWindowsPath(value).drive
+    ):
+        raise ValueError(
+            f"DatasetSelectionItem {label} contains invalid path characters: {value!r}"
+        )
+    return value
 
 
 @dataclass(frozen=True)
@@ -25,6 +48,11 @@ class DatasetSelectionItem:
     zone_id: str
     version: str
     session_label: str | None = None
+
+    def __post_init__(self) -> None:
+        _validate_path_segment(self.camera_id, "camera_id")
+        _validate_path_segment(self.zone_id, "zone_id")
+        _validate_path_segment(self.version, "version")
 
     def relative_path(self) -> Path:
         """Return ``<camera_id>/<zone_id>/<version>``."""
@@ -83,8 +111,14 @@ class DatasetSelection:
 
     def iter_dirs(self, baselines_root: Path) -> Iterator[Path]:
         """Yield absolute paths for each selection item under ``baselines_root``."""
+        root_resolved = baselines_root.resolve()
         for item in self.items:
-            yield baselines_root / item.relative_path()
+            candidate = baselines_root / item.relative_path()
+            if not candidate.resolve().is_relative_to(root_resolved):
+                raise ValueError(
+                    f"DatasetSelection path escapes baselines_root: {item.relative_path()}"
+                )
+            yield candidate
 
     def version_summary(self) -> str:
         """Short human label for logs/audit ("v001+v003 / 1234 frames")."""

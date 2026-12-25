@@ -123,6 +123,13 @@ cameras:
     max_missed_frames: 3
     alert_score: 0.82
     max_candidates_per_frame: 5
+  # Diagnostic stages only. Bind a second empty view as described in
+  # docs/runbooks/detection-review.md before measuring reflection matches.
+  detection_shadow:
+    trajectory: true
+    reflection: true
+    reflection_reference: null
+    reflection_max_pixels: 65536
   static_confirmation:
     enabled: true
     mode: shadow

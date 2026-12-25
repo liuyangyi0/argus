@@ -1,6 +1,6 @@
 # Argus 文档入口
 
-> 最后更新：2026-10-23
+> 最后更新于 2026-12-12
 
 本文档定义 Argus 仓库的文档结构。后续写模块细节时，先读 `docs/source-index.md` 的压缩源码索引，再按模块打开源码和对应文档，避免一次性把全仓库上下文塞满。
 
@@ -11,6 +11,7 @@
 | `README.md` | 项目是什么、快速启动、测试入口、主要目录 | 启动方式、默认能力或用户入口变化时 |
 | `docs/architecture.md` | 运行时拓扑、数据流、关键边界、默认/可选能力 | 启动链、管线拓扑、跨模块数据流变化时 |
 | `docs/acceptance.md` | 检测质量验收数字、误报/召回计数口径和物理边界 | 调整检测质量目标、回归库结论或部署边界时 |
+| [误报与漏报回放](runbooks/detection-review.md) | 固定机位采样、位置框标注、告警和快速位移复核 | 排查静态变化与快速小物体的错报漏报时 |
 | `docs/design/recovery-plan-2026-06-12.md` | 检测质量收敛计划、P0/P1 当前状态和后续 P2-P4 路线 | 继续检测质量收敛工作、调整阶段状态或复盘计划时 |
 | `docs/design/camera-scene-guard-and-video-recognition-2026-07-13.md` | 摄像机移动防护、视频案例生产管线回放、算法路线与 GO/NO-GO 门槛 | 调整 SceneGuard、scene profile、视频回归或候选确认方案时 |
 | `docs/design/multi-task-platform-p0-p2.md` | 单摄像头多分析任务的领域契约、legacy 迁移、模型/部署分离与 P0—P2 边界 | 调整任务身份、采集所有权、多订阅运行时或后续阶段范围时 |

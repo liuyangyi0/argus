@@ -396,6 +396,20 @@ class TestImageUploadRoute:
 
         app = FastAPI()
 
+        class _InjectEngineerASGI:
+            def __init__(self, inner):
+                self._inner = inner
+
+            async def __call__(self, scope, receive, send):
+                if scope["type"] == "http":
+                    scope.setdefault("state", {})["user"] = {
+                        "username": "test-engineer",
+                        "role": "engineer",
+                    }
+                await self._inner(scope, receive, send)
+
+        app.add_middleware(_InjectEngineerASGI)
+
         class _StubStorage:
             baselines_dir = str(tmp_path / "baselines")
             models_dir = str(tmp_path / "models")

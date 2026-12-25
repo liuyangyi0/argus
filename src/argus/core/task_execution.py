@@ -219,10 +219,15 @@ class IsolatedTaskWorker:
 
     def _fail(self, exc: Exception) -> None:
         reason = str(exc)
-        if not self.stop():
-            raise TaskExecutionError("CLEANUP_PENDING", f"{reason}; worker ownership retained") from exc
-        self._state = "failed"
-        self._reason = reason
+        with self._lock:
+            if not self.stop():
+                raise TaskExecutionError("CLEANUP_PENDING", f"{reason}; worker ownership retained") from exc
+            if self._cancelled.is_set():
+                self._state = "stopped"
+                self._reason = None
+            else:
+                self._state = "failed"
+                self._reason = reason
         if isinstance(exc, TaskExecutionError):
             raise exc
         raise TaskExecutionError("WORKER_FAILED", reason) from exc
@@ -319,11 +324,16 @@ class IsolatedTaskWorker:
                                      "shape": list(pixels.shape), "source": source})
                 response = self._receive(connection, self.manifest["config"]["resources"]["timeout_seconds"],
                                          "INFER_TIMEOUT")
-                if (self._state != "running" or self._connection is not connection
-                        or response.get("kind") != "result" or type(response.get("request_id")) is not int
-                        or response.get("request_id") != request_id
-                        or response.get("source") != source):
-                    raise TaskExecutionError("WORKER_FAILED", "inference result identity mismatch")
+                with self._lock:
+                    if self._cancelled.is_set():
+                        raise TaskExecutionError("CANCELLED", "worker inference was cancelled")
+                    if (self._state != "running" or self._connection is not connection
+                            or self._provider is None
+                            or response.get("kind") != "result" or type(response.get("request_id")) is not int
+                            or response.get("request_id") != request_id
+                            or response.get("source") != source):
+                        raise TaskExecutionError("WORKER_FAILED", "inference result identity mismatch")
+                    provider = self._provider
                 data = response.get("data")
                 states = ({"observed", "warming_up", "sampling_insufficient"}
                           if self.manifest["template_id"] == "fast_motion.v1" else {"observed"})
@@ -336,7 +346,7 @@ class IsolatedTaskWorker:
                     "task_config_sha256": self.manifest["task_config_sha256"],
                     "manifest_sha256": self.manifest["manifest_sha256"],
                     "bundle_id": self.manifest["bundle_id"], "template_id": self.manifest["template_id"],
-                    "request_id": request_id, "source": source, "provider": self._provider,
+                    "request_id": request_id, "source": source, "provider": provider,
                     "data": data, "production_allowed": False, "alerts_emitted": False,
                     "models": {role: {"model_id": value["model_id"], "artifact_sha256": value["artifact_sha256"]}
                                for role, value in self.manifest["models"].items()},

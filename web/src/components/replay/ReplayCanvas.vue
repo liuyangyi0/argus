@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { inject, ref, onMounted, onBeforeUnmount, watch } from 'vue'
+import { computed, inject, ref, onMounted, onBeforeUnmount, watch } from 'vue'
 import type { useReplayController } from '../../composables/useReplayController'
 import { useHeatmapCache } from '../../composables/useHeatmapCache'
 import { useCanvasCompositor } from '../../composables/useCanvasCompositor'
@@ -22,10 +22,10 @@ watch(canvasRef, (el) => {
 
 // Create heatmap cache (auto-starts preloading)
 const alertId = ctrl.metadata.value?.alert_id ?? ''
-const frameCount = ctrl.metadata.value?.frame_count ?? 0
-const heatmapCacheEnabled = ctrl.hasHeatmaps.value && frameCount > 0
+const frameCount = computed(() => ctrl.metadata.value?.frame_count ?? 0)
+const heatmapCacheEnabled = ctrl.hasHeatmaps.value && frameCount.value > 0
 const hmCache = heatmapCacheEnabled
-  ? useHeatmapCache(alertId, frameCount)
+  ? useHeatmapCache(alertId, frameCount.value)
   : { cache: ref(new Map()), loading: ref(false), progress: ref(1), getFrame: () => null, dispose: () => {} }
 
 // Create compositor
@@ -33,7 +33,7 @@ const compositor = useCanvasCompositor({
   canvas: canvasRef,
   videoEl: videoRef,
   fps: ctrl.fps,
-  frameCount: ref(ctrl.metadata.value?.frame_count ?? 0),
+  frameCount,
   heatmapCache: hmCache,
   signals: ctrl.signals,
   showHeatmap: ctrl.showHeatmap,
@@ -126,6 +126,10 @@ function onLoadedMetadata() {
   compositor.renderOnce()
 }
 
+function onVideoSeeked() {
+  compositor.renderOnce()
+}
+
 // When controller seeks (e.g. from timeline scrubber), re-render
 watch(() => ctrl.currentIndex.value, (idx) => {
   if (!ctrl.playing.value && videoRef.value) {
@@ -152,6 +156,7 @@ watch(() => ctrl.currentIndex.value, (idx) => {
       @pause="onVideoPause"
       @ended="onVideoEnded"
       @loadedmetadata="onLoadedMetadata"
+      @seeked="onVideoSeeked"
       @error="onVideoError"
     />
 

@@ -48,7 +48,7 @@ class LatestFrameBuffer:
             if self._frame is not None:
                 self._frames_replaced += 1
             self._frame = frame
-        self._new_frame.set()
+            self._new_frame.set()
 
     def get(self, timeout: float = 5.0) -> FrameData | None:
         """Block until a frame is available, then return it.
@@ -60,7 +60,7 @@ class LatestFrameBuffer:
         with self._lock:
             frame = self._frame
             self._frame = None
-        self._new_frame.clear()
+            self._new_frame.clear()
         return frame
 
     @property

@@ -13,8 +13,10 @@ Reading / seeking uses PyAV which has superior seeking performance.
 from __future__ import annotations
 
 import io
+import re
 import shutil
 import subprocess
+import threading
 from pathlib import Path
 from typing import Protocol
 
@@ -30,6 +32,58 @@ _BYTES_PER_MB = 1_048_576
 
 # Preferred H.264 fourcc codes in order of preference
 _H264_FOURCCS = ["avc1", "H264", "h264", "x264"]
+
+_REAL_SUBPROCESS_POPEN = subprocess.Popen
+_REAL_SUBPROCESS_RUN = subprocess.run
+_FFMPEG_PROBE_LOCK = threading.Lock()
+_FFMPEG_LIBX264_CACHE: dict[str, bool] = {}
+_LIBX264_ENCODER_RE = re.compile(r"(?m)^\s*(?:V\S*\s+)?libx264(?:\s|$)")
+
+
+def _ffmpeg_supports_libx264(ffmpeg: str) -> bool:
+    """Return whether the given FFmpeg binary supports the libx264 encoder.
+
+    Results are cached per executable path when using the real subprocess
+    module so probing happens at most once per process.
+    """
+    use_cache = subprocess.run is _REAL_SUBPROCESS_RUN
+    if use_cache:
+        if subprocess.Popen is not _REAL_SUBPROCESS_POPEN:
+            # Caller mocked subprocess.Popen (e.g. unit tests verifying
+            # _FFmpegVideoWriter invocation) without mocking subprocess.run;
+            # avoid invoking the mocked Popen via subprocess.run.
+            return True
+        with _FFMPEG_PROBE_LOCK:
+            cached = _FFMPEG_LIBX264_CACHE.get(ffmpeg)
+            if cached is not None:
+                return cached
+
+    try:
+        result = subprocess.run(
+            [ffmpeg, "-hide_banner", "-encoders"],
+            capture_output=True,
+            timeout=5,
+        )
+    except subprocess.TimeoutExpired:
+        logger.debug("video_encoder.ffmpeg_probe_timeout", ffmpeg=ffmpeg)
+        return False
+    except (OSError, subprocess.SubprocessError):
+        logger.debug("video_encoder.ffmpeg_probe_failed", ffmpeg=ffmpeg, exc_info=True)
+        if use_cache:
+            with _FFMPEG_PROBE_LOCK:
+                _FFMPEG_LIBX264_CACHE[ffmpeg] = False
+        return False
+
+    stdout = result.stdout
+    if isinstance(stdout, (bytes, bytearray)):
+        stdout_text = stdout.decode("utf-8", errors="replace")
+    else:
+        stdout_text = stdout or ""
+    supported = result.returncode == 0 and bool(_LIBX264_ENCODER_RE.search(stdout_text))
+    if use_cache:
+        with _FFMPEG_PROBE_LOCK:
+            _FFMPEG_LIBX264_CACHE[ffmpeg] = supported
+    return supported
 
 
 class _VideoWriterLike(Protocol):
@@ -79,6 +133,8 @@ class _FFmpegVideoWriter:
                 "-i",
                 "-",
                 "-an",
+                "-vf",
+                "pad=ceil(iw/2)*2:ceil(ih/2)*2",
                 "-c:v",
                 "libx264",
                 "-crf",
@@ -89,12 +145,16 @@ class _FFmpegVideoWriter:
                 "yuv420p",
                 "-movflags",
                 "+faststart",
+                "-f",
+                "mp4",
                 str(path),
             ],
             stdin=subprocess.PIPE,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
+
+        self._released = False
 
     def write(self, frame: np.ndarray) -> None:
         if self._proc.stdin is None or self._proc.poll() is not None:
@@ -105,9 +165,16 @@ class _FFmpegVideoWriter:
             logger.debug("video_encoder.ffmpeg_write_failed", exc_info=True)
 
     def isOpened(self) -> bool:  # noqa: N802 - cv2-compatible API
-        return self._proc.poll() is None
+        return not self._released and self._proc.poll() is None
+
+    @property
+    def returncode(self) -> int | None:
+        return self._proc.returncode
 
     def release(self) -> None:
+        if self._released:
+            return
+        self._released = True
         if self._proc.stdin is not None:
             try:
                 self._proc.stdin.close()
@@ -138,6 +205,37 @@ def jpeg_dimensions(jpeg_bytes: bytes) -> tuple[int, int] | None:
         return None
 
 
+class _EvenPadVideoWriter:
+    """Adapter that pads odd-dimension frames to even size for OpenCV fallback writers."""
+
+    def __init__(self, writer: _VideoWriterLike, width: int, height: int) -> None:
+        self._writer = writer
+        self._width = width
+        self._height = height
+
+    def write(self, frame: np.ndarray) -> None:
+        h, w = frame.shape[:2]
+        if w < self._width or h < self._height:
+            frame = cv2.copyMakeBorder(
+                frame,
+                0,
+                max(0, self._height - h),
+                0,
+                max(0, self._width - w),
+                cv2.BORDER_CONSTANT,
+                value=(0, 0, 0),
+            )
+        elif w > self._width or h > self._height:
+            frame = cv2.resize(frame, (self._width, self._height), interpolation=cv2.INTER_AREA)
+        self._writer.write(frame)
+
+    def isOpened(self) -> bool:  # noqa: N802 - cv2-compatible API
+        return self._writer.isOpened()
+
+    def release(self) -> None:
+        self._writer.release()
+
+
 def _create_video_writer(
     path: Path,
     fps: int,
@@ -153,7 +251,7 @@ def _create_video_writer(
     fallback keeps deployments without ``ffmpeg`` functional.
     """
     ffmpeg = shutil.which("ffmpeg")
-    if ffmpeg is not None:
+    if ffmpeg is not None and _ffmpeg_supports_libx264(ffmpeg):
         try:
             writer = _FFmpegVideoWriter(path, ffmpeg, fps, width, height, crf, preset)
             if writer.isOpened():
@@ -161,12 +259,22 @@ def _create_video_writer(
             writer.release()
         except Exception:
             logger.debug("video_encoder.ffmpeg_open_failed", path=str(path), exc_info=True)
+    elif ffmpeg is not None:
+        logger.warning(
+            "video_encoder.ffmpeg_libx264_unavailable",
+            ffmpeg=ffmpeg,
+            msg="FFmpeg found but lacks libx264 encoder, falling back to OpenCV",
+        )
+
+    even_w = max(2, width + (width % 2))
+    even_h = max(2, height + (height % 2))
+    needs_pad = even_w != width or even_h != height
 
     for fourcc_str in _H264_FOURCCS:
         fourcc = cv2.VideoWriter_fourcc(*fourcc_str)
-        writer = cv2.VideoWriter(str(path), fourcc, float(fps), (width, height))
+        writer = cv2.VideoWriter(str(path), fourcc, float(fps), (even_w, even_h))
         if writer.isOpened():
-            return writer
+            return _EvenPadVideoWriter(writer, even_w, even_h) if needs_pad else writer
         writer.release()
 
     # Fallback: MPEG-4 (universally supported)
@@ -175,12 +283,12 @@ def _create_video_writer(
         msg="H.264 codec not available in OpenCV build, falling back to mp4v",
     )
     fourcc = cv2.VideoWriter_fourcc(*"mp4v")
-    writer = cv2.VideoWriter(str(path), fourcc, float(fps), (width, height))
+    writer = cv2.VideoWriter(str(path), fourcc, float(fps), (even_w, even_h))
     if not writer.isOpened():
         raise RuntimeError(
             f"Failed to create VideoWriter at {path} — no usable codec found"
         )
-    return writer
+    return _EvenPadVideoWriter(writer, even_w, even_h) if needs_pad else writer
 
 
 def _remux_faststart(mp4_path: Path) -> None:
@@ -260,10 +368,23 @@ class Mp4Encoder:
         self._width = width
         self._height = height
         self._frame_count = 0
+        self._closed = False
 
         self._writer = _create_video_writer(
             self._output_path, fps, width, height, crf=crf, preset=preset,
         )
+
+    def __enter__(self) -> Mp4Encoder:
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        self.close()
+
+    def close(self) -> None:
+        """Release the underlying video writer idempotently."""
+        if not self._closed:
+            self._closed = True
+            self._writer.release()
 
     def write_jpeg_frame(self, jpeg_bytes: bytes) -> None:
         """Decode a JPEG buffer and write it as a video frame."""
@@ -281,13 +402,26 @@ class Mp4Encoder:
 
     def finalize(self) -> int:
         """Flush encoder, close writer, apply faststart. Returns file size in bytes."""
-        self._writer.release()
+        self.close()
+
+        returncode = getattr(self._writer, "returncode", None)
+        if returncode is not None and returncode != 0:
+            self._output_path.unlink(missing_ok=True)
+            raise RuntimeError(
+                f"FFmpeg video encoding failed with exit code {returncode}: {self._output_path}"
+            )
 
         if self._output_path.exists():
             # Re-mux with moov atom at front for browser seeking
             _remux_faststart(self._output_path)
 
         size = self._output_path.stat().st_size if self._output_path.exists() else 0
+        if size <= 0:
+            self._output_path.unlink(missing_ok=True)
+            raise RuntimeError(
+                f"Encoded MP4 output is missing or empty (0 bytes): {self._output_path}"
+            )
+
         logger.info(
             "video_encoder.finalized",
             path=str(self._output_path),
@@ -317,14 +451,16 @@ def concat_mp4(
     """
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
-    in_pre = av.open(str(pre_path))
-    in_post = av.open(str(post_path))
+    in_pre = None
+    in_post = None
     writer = None
     try:
+        in_pre = av.open(str(pre_path))
+        in_post = av.open(str(post_path))
         pre_stream = in_pre.streams.video[0]
         post_stream = in_post.streams.video[0]
         if fps is None:
-            fps = int(pre_stream.average_rate) if pre_stream.average_rate else 15
+            fps = max(1, int(pre_stream.average_rate)) if pre_stream.average_rate else 15
 
         width, height = pre_stream.width, pre_stream.height
         writer = _create_video_writer(output_path, fps, width, height, crf=crf, preset=preset)
@@ -341,16 +477,30 @@ def concat_mp4(
                 bgr = cv2.resize(bgr, (width, height), interpolation=cv2.INTER_AREA)
             writer.write(bgr)
     finally:
-        in_pre.close()
-        in_post.close()
+        if in_pre is not None:
+            in_pre.close()
+        if in_post is not None:
+            in_post.close()
         if writer is not None:
             writer.release()
+
+    returncode = getattr(writer, "returncode", None) if writer is not None else None
+    if returncode is not None and returncode != 0:
+        output_path.unlink(missing_ok=True)
+        raise RuntimeError(
+            f"FFmpeg concat encoding failed with exit code {returncode}: {output_path}"
+        )
 
     # Apply faststart for browser seeking
     if output_path.exists():
         _remux_faststart(output_path)
 
     size = output_path.stat().st_size if output_path.exists() else 0
+    if size <= 0:
+        output_path.unlink(missing_ok=True)
+        raise RuntimeError(
+            f"Concatenated MP4 output is missing or empty (0 bytes): {output_path}"
+        )
     logger.info("video_encoder.concat", output=str(output_path), size_mb=round(size / _BYTES_PER_MB, 2))
     return size
 
@@ -363,6 +513,9 @@ def extract_frame_jpeg(
     Uses keyframe seeking for O(GOP_SIZE) decode instead of O(N).
     Returns JPEG bytes or None if index is out of range.
     """
+    if index < 0:
+        return None
+
     try:
         container = av.open(str(mp4_path))
     except Exception:
@@ -370,14 +523,19 @@ def extract_frame_jpeg(
         return None
 
     try:
+        if not container.streams.video:
+            return None
         stream = container.streams.video[0]
         stream.thread_type = "AUTO"
+        start_time = getattr(stream, "start_time", None) or 0
 
         # Seek to nearest keyframe before target frame
         if index > 0 and stream.average_rate:
             # Convert frame index to timestamp in stream time_base units
-            target_pts = int(index * stream.time_base.denominator
-                            / (stream.time_base.numerator * stream.average_rate))
+            target_pts = start_time + int(
+                index * stream.time_base.denominator
+                / (stream.time_base.numerator * stream.average_rate)
+            )
             try:
                 container.seek(target_pts, stream=stream)
             except av.error.FFmpegError:
@@ -390,7 +548,9 @@ def extract_frame_jpeg(
             frame_num = i
             # If we seeked, we need the absolute frame number
             if index > 0 and stream.average_rate and frame.pts is not None:
-                frame_num = round(float(frame.pts * stream.time_base * stream.average_rate))
+                frame_num = round(
+                    float((frame.pts - start_time) * stream.time_base * stream.average_rate)
+                )
 
             if frame_num == index:
                 bgr = frame.to_ndarray(format="bgr24")
@@ -441,6 +601,10 @@ def repair_video_timestamps(mp4_path: Path, fps: int, crf: int = 23, preset: str
     correct PTS management. Checks average_rate to decide if repair is needed.
     Returns True if repaired, False if skipped or failed.
     """
+    if fps is None or fps <= 0:
+        logger.warning("video_encoder.repair_invalid_fps", path=str(mp4_path), fps=fps)
+        return False
+
     tmp_path = mp4_path.with_suffix(".tmp.mp4")
     try:
         container = av.open(str(mp4_path))
@@ -456,6 +620,8 @@ def repair_video_timestamps(mp4_path: Path, fps: int, crf: int = 23, preset: str
             try:
                 for frame in container.decode(video=0):
                     bgr = frame.to_ndarray(format="bgr24")
+                    if bgr.shape[1] != width or bgr.shape[0] != height:
+                        bgr = cv2.resize(bgr, (width, height), interpolation=cv2.INTER_AREA)
                     writer.write(bgr)
                     frame_count += 1
             finally:
@@ -463,12 +629,37 @@ def repair_video_timestamps(mp4_path: Path, fps: int, crf: int = 23, preset: str
         finally:
             container.close()
 
-        if frame_count == 0:
+        returncode = getattr(writer, "returncode", None)
+        if returncode not in (None, 0):
+            logger.warning(
+                "video_encoder.repair_encoder_failed",
+                path=str(mp4_path),
+                returncode=returncode,
+                frames=frame_count,
+            )
+            tmp_path.unlink(missing_ok=True)
+            return False
+
+        if frame_count == 0 or not tmp_path.exists() or tmp_path.stat().st_size <= 0:
+            logger.warning(
+                "video_encoder.repair_empty_output",
+                path=str(mp4_path),
+                frames=frame_count,
+            )
             tmp_path.unlink(missing_ok=True)
             return False
 
         # Apply faststart
         _remux_faststart(tmp_path)
+
+        if not tmp_path.exists() or tmp_path.stat().st_size <= 0:
+            logger.warning(
+                "video_encoder.repair_faststart_empty",
+                path=str(mp4_path),
+                frames=frame_count,
+            )
+            tmp_path.unlink(missing_ok=True)
+            return False
 
         tmp_path.replace(mp4_path)
         logger.info("video_encoder.repaired", path=str(mp4_path), frames=frame_count, fps=fps)

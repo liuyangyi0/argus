@@ -123,7 +123,10 @@ class ActiveLearningSampler:
         """Shannon entropy for binary classification: H(p) = -p*log2(p) - (1-p)*log2(1-p).
 
         Returns value in [0, 1] where 1.0 = maximum uncertainty (p=0.5).
+        Non-finite inputs return 0.0.
         """
+        if not math.isfinite(p):
+            return 0.0
         p = max(min(p, 0.9999), 0.0001)  # clamp for log safety
         return -(p * math.log2(p) + (1 - p) * math.log2(1 - p))
 
@@ -133,18 +136,22 @@ class ActiveLearningSampler:
         Uses a rolling window of scores to estimate the local prediction
         uncertainty. High variance around the threshold → high entropy.
         """
-        if camera_id not in self._score_buffers:
-            self._score_buffers[camera_id] = deque(maxlen=self._buffer_size)
+        if not math.isfinite(score):
+            return 0.0
 
-        buf = self._score_buffers[camera_id]
-        buf.append(score)
+        with self._lock:
+            if camera_id not in self._score_buffers:
+                self._score_buffers[camera_id] = deque(maxlen=self._buffer_size)
 
-        if len(buf) < 5:
-            return self.binary_entropy(score)
+            buf = self._score_buffers[camera_id]
+            buf.append(score)
+            scores = list(buf)
+
+        binary_h = self.binary_entropy(score)
+        if len(scores) < 5:
+            return binary_h
 
         # Combine binary entropy with score variance in the window
-        binary_h = self.binary_entropy(score)
-        scores = list(buf)
         mean_score = sum(scores) / len(scores)
         variance = sum((s - mean_score) ** 2 for s in scores) / len(scores)
 
@@ -158,6 +165,9 @@ class ActiveLearningSampler:
     def _on_frame_analyzed(self, event: FrameAnalyzed) -> None:
         """EventBus handler: evaluate frame uncertainty and potentially queue it."""
         score = event.anomaly_score
+        if not math.isfinite(score):
+            return
+
         cfg = self._config
 
         # Only process frames in the uncertain zone
@@ -167,36 +177,35 @@ class ActiveLearningSampler:
         # Compute entropy
         entropy = self.score_distribution_entropy(event.camera_id, score)
 
-        if entropy < cfg.entropy_threshold:
+        if not math.isfinite(entropy) or entropy < cfg.entropy_threshold:
             return
 
-        # Rate limit per camera
-        now = time.time()
-        last_push = self._last_push_time.get(event.camera_id, 0.0)
-        if now - last_push < cfg.min_push_interval:
-            return
-
-        self._last_push_time[event.camera_id] = now
-
-        # Save frame and emit event (frame saving is done by the pipeline caller)
         frame_path = str(
             self._output_dir / event.camera_id / f"uncertain_{event.frame_number}.jpg"
         )
+        buf_key = f"{event.camera_id}:{event.frame_number}"
 
-        uncertain = UncertainFrame(
-            camera_id=event.camera_id,
-            frame_number=event.frame_number,
-            anomaly_score=score,
-            entropy=entropy,
-            frame_path=frame_path,
-        )
-
+        # Rate limit, enqueue, and pop buffered frame under self._lock; release
+        # before disk I/O, DB writes, or EventBus publishing to avoid deadlocks.
         with self._lock:
+            now = time.time()
+            last_push = self._last_push_time.get(event.camera_id, 0.0)
+            if now - last_push < cfg.min_push_interval:
+                return
+
+            self._last_push_time[event.camera_id] = now
+
+            uncertain = UncertainFrame(
+                camera_id=event.camera_id,
+                frame_number=event.frame_number,
+                anomaly_score=score,
+                entropy=entropy,
+                frame_path=frame_path,
+            )
             self._queue.append(uncertain)
+            buffered_frame = self._frame_buffer.pop(buf_key, None)
 
         # Auto-save frame from buffer
-        buf_key = f"{event.camera_id}:{event.frame_number}"
-        buffered_frame = self._frame_buffer.pop(buf_key, None)
         if buffered_frame is not None:
             self.save_frame(event.camera_id, buffered_frame, event.frame_number)
 
@@ -228,11 +237,13 @@ class ActiveLearningSampler:
         Only the latest frame per camera is kept to limit memory usage.
         """
         key = f"{camera_id}:{frame_number}"
-        # Evict old entries for this camera
-        old_keys = [k for k in self._frame_buffer if k.startswith(f"{camera_id}:")]
-        for k in old_keys:
-            del self._frame_buffer[k]
-        self._frame_buffer[key] = frame
+        prefix = f"{camera_id}:"
+        with self._lock:
+            # Evict old entries for this camera
+            old_keys = [k for k in self._frame_buffer if k.startswith(prefix)]
+            for k in old_keys:
+                del self._frame_buffer[k]
+            self._frame_buffer[key] = frame
 
     def _persist_to_db(self, uncertain: UncertainFrame) -> None:
         """Persist uncertain frame to database labeling queue."""
@@ -296,28 +307,36 @@ class ActiveLearningSampler:
         Increments the labeled counter. When enough labels accumulate
         (>= retrain_threshold), publishes a retraining trigger event.
         """
+        should_trigger_retrain = False
+        retrain_labeled_count = 0
+        retrain_cameras: list[str] = []
+
         with self._lock:
             for i, uf in enumerate(self._queue):
                 if uf.camera_id == camera_id and uf.frame_number == frame_number:
                     del self._queue[i]
                     self._labeled_count += 1
                     self._labeled_since_retrain += 1
+                    if self._labeled_since_retrain >= self._config.retrain_trigger_count:
+                        self._labeled_since_retrain = 0
+                        should_trigger_retrain = True
+                        retrain_labeled_count = self._labeled_count
+                        retrain_cameras = list(self._score_buffers.keys())
                     break
             else:
                 return None
 
-        # Event-driven retrain trigger: fire when enough labels accumulated
-        if self._labeled_since_retrain >= self._config.retrain_trigger_count:
-            self._labeled_since_retrain = 0
+        # Event-driven retrain trigger: fire OUTSIDE self._lock to avoid deadlocks
+        if should_trigger_retrain:
             if self._event_bus:
                 self._event_bus.publish(RetrainingTriggered(
                     reason="active_learning",
-                    labeled_count=self._labeled_count,
-                    cameras=list(self._score_buffers.keys()),
+                    labeled_count=retrain_labeled_count,
+                    cameras=retrain_cameras,
                 ))
             logger.info(
                 "active_learning.retrain_triggered",
-                labeled_count=self._labeled_count,
+                labeled_count=retrain_labeled_count,
                 trigger_count=self._config.retrain_trigger_count,
             )
 
@@ -325,21 +344,24 @@ class ActiveLearningSampler:
 
     @property
     def queue_size(self) -> int:
-        return len(self._queue)
+        with self._lock:
+            return len(self._queue)
 
     @property
     def labeled_count(self) -> int:
-        return self._labeled_count
+        with self._lock:
+            return self._labeled_count
 
     def get_stats(self) -> dict:
         """Return active learning statistics for dashboard."""
-        return {
-            "enabled": self._config.enabled,
-            "queue_size": len(self._queue),
-            "max_queue_size": self._config.max_queue_size,
-            "entropy_threshold": self._config.entropy_threshold,
-            "cameras_tracked": len(self._score_buffers),
-            "labeled_count": self._labeled_count,
-            "labeled_since_retrain": self._labeled_since_retrain,
-            "retrain_trigger_count": self._config.retrain_trigger_count,
-        }
+        with self._lock:
+            return {
+                "enabled": self._config.enabled,
+                "queue_size": len(self._queue),
+                "max_queue_size": self._config.max_queue_size,
+                "entropy_threshold": self._config.entropy_threshold,
+                "cameras_tracked": len(self._score_buffers),
+                "labeled_count": self._labeled_count,
+                "labeled_since_retrain": self._labeled_since_retrain,
+                "retrain_trigger_count": self._config.retrain_trigger_count,
+            }

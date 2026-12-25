@@ -376,6 +376,11 @@ def test_reexport_api_invokes_trainer_with_requested_format(tmp_path, monkeypatc
         "format": "openvino",
         "quantization": "fp16",
     }
+    trainer.recalibrate_model.return_value = {"status": "ok"}
+    camera = SimpleNamespace(camera_id="cam_01", anomaly=SimpleNamespace(threshold=0.7))
+    monkeypatch.setattr(compute_manager, "get_camera_config", lambda camera_id: camera)
+    app.state.baseline_manager = MagicMock()
+    app.state.baseline_manager.get_baseline_dir.return_value = baseline_dir
     monkeypatch.setattr(
         "argus.dashboard.routes.models._get_trainer",
         lambda _request: trainer,
@@ -397,7 +402,12 @@ def test_reexport_api_invokes_trainer_with_requested_format(tmp_path, monkeypatc
         camera_id="cam_01",
         zone_id="reexport-source",
         image_size=256,
+        image_threshold=0.7,
     )
+
+    response = client.post(f"/api/models/{version_id}/recalibrate")
+    assert response.status_code == 200
+    assert trainer.recalibrate_model.call_args.kwargs["image_threshold"] == 0.7
 
 
 def test_reexport_api_prefers_shared_app_state_trainer(tmp_path, compute_manager):

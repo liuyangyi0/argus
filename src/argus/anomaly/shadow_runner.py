@@ -6,6 +6,7 @@ NEVER triggers alerts. Used during the shadow stage of the release pipeline.
 
 from __future__ import annotations
 
+import math
 import threading
 import time
 from datetime import datetime, timezone
@@ -46,54 +47,63 @@ class ShadowRunner:
 
         self._frame_counter = 0
         self._lock = threading.Lock()
+        self._load_lock = threading.Lock()
         self._pending_logs: list[ShadowInferenceLog] = []
         self._detector = None  # Lazy-loaded
         self._load_failures = 0
+        self._inference_failures = 0
         self._max_load_retries = 3
         self._retry_cooldown_frames = 500  # frames between retries
         self._frames_since_last_failure = 0
 
     def _ensure_loaded(self) -> bool:
-        """Lazy-load the shadow model on first use, with limited retries."""
+        """Lazy-load the shadow model on first use, serialized to avoid GPU double-load."""
         if self._detector is not None:
             return True
-        if self._load_failures >= self._max_load_retries:
-            return False
 
-        # Cooldown: wait N frames between retries after first failure
-        if self._load_failures > 0:
-            self._frames_since_last_failure += 1
-            if self._frames_since_last_failure < self._retry_cooldown_frames:
+        with self._load_lock:
+            if self._detector is not None:
+                return True
+            if self._load_failures >= self._max_load_retries:
                 return False
-            self._frames_since_last_failure = 0
 
-        try:
-            from argus.anomaly.detector import AnomalibDetector
+            # Cooldown: wait N frames between retries after first failure
+            if self._load_failures > 0:
+                self._frames_since_last_failure += 1
+                if self._frames_since_last_failure < self._retry_cooldown_frames:
+                    return False
+                self._frames_since_last_failure = 0
 
-            self._detector = AnomalibDetector(
-                model_path=self._shadow_model_path,
-                threshold=self._threshold,
-                inference_backend=self._inference_backend,
-                camera_id=self._camera_id,
-            )
-            if self._detector.load() is not True:
-                raise RuntimeError("shadow detector did not load requested artifact")
-            logger.info(
-                "shadow_runner.loaded",
-                camera_id=self._camera_id,
-                shadow_version=self._shadow_version_id,
-            )
-            return True
-        except Exception as e:
-            self._load_failures += 1
-            self._frames_since_last_failure = 0
-            logger.error(
-                "shadow_runner.load_failed",
-                error=str(e),
-                attempt=self._load_failures,
-                max_retries=self._max_load_retries,
-            )
-            return False
+            try:
+                from argus.anomaly.detector import AnomalibDetector
+
+                detector = AnomalibDetector(
+                    model_path=self._shadow_model_path,
+                    threshold=self._threshold,
+                    inference_backend=self._inference_backend,
+                    camera_id=self._camera_id,
+                )
+                loaded = detector.load()
+                if loaded is not True:
+                    raise RuntimeError("shadow detector did not load requested artifact")
+                self._detector = detector
+                logger.info(
+                    "shadow_runner.loaded",
+                    camera_id=self._camera_id,
+                    shadow_version=self._shadow_version_id,
+                )
+                return True
+            except Exception as e:
+                self._detector = None
+                self._load_failures += 1
+                self._frames_since_last_failure = 0
+                logger.error(
+                    "shadow_runner.load_failed",
+                    error=str(e),
+                    attempt=self._load_failures,
+                    max_retries=self._max_load_retries,
+                )
+                return False
 
     def prepare(self) -> bool:
         """Eagerly load the exact shadow artifact for release preparation."""
@@ -120,11 +130,37 @@ class ShadowRunner:
             return
 
         try:
+            detector = self._detector
+            if detector is None:
+                return
             t0 = time.perf_counter()
-            result = self._detector.predict(frame)
+            result = detector.predict(frame)
             latency_ms = (time.perf_counter() - t0) * 1000
 
-            shadow_score = result.anomaly_score if result else 0.0
+            detection_failed = (
+                result is None
+                or getattr(result, "detection_failed", False) is True
+            )
+            raw_score = None if result is None else getattr(result, "anomaly_score", None)
+            try:
+                shadow_score = float(raw_score) if raw_score is not None else float("nan")
+            except (TypeError, ValueError):
+                shadow_score = float("nan")
+
+            if detection_failed or not math.isfinite(shadow_score):
+                with self._lock:
+                    self._inference_failures += 1
+                    failures = self._inference_failures
+                logger.warning(
+                    "shadow_runner.inference_failed",
+                    camera_id=self._camera_id,
+                    shadow_version=self._shadow_version_id,
+                    detection_failed=detection_failed,
+                    score=raw_score,
+                    inference_failures=failures,
+                )
+                return
+
             shadow_would_alert = shadow_score >= self._threshold
 
             log = ShadowInferenceLog(
@@ -150,6 +186,8 @@ class ShadowRunner:
                 self._write_logs(flush_batch)
 
         except Exception as e:
+            with self._lock:
+                self._inference_failures += 1
             logger.warning("shadow_runner.predict_error", error=str(e))
 
     def flush(self) -> None:
@@ -182,3 +220,7 @@ class ShadowRunner:
     @property
     def frame_count(self) -> int:
         return self._frame_counter
+
+    @property
+    def inference_failures(self) -> int:
+        return self._inference_failures

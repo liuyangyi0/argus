@@ -7,15 +7,17 @@ any training job executes.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import uuid
 from datetime import datetime, timezone
 
 import structlog
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Query, Request
 from fastapi.responses import JSONResponse
 from sqlalchemy import select
 
+from argus.dashboard._security import is_safe_segment
 from argus.dashboard.api_response import (
     api_conflict,
     api_forbidden,
@@ -83,20 +85,23 @@ def _get_pending_job(db, job_id: str):
 
 
 @router.get("/json")
-async def list_training_jobs(
+def list_training_jobs(
     request: Request,
     status: str | None = None,
     job_type: str | None = None,
     camera_id: str | None = None,
-    limit: int = 50,
+    limit: int = Query(50, ge=1, le=200),
 ):
     """List training jobs with optional filters."""
+    if not require_permission(request, "manage_training"):
+        return api_forbidden("权限不足")
+
     db = _get_db(request)
     if db is None:
         return api_unavailable("数据库不可用")
 
     jobs = db.list_training_jobs(
-        status=status, job_type=job_type, camera_id=camera_id, limit=min(limit, 200),
+        status=status, job_type=job_type, camera_id=camera_id, limit=limit,
     )
     pending_count = db.count_pending_jobs()
     return api_success({
@@ -107,8 +112,11 @@ async def list_training_jobs(
 
 
 @router.get("/{job_id}")
-async def get_training_job(request: Request, job_id: str):
+def get_training_job(request: Request, job_id: str):
     """Get training job detail."""
+    if not require_permission(request, "manage_training"):
+        return api_forbidden("权限不足")
+
     db = _get_db(request)
     if db is None:
         return api_unavailable("数据库不可用")
@@ -128,7 +136,7 @@ async def get_training_job(request: Request, job_id: str):
 
 
 @router.get("/{job_id}/source-alerts")
-async def get_training_job_source_alerts(request: Request, job_id: str):
+def get_training_job_source_alerts(request: Request, job_id: str):
     """List the alerts whose feedback fed into this training job.
 
     Reverse lookup path:
@@ -148,6 +156,9 @@ async def get_training_job_source_alerts(request: Request, job_id: str):
 
     Capped at 50 alerts to keep the response small for the UI panel.
     """
+    if not require_permission(request, "manage_training"):
+        return api_forbidden("权限不足")
+
     db = _get_db(request)
     if db is None:
         return api_unavailable("数据库不可用")
@@ -245,26 +256,41 @@ async def create_training_job(request: Request):
             "anomaly_head 类型任务需要指定 camera_id",
         )
 
-    # Validate camera_id exists in config
-    if camera_id:
+    # Validate camera_id exists in config and is path-safe
+    if camera_id is not None:
+        if not isinstance(camera_id, str) or not is_safe_segment(camera_id):
+            return api_validation_error("camera_id 参数不合法")
         config = getattr(request.app.state, "config", None)
         if config and not any(c.camera_id == camera_id for c in config.cameras):
             return api_validation_error(
                 f"摄像头 '{camera_id}' 在配置中不存在",
             )
 
+    zone_id = body.get("zone_id", "default")
+    if zone_id is None or zone_id == "":
+        zone_id = "default"
+    if not isinstance(zone_id, str) or not is_safe_segment(zone_id):
+        return api_validation_error("zone_id 参数不合法")
+
+    dataset_version = body.get("dataset_version")
+    if dataset_version is not None:
+        if not isinstance(dataset_version, str) or not is_safe_segment(dataset_version):
+            return api_validation_error("dataset_version 参数不合法")
+
     hyperparams = body.get("hyperparameters")
+    if hyperparams is not None and not isinstance(hyperparams, dict):
+        return api_validation_error("hyperparameters 必须是对象")
     if isinstance(hyperparams, dict) and "scene_workflow" in hyperparams:
         return api_validation_error("场景训练必须从受控场景工作流提交，不能直接指定 lineage")
-    if hyperparams and isinstance(hyperparams, dict):
+    if hyperparams:
         param_errors = validate_hyperparameters(hyperparams)
         if param_errors:
             return api_validation_error(
                 f"超参数校验失败: {'; '.join(param_errors)}",
             )
 
-    # 痛点 2: dataset_selection 多版本合并训练。Validate the JSON shape here
-    # so a malformed payload is rejected before the job lands in the queue.
+    # 痛点 2: dataset_selection 多版本合并训练。Validate the JSON shape and
+    # path segments here so malformed or traversal payloads never land in the queue.
     dataset_selection_raw = body.get("dataset_selection")
     dataset_selection_serialized: str | None = None
     if dataset_selection_raw is not None:
@@ -274,6 +300,13 @@ async def create_training_job(request: Request):
             sel = DatasetSelection.from_payload(dataset_selection_raw)
         except (ValueError, TypeError) as e:
             return api_validation_error(f"dataset_selection 无效: {e}")
+        for item in sel.items:
+            if not (
+                is_safe_segment(item.camera_id)
+                and is_safe_segment(item.zone_id)
+                and is_safe_segment(item.version)
+            ):
+                return api_validation_error("dataset_selection 包含非法的路径参数")
         if camera_id and sel.camera_id != camera_id:
             return api_validation_error(
                 f"dataset_selection 摄像头 ({sel.camera_id}) 与 camera_id ({camera_id}) 不一致"
@@ -281,30 +314,33 @@ async def create_training_job(request: Request):
         dataset_selection_serialized = sel.to_json()
 
     job_id = str(uuid.uuid4())[:12]
+    actor = current_username(request)
 
-    base_model_version = None
-    if job_type == TrainingJobType.ANOMALY_HEAD.value:
-        backbone = db.get_active_backbone()
-        if backbone:
-            base_model_version = backbone.backbone_version_id
+    def _save_job() -> None:
+        base_model_version = None
+        if job_type == TrainingJobType.ANOMALY_HEAD.value:
+            backbone = db.get_active_backbone()
+            if backbone:
+                base_model_version = backbone.backbone_version_id
 
-    record = TrainingJobRecord(
-        job_id=job_id,
-        job_type=job_type,
-        camera_id=camera_id,
-        zone_id=body.get("zone_id", "default"),
-        model_type=body.get("model_type"),
-        trigger_type=body.get("trigger_type", TrainingTriggerType.MANUAL.value),
-        triggered_by=current_username(request),
-        confirmation_required=True,
-        status=TrainingJobStatus.PENDING_CONFIRMATION.value,
-        base_model_version=base_model_version,
-        dataset_version=body.get("dataset_version"),
-        dataset_selection=dataset_selection_serialized,
-        hyperparameters=json.dumps(hyperparams) if hyperparams else None,
-    )
+        record = TrainingJobRecord(
+            job_id=job_id,
+            job_type=job_type,
+            camera_id=camera_id,
+            zone_id=zone_id,
+            model_type=body.get("model_type"),
+            trigger_type=body.get("trigger_type", TrainingTriggerType.MANUAL.value),
+            triggered_by=actor,
+            confirmation_required=True,
+            status=TrainingJobStatus.PENDING_CONFIRMATION.value,
+            base_model_version=base_model_version,
+            dataset_version=dataset_version,
+            dataset_selection=dataset_selection_serialized,
+            hyperparameters=json.dumps(hyperparams) if hyperparams else None,
+        )
+        db.save_training_job(record)
 
-    db.save_training_job(record)
+    await asyncio.to_thread(_save_job)
     logger.info(
         "training_job.created",
         job_id=job_id,
@@ -318,7 +354,7 @@ async def create_training_job(request: Request):
 @router.post("/{job_id}/confirm")
 async def confirm_training_job(request: Request, job_id: str):
     """Human confirms a pending training job (writes audit log)."""
-    if not require_human_permission(request, "manage_training"):
+    if not await asyncio.to_thread(require_human_permission, request, "manage_training"):
         return api_forbidden("训练审批需要开启认证并使用有效个人账号登录；共享 API 凭证不能代替人工审批")
     denied = _deny_without_training_permission(request)
     if denied:
@@ -328,29 +364,35 @@ async def confirm_training_job(request: Request, job_id: str):
     if db is None:
         return api_unavailable("数据库不可用")
 
-    job, err = _get_pending_job(db, job_id)
-    if err:
-        return err
-
     # Approval identity belongs to the authenticated session, never JSON input.
     confirmed_by = current_username(request)
     now = datetime.now(timezone.utc)
 
-    # Atomic compare-and-swap: only transition if still pending_confirmation
-    updated = db.update_training_job(
-        job_id,
-        expected_status=TrainingJobStatus.PENDING_CONFIRMATION.value,
-        status=TrainingJobStatus.QUEUED.value,
-        confirmed_by=confirmed_by,
-        confirmed_at=now,
-    )
-    if updated is False:
-        return api_conflict("任务已确认或状态已变更")
+    def _confirm_job():
+        job, err = _get_pending_job(db, job_id)
+        if err:
+            return err
 
-    _write_audit(
-        db, confirmed_by, "training_job.confirm", job_id,
-        f"Confirmed {job.job_type} job for {job.camera_id or 'all cameras'}",
-    )
+        # Atomic compare-and-swap: only transition if still pending_confirmation
+        updated = db.update_training_job(
+            job_id,
+            expected_status=TrainingJobStatus.PENDING_CONFIRMATION.value,
+            status=TrainingJobStatus.QUEUED.value,
+            confirmed_by=confirmed_by,
+            confirmed_at=now,
+        )
+        if updated is False:
+            return api_conflict("任务已确认或状态已变更")
+
+        _write_audit(
+            db, confirmed_by, "training_job.confirm", job_id,
+            f"Confirmed {job.job_type} job for {job.camera_id or 'all cameras'}",
+        )
+        return None
+
+    err_response = await asyncio.to_thread(_confirm_job)
+    if err_response is not None:
+        return err_response
 
     logger.info("training_job.confirmed", job_id=job_id, confirmed_by=confirmed_by)
     return api_success({"job_id": job_id, "new_status": "queued"})
@@ -359,7 +401,7 @@ async def confirm_training_job(request: Request, job_id: str):
 @router.post("/{job_id}/reject")
 async def reject_training_job(request: Request, job_id: str):
     """Human rejects a pending training job."""
-    if not require_human_permission(request, "manage_training"):
+    if not await asyncio.to_thread(require_human_permission, request, "manage_training"):
         return api_forbidden("训练审批需要开启认证并使用有效个人账号登录；共享 API 凭证不能代替人工审批")
     denied = _deny_without_training_permission(request)
     if denied:
@@ -368,10 +410,6 @@ async def reject_training_job(request: Request, job_id: str):
     db = _get_db(request)
     if db is None:
         return api_unavailable("数据库不可用")
-
-    job, err = _get_pending_job(db, job_id)
-    if err:
-        return err
 
     try:
         body = await request.json()
@@ -385,27 +423,38 @@ async def reject_training_job(request: Request, job_id: str):
     if not isinstance(reason, str):
         return api_validation_error("拒绝原因必须是字符串")
 
-    updated = db.update_training_job(
-        job_id,
-        expected_status=TrainingJobStatus.PENDING_CONFIRMATION.value,
-        status=TrainingJobStatus.REJECTED.value,
-        error=f"Rejected by {rejected_by}: {reason}" if reason else f"Rejected by {rejected_by}",
-    )
-    if not updated:
-        return api_conflict("任务已确认或状态已变更")
+    def _reject_job():
+        job, err = _get_pending_job(db, job_id)
+        if err:
+            return err
+        updated = db.update_training_job(
+            job_id,
+            expected_status=TrainingJobStatus.PENDING_CONFIRMATION.value,
+            status=TrainingJobStatus.REJECTED.value,
+            error=f"Rejected by {rejected_by}: {reason}" if reason else f"Rejected by {rejected_by}",
+        )
+        if not updated:
+            return api_conflict("任务已确认或状态已变更")
+        _write_audit(
+            db, rejected_by, "training_job.reject", job_id,
+            reason or "No reason provided",
+        )
+        return None
 
-    _write_audit(
-        db, rejected_by, "training_job.reject", job_id,
-        reason or "No reason provided",
-    )
+    err_response = await asyncio.to_thread(_reject_job)
+    if err_response is not None:
+        return err_response
 
     logger.info("training_job.rejected", job_id=job_id, rejected_by=rejected_by)
     return api_success({"job_id": job_id, "new_status": "rejected"})
 
 
 @router.get("/backbones/json")
-async def list_backbones(request: Request):
+def list_backbones(request: Request):
     """List backbone versions."""
+    if not require_permission(request, "manage_training"):
+        return api_forbidden("权限不足")
+
     db = _get_db(request)
     if db is None:
         return api_unavailable("数据库不可用")

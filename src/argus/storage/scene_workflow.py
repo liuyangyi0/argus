@@ -53,18 +53,51 @@ def _identifier(value: str) -> str:
     return value
 
 
-def _reject_links(path: Path) -> Path:
-    """Reject lexical symlink/reparse components before resolving a path."""
-    absolute = Path(os.path.abspath(path))
-    for item in (*reversed(absolute.parents), absolute):
-        try:
-            info = item.lstat()
-        except FileNotFoundError:
-            continue
-        if stat.S_ISLNK(info.st_mode) or (
+def _is_link_or_reparse(item: Path) -> bool:
+    try:
+        info = item.lstat()
+    except FileNotFoundError:
+        return False
+    return bool(
+        stat.S_ISLNK(info.st_mode)
+        or (
             getattr(info, "st_file_attributes", 0)
             & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
-        ):
+        )
+    )
+
+
+def _reject_links(path: Path, *, root: Path | None = None) -> Path:
+    """Reject lexical symlink/reparse components at or below *root*.
+
+    Stopping at the configured trusted *root* allows symlinked host volumes
+    above the application root (e.g. ``/tmp -> /private/tmp`` or
+    ``/opt/argus -> /mnt/nvme/argus``) while rejecting links at or inside
+    the managed root.
+    """
+    absolute = Path(os.path.abspath(path))
+    if root is None:
+        if _is_link_or_reparse(absolute):
+            raise ValueError("scene workflow paths must not contain links/reparse points")
+        return absolute.resolve()
+
+    trusted_root = Path(os.path.abspath(root))
+    try:
+        rel = absolute.relative_to(trusted_root)
+    except ValueError:
+        resolved_root = root.resolve()
+        try:
+            rel = absolute.relative_to(resolved_root)
+            trusted_root = resolved_root
+        except ValueError as exc:
+            raise ValueError("scene workflow path is outside its controlled root") from exc
+
+    current = trusted_root
+    if _is_link_or_reparse(current):
+        raise ValueError("scene workflow paths must not contain links/reparse points")
+    for part in rel.parts:
+        current = current / part
+        if _is_link_or_reparse(current):
             raise ValueError("scene workflow paths must not contain links/reparse points")
     return absolute.resolve()
 
@@ -78,8 +111,8 @@ def _relative_file(root: Path, value: str, suffixes: set[str]) -> Path:
     relative = Path(value)
     if relative.is_absolute() or any(part in {".", ".."} for part in value.split("/")):
         raise ValueError("input path must stay inside its controlled root")
-    target = _reject_links(root / relative)
-    if not target.is_relative_to(root) or target.suffix.lower() not in suffixes:
+    target = _reject_links(root / relative, root=root)
+    if not target.is_relative_to(root.resolve()) or target.suffix.lower() not in suffixes:
         raise ValueError("input path is outside its controlled root or has an invalid type")
     if not target.is_file():
         raise FileNotFoundError("controlled source file does not exist")
@@ -94,8 +127,8 @@ def _file_sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _read_json(path: Path) -> dict[str, Any]:
-    _reject_links(path)
+def _read_json(path: Path, *, root: Path | None = None) -> dict[str, Any]:
+    _reject_links(path, root=root)
     with path.open("rb") as handle:
         raw = handle.read(_MAX_JSON_BYTES + 1)
     if len(raw) > _MAX_JSON_BYTES:
@@ -106,8 +139,8 @@ def _read_json(path: Path) -> dict[str, Any]:
     return value
 
 
-def _write_json(path: Path, value: dict[str, Any]) -> None:
-    _reject_links(path)
+def _write_json(path: Path, value: dict[str, Any], *, root: Path | None = None) -> None:
+    _reject_links(path, root=root)
     temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
     try:
         with temporary.open("x", encoding="utf-8") as handle:
@@ -147,24 +180,28 @@ class SceneWorkflowService:
             raise SceneWorkflowConflict("camera scene policy changed; use a new workflow, do not reuse old thresholds")
 
     def _directory(self, camera_id: str, workflow_id: str) -> Path:
-        return _reject_links(self.root / _identifier(camera_id) / _identifier(workflow_id))
+        return _reject_links(
+            self.root / _identifier(camera_id) / _identifier(workflow_id),
+            root=self.root,
+        )
 
     def _baseline(self, camera_id: str, workflow_id: str) -> Path:
         return _reject_links(
-            self.baselines_dir / _identifier(camera_id) / "default" / f"scene-{_identifier(workflow_id)}"
+            self.baselines_dir / _identifier(camera_id) / "default" / f"scene-{_identifier(workflow_id)}",
+            root=self.baselines_dir,
         )
 
     def _profile_store(self, camera_id: str, profile_id: str | None = None) -> SceneProfileStore:
-        _reject_links(self.profiles_dir)
-        _reject_links(self.profiles_dir / _identifier(camera_id))
-        _reject_links(self.profiles_dir / camera_id / "active.json")
+        _reject_links(self.profiles_dir, root=self.profiles_dir)
+        _reject_links(self.profiles_dir / _identifier(camera_id), root=self.profiles_dir)
+        _reject_links(self.profiles_dir / camera_id / "active.json", root=self.profiles_dir)
         if profile_id is not None:
-            _reject_links(self.profiles_dir / camera_id / _identifier(profile_id))
+            _reject_links(self.profiles_dir / camera_id / _identifier(profile_id), root=self.profiles_dir)
         return SceneProfileStore(self.profiles_dir)
 
     def _active_selection(self, camera_id: str, store: SceneProfileStore) -> tuple[str | None, str | None]:
         """Bind an observed profile ID to the exact pointer, including ABA edits."""
-        marker = _reject_links(self.profiles_dir / _identifier(camera_id) / "active.json")
+        marker = _reject_links(self.profiles_dir / _identifier(camera_id) / "active.json", root=self.profiles_dir)
         before = _file_sha256(marker) if marker.exists() else None
         profile_id = store.get_active_profile_id(camera_id)
         after = _file_sha256(marker) if marker.exists() else None
@@ -173,7 +210,7 @@ class SceneWorkflowService:
         return profile_id, after
 
     def _load(self, camera_id: str, workflow_id: str) -> dict[str, Any]:
-        record = _read_json(self._directory(camera_id, workflow_id) / "workflow.json")
+        record = _read_json(self._directory(camera_id, workflow_id) / "workflow.json", root=self.root)
         if (
             record.get("schema_version") != WORKFLOW_SCHEMA
             or record.get("camera_id") != camera_id
@@ -184,7 +221,11 @@ class SceneWorkflowService:
         return record
 
     def _save(self, record: dict[str, Any]) -> None:
-        _write_json(self._directory(record["camera_id"], record["workflow_id"]) / "workflow.json", record)
+        _write_json(
+            self._directory(record["camera_id"], record["workflow_id"]) / "workflow.json",
+            record,
+            root=self.root,
+        )
 
     @contextmanager
     def _lock(self, camera_id: str, workflow_id: str, *, wait: bool = False) -> Iterator[None]:
@@ -208,7 +249,7 @@ class SceneWorkflowService:
 
     @contextmanager
     def _activation_lock(self, camera_id: str) -> Iterator[None]:
-        path = _reject_links(self.root / _identifier(camera_id)) / ".activation.lock"
+        path = _reject_links(self.root / _identifier(camera_id), root=self.root) / ".activation.lock"
         try:
             descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         except FileExistsError as exc:
@@ -242,11 +283,13 @@ class SceneWorkflowService:
         if normal_reference_confirmed is not True or not _SHA256.fullmatch(reference_sha256):
             raise ValueError("explicit normal-reference confirmation and SHA256 are required")
         reference = _relative_file(
-            _reject_links(self.baselines_dir / camera_id), reference_path, {".jpg", ".jpeg", ".png"},
+            _reject_links(self.baselines_dir / camera_id, root=self.baselines_dir),
+            reference_path,
+            {".jpg", ".jpeg", ".png"},
         )
         if _file_sha256(reference) != reference_sha256:
             raise SceneWorkflowConflict("selected reference changed; refresh before confirming")
-        if _reject_links(self.profiles_dir / camera_id / workflow_id).exists():
+        if _reject_links(self.profiles_dir / camera_id / workflow_id, root=self.profiles_dir).exists():
             raise SceneWorkflowConflict("runtime profile ID already exists; use a new workflow ID")
         self._audit(camera_id, workflow_id, actor, "scene_workflow.create.requested")
         now = datetime.now(timezone.utc).isoformat()
@@ -560,7 +603,7 @@ class SceneWorkflowService:
             self._save(record)
             try:
                 marker = baseline.root.parent / "current.txt"
-                _reject_links(marker)
+                _reject_links(marker, root=self.baselines_dir)
                 temporary = marker.with_name(f".current.{uuid.uuid4().hex}.tmp")
                 try:
                     with temporary.open("x", encoding="utf-8") as handle:
@@ -628,7 +671,7 @@ class SceneWorkflowService:
 
     def snapshot(self, camera_id: str) -> dict[str, Any]:
         _identifier(camera_id)
-        camera_root = _reject_links(self.root / camera_id)
+        camera_root = _reject_links(self.root / camera_id, root=self.root)
         workflows = []
         issues = []
         if camera_root.is_dir():
@@ -657,15 +700,27 @@ class SceneWorkflowService:
                 "model_version_id": profile.metadata.get("model_version_id"),
             } for profile in store.list_profiles(camera_id)]
         references = []
-        camera_baselines = _reject_links(self.baselines_dir / camera_id)
+        camera_baselines = _reject_links(self.baselines_dir / camera_id, root=self.baselines_dir)
         if camera_baselines.is_dir():
             for path in sorted(camera_baselines.glob("*/*/*")):
                 if len(references) >= 100:
                     break
                 if path.suffix.lower() not in {".png", ".jpg", ".jpeg"}:
                     continue
-                safe = _relative_file(camera_baselines, path.relative_to(camera_baselines).as_posix(), {".png", ".jpg", ".jpeg"})
-                references.append({"path": safe.relative_to(camera_baselines).as_posix(), "sha256": _file_sha256(safe)})
+                try:
+                    rel_posix = path.relative_to(camera_baselines).as_posix()
+                    safe = _relative_file(
+                        camera_baselines, rel_posix, {".png", ".jpg", ".jpeg"},
+                    )
+                    references.append({
+                        "path": safe.relative_to(camera_baselines).as_posix(),
+                        "sha256": _file_sha256(safe),
+                    })
+                except (OSError, ValueError) as exc:
+                    issues.append({
+                        "reference": path.name,
+                        "message": f"参考图像不可用或包含链接（{type(exc).__name__}），已跳过",
+                    })
         return {
             "camera_id": camera_id, "workflows": workflows, "issues": issues, "profiles": profiles, "references": references,
             "active_profile_revision": active_profile_revision,

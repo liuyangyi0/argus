@@ -74,7 +74,7 @@ class MultiCameraTriangulator:
         Requires at least 2 observations from different calibrated cameras.
         If more than 2 are provided, uses DLT with all views.
         """
-        # Filter to calibrated cameras and verify timing
+        # Filter to calibrated cameras and verify distinct camera count & timing
         valid = [
             obs for obs in observations
             if obs.camera_id in self._calibrations
@@ -82,7 +82,10 @@ class MultiCameraTriangulator:
         if len(valid) < 2:
             return None
 
-        # Check timestamps are close enough
+        if len({obs.camera_id for obs in valid}) < 2:
+            return None
+
+        # Reject observations whose timestamps exceed max_time_delta
         ts = [obs.timestamp for obs in valid]
         if max(ts) - min(ts) > self._max_dt:
             logger.warning(
@@ -90,6 +93,7 @@ class MultiCameraTriangulator:
                 delta=round(max(ts) - min(ts), 4),
                 max_delta=self._max_dt,
             )
+            return None
 
         if len(valid) == 2:
             return self._triangulate_stereo(valid[0], valid[1])
@@ -104,18 +108,19 @@ class MultiCameraTriangulator:
     ) -> WorldPoint:
         """Apply Snell's law correction for air→water interface.
 
-        Objects observed through the water surface appear displaced
-        due to refraction.  This shifts the estimated position to
-        account for the refractive index change at *entry_z_mm*.
+        Objects observed through the water surface appear shallower by
+        factor ``1 / n_water`` (paraxial Snell's law).  This shifts the
+        estimated depth to ``entry_z_mm - depth_below_surface * n_water``.
         """
+        if not np.isfinite(n_water) or n_water <= 0.0:
+            raise ValueError(f"n_water must be finite and positive, got {n_water!r}")
+
         if world_point.z_mm >= entry_z_mm:
             # Object is above water, no correction
             return world_point
 
         depth_below_surface = entry_z_mm - world_point.z_mm
-        # Apparent depth is shallower by factor 1/n_water
-        correction_factor = 1.0 - 1.0 / n_water
-        corrected_z = world_point.z_mm - depth_below_surface * correction_factor
+        corrected_z = entry_z_mm - depth_below_surface * n_water
 
         return WorldPoint(
             x_mm=world_point.x_mm,
@@ -143,17 +148,23 @@ class MultiCameraTriangulator:
 
         # Triangulate
         pts4d = cv2.triangulatePoints(P_a, P_b, pts_a.T, pts_b.T)  # 4xN
-        pts3d = pts4d[:3] / pts4d[3]  # dehomogenise → 3x1
+        w_hom = float(pts4d[3, 0])
+        if not np.isfinite(w_hom) or abs(w_hom) < 1e-12:
+            return None
+        pts3d = pts4d[:3, 0] / w_hom  # dehomogenise → (3,)
 
         world = WorldPoint(
-            x_mm=float(pts3d[0, 0]),
-            y_mm=float(pts3d[1, 0]),
-            z_mm=float(pts3d[2, 0]),
+            x_mm=float(pts3d[0]),
+            y_mm=float(pts3d[1]),
+            z_mm=float(pts3d[2]),
         )
 
-        # Compute reprojection error
-        reproj_a = cal_a.world_to_pixel(world.x_mm, world.y_mm, world.z_mm)
-        reproj_b = cal_b.world_to_pixel(world.x_mm, world.y_mm, world.z_mm)
+        # Compute reprojection error (also validates point is in front of both cameras)
+        try:
+            reproj_a = cal_a.world_to_pixel(world.x_mm, world.y_mm, world.z_mm)
+            reproj_b = cal_b.world_to_pixel(world.x_mm, world.y_mm, world.z_mm)
+        except ValueError:
+            return None
         err_a = np.hypot(reproj_a[0] - obs_a.pixel_x, reproj_a[1] - obs_a.pixel_y)
         err_b = np.hypot(reproj_b[0] - obs_b.pixel_x, reproj_b[1] - obs_b.pixel_y)
         mean_err = float((err_a + err_b) / 2.0)
@@ -190,18 +201,21 @@ class MultiCameraTriangulator:
         # SVD: solution is the last column of V^T
         _, _, Vt = np.linalg.svd(A)
         X = Vt[-1]  # homogeneous 4-vector
-        if abs(X[3]) < 1e-12:
+        if not np.isfinite(X[3]) or abs(float(X[3])) < 1e-12:
             return None
         X = X / X[3]
 
         world = WorldPoint(x_mm=float(X[0]), y_mm=float(X[1]), z_mm=float(X[2]))
 
-        # Mean reprojection error
+        # Mean reprojection error (also validates point is in front of all cameras)
         errors = []
         camera_ids = []
         for obs in observations:
             cal = self._calibrations[obs.camera_id]
-            rp = cal.world_to_pixel(world.x_mm, world.y_mm, world.z_mm)
+            try:
+                rp = cal.world_to_pixel(world.x_mm, world.y_mm, world.z_mm)
+            except ValueError:
+                return None
             err = np.hypot(rp[0] - obs.pixel_x, rp[1] - obs.pixel_y)
             errors.append(err)
             camera_ids.append(obs.camera_id)

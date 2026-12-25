@@ -7,6 +7,7 @@ Provides a unified health status for the dashboard and alerting.
 from __future__ import annotations
 
 import platform
+import threading
 import time
 from collections.abc import Iterable
 from dataclasses import asdict, dataclass, replace
@@ -104,6 +105,7 @@ class HealthMonitor:
         degradation_manager: object | None = None,
     ):
         self._start_time = time.monotonic()
+        self._lock = threading.RLock()
         self._camera_health: dict[str, CameraHealth] = {}
         self._total_alerts = 0
         self._on_change = on_change
@@ -131,53 +133,66 @@ class HealthMonitor:
         pipeline_mode: str | None = "active",
     ) -> None:
         """Update health data for a camera."""
-        prev = self._camera_health.get(camera_id)
-        was_connected = prev.connected if prev else True
-        now = time.monotonic()
-        # Polling a connected flag is not evidence of a newly captured frame.
-        # A reset counter must advance again before it renews freshness.
-        advanced = frames_captured > (prev.frames_captured if prev else 0)
-        last_frame_time = now if advanced else (prev.last_frame_time if prev else 0.0)
-        observed_since = prev.observed_since if prev and was_connected == connected else now
+        send_feedback = False
+        report_degradation = False
+        resolve_degradation = False
+        with self._lock:
+            prev = self._camera_health.get(camera_id)
+            was_connected = prev.connected if prev else True
+            now = time.monotonic()
+            # Polling a connected flag is not evidence of a newly captured frame.
+            # A reset counter must advance again before it renews freshness.
+            advanced = frames_captured > (prev.frames_captured if prev else 0)
+            last_frame_time = now if advanced else (prev.last_frame_time if prev else 0.0)
+            observed_since = prev.observed_since if prev and was_connected == connected else now
 
-        self._camera_health[camera_id] = CameraHealth(
-            camera_id=camera_id,
-            connected=connected,
-            frames_captured=frames_captured,
-            avg_latency_ms=avg_latency_ms,
-            reconnect_count=reconnect_count,
-            last_frame_time=last_frame_time,
-            error=error,
-            observed_since=observed_since,
-            scene_guard_usable=scene_guard_usable,
-            scene_guard_state=scene_guard_state,
-            scene_guard_reason=scene_guard_reason,
-            model_ready=model_ready,
-            model_error=model_error,
-            pipeline_mode=pipeline_mode,
-        )
+            self._camera_health[camera_id] = CameraHealth(
+                camera_id=camera_id,
+                connected=connected,
+                frames_captured=frames_captured,
+                avg_latency_ms=avg_latency_ms,
+                reconnect_count=reconnect_count,
+                last_frame_time=last_frame_time,
+                error=error,
+                observed_since=observed_since,
+                scene_guard_usable=scene_guard_usable,
+                scene_guard_state=scene_guard_state,
+                scene_guard_reason=scene_guard_reason,
+                model_ready=model_ready,
+                model_error=model_error,
+                pipeline_mode=pipeline_mode,
+            )
+
+            if self._feedback_manager and not connected and was_connected:
+                if camera_id not in self._degradation_feedback_sent:
+                    self._degradation_feedback_sent.add(camera_id)
+                    send_feedback = True
+            elif connected and camera_id in self._degradation_feedback_sent:
+                self._degradation_feedback_sent.discard(camera_id)
+
+            if self._degradation_manager is not None:
+                if not connected and was_connected:
+                    report_degradation = True
+                elif connected and not was_connected:
+                    resolve_degradation = True
+
         self._notify_change()
 
         # Passive feedback: camera disconnection or error
-        if self._feedback_manager and not connected and was_connected:
-            if camera_id not in self._degradation_feedback_sent:
-                self._degradation_feedback_sent.add(camera_id)
-                try:
-                    self._feedback_manager.submit_passive_feedback(
-                        camera_id=camera_id,
-                        zone_id="all",
-                        source="health",
-                        notes=f"Camera disconnected. error={error or 'none'}",
-                    )
-                except Exception:
-                    logger.debug("health.feedback_failed", camera_id=camera_id)
-        elif connected and camera_id in self._degradation_feedback_sent:
-            # Camera recovered — allow future feedback
-            self._degradation_feedback_sent.discard(camera_id)
+        if send_feedback and self._feedback_manager:
+            try:
+                self._feedback_manager.submit_passive_feedback(
+                    camera_id=camera_id,
+                    zone_id="all",
+                    source="health",
+                    notes=f"Camera disconnected. error={error or 'none'}",
+                )
+            except Exception:
+                logger.debug("health.feedback_failed", camera_id=camera_id)
 
         # UX v2 §5: Report degradation events to global bar
         if self._degradation_manager is not None:
-            if not connected and was_connected:
+            if report_degradation:
                 try:
                     self._degradation_manager.report(
                         category="rtsp_broken",
@@ -189,7 +204,7 @@ class HealthMonitor:
                     )
                 except Exception:
                     logger.debug("health.degradation_report_failed", camera_id=camera_id)
-            elif connected and not was_connected:
+            elif resolve_degradation:
                 try:
                     self._degradation_manager.resolve_by_category(
                         category="rtsp_broken", camera_id=camera_id
@@ -205,16 +220,30 @@ class HealthMonitor:
         readiness forever, or an offline configured camera disappears.
         """
         retained = set(camera_ids)
-        removed = set(self._camera_health) - retained
-        for camera_id in removed:
-            self._camera_health.pop(camera_id, None)
-            self._degradation_feedback_sent.discard(camera_id)
+        with self._lock:
+            removed = set(self._camera_health) - retained
+            for camera_id in removed:
+                self._camera_health.pop(camera_id, None)
+                self._degradation_feedback_sent.discard(camera_id)
         if removed:
+            if self._degradation_manager is not None:
+                for camera_id in removed:
+                    try:
+                        self._degradation_manager.resolve_by_category(
+                            category="rtsp_broken",
+                            camera_id=camera_id,
+                        )
+                    except Exception:
+                        logger.debug(
+                            "health.degradation_resolve_failed",
+                            camera_id=camera_id,
+                        )
             self._notify_change()
 
     def record_alert(self) -> None:
         """Increment the total alert counter."""
-        self._total_alerts += 1
+        with self._lock:
+            self._total_alerts += 1
         self._notify_change()
 
     def _notify_change(self) -> None:
@@ -225,46 +254,51 @@ class HealthMonitor:
         if not self._on_change:
             return
         try:
-            h = self.get_health()
-            connected = sum(1 for c in h.cameras if c.connected)
-            readiness_signature = tuple(
-                (c.camera_id, c.capture_state, c.pipeline_mode, c.detection_state, c.detection_reason)
-                for c in h.cameras
-            )
-            if (
-                h.status.value == self._last_status
-                and connected == self._last_connected_count
-                and readiness_signature == self._last_readiness_signature
-            ):
-                return  # no meaningful change
-            self._last_status = h.status.value
-            self._last_connected_count = connected
-            self._last_readiness_signature = readiness_signature
-            self._on_change("health", {
-                "status": h.status.value,
-                "uptime_seconds": round(h.uptime_seconds, 1),
-                "total_alerts": h.total_alerts,
-                "cameras": [
-                    {
-                        "camera_id": c.camera_id,
-                        "connected": c.connected,
-                        "frames_captured": c.frames_captured,
-                        "avg_latency_ms": round(c.avg_latency_ms, 1),
-                        "reconnect_count": c.reconnect_count,
-                        "capture_state": c.capture_state,
-                        "detection_state": c.detection_state,
-                        "detection_reason": c.detection_reason,
-                        "pipeline_mode": c.pipeline_mode,
-                    }
+            with self._lock:
+                h = self.get_health()
+                connected = sum(1 for c in h.cameras if c.connected)
+                readiness_signature = tuple(
+                    (c.camera_id, c.capture_state, c.pipeline_mode, c.detection_state, c.detection_reason)
                     for c in h.cameras
-                ],
-            })
+                )
+                if (
+                    h.status.value == self._last_status
+                    and connected == self._last_connected_count
+                    and readiness_signature == self._last_readiness_signature
+                ):
+                    return  # no meaningful change
+                self._last_status = h.status.value
+                self._last_connected_count = connected
+                self._last_readiness_signature = readiness_signature
+                payload = {
+                    "status": h.status.value,
+                    "uptime_seconds": round(h.uptime_seconds, 1),
+                    "total_alerts": h.total_alerts,
+                    "cameras": [
+                        {
+                            "camera_id": c.camera_id,
+                            "connected": c.connected,
+                            "frames_captured": c.frames_captured,
+                            "avg_latency_ms": round(c.avg_latency_ms, 1),
+                            "reconnect_count": c.reconnect_count,
+                            "capture_state": c.capture_state,
+                            "detection_state": c.detection_state,
+                            "detection_reason": c.detection_reason,
+                            "pipeline_mode": c.pipeline_mode,
+                        }
+                        for c in h.cameras
+                    ],
+                }
+            self._on_change("health", payload)
         except Exception as e:
             logger.debug("health.notify_failed", error=str(e))
 
     def get_health(self) -> SystemHealth:
         """Get the current system health snapshot."""
-        cameras = [self._camera_snapshot(c) for c in list(self._camera_health.values())]
+        with self._lock:
+            raw_cameras = list(self._camera_health.values())
+            total_alerts = self._total_alerts
+        cameras = [self._camera_snapshot(c) for c in raw_cameras]
         connected_count = sum(
             1 for c in cameras if c.connected and c.capture_state != "stale"
         )
@@ -282,14 +316,15 @@ class HealthMonitor:
             status=status,
             uptime_seconds=time.monotonic() - self._start_time,
             cameras=cameras,
-            total_alerts=self._total_alerts,
+            total_alerts=total_alerts,
             platform=platform.platform(),
             python_version=platform.python_version(),
         )
 
     def get_camera_health(self, camera_id: str) -> dict | None:
         """Get a single camera health record as a dashboard-friendly dict."""
-        health = self._camera_health.get(camera_id)
+        with self._lock:
+            health = self._camera_health.get(camera_id)
         if health is None:
             return None
 
@@ -336,7 +371,9 @@ class HealthMonitor:
 
     def get_detection_readiness(self) -> dict:
         """Detection readiness is independent from process liveness."""
-        cameras = [asdict(self._camera_snapshot(c)) for c in list(self._camera_health.values())]
+        with self._lock:
+            raw_cameras = list(self._camera_health.values())
+        cameras = [asdict(self._camera_snapshot(c)) for c in raw_cameras]
         ready = bool(cameras) and all(c["detection_state"] == "ready" for c in cameras)
         return {
             "ready": ready,
@@ -350,7 +387,9 @@ class HealthMonitor:
 
     def check_stale_cameras(self, max_stale_seconds: float = 30.0) -> list[str]:
         """Find cameras that haven't produced frames recently."""
+        with self._lock:
+            items = list(self._camera_health.items())
         return [
-            camera_id for camera_id, health in list(self._camera_health.items())
+            camera_id for camera_id, health in items
             if self._camera_snapshot(health, max_stale_seconds).capture_state == "stale"
         ]

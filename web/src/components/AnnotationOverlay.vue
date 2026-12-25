@@ -1,5 +1,5 @@
 <template>
-  <div class="annotation-root" :style="{ width: width + 'px', height: height + 'px' }">
+  <div class="annotation-root">
     <canvas
       ref="canvasRef"
       :width="width"
@@ -35,7 +35,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, watch, nextTick } from 'vue'
+import { ref, watch, nextTick, onUnmounted } from 'vue'
 import { saveAnnotations } from '../api/alerts'
 import { message } from 'ant-design-vue'
 
@@ -73,22 +73,41 @@ function labelText(label: string) {
   return { anomaly: '异物', false_positive: '误报', suspicious: '可疑' }[label] || label
 }
 
+function toCanvasCoords(e: MouseEvent) {
+  const canvas = canvasRef.value!
+  const rect = canvas.getBoundingClientRect()
+  const scaleX = rect.width > 0 ? props.width / rect.width : 1
+  const scaleY = rect.height > 0 ? props.height / rect.height : 1
+  return {
+    x: Math.max(0, Math.min(props.width, (e.clientX - rect.left) * scaleX)),
+    y: Math.max(0, Math.min(props.height, (e.clientY - rect.top) * scaleY)),
+  }
+}
+
+function detachWindowMouseUp() {
+  window.removeEventListener('mouseup', onMouseUp)
+}
+
 function onMouseDown(e: MouseEvent) {
-  const rect = canvasRef.value!.getBoundingClientRect()
-  startX.value = e.clientX - rect.left
-  startY.value = e.clientY - rect.top
+  const pt = toCanvasCoords(e)
+  startX.value = pt.x
+  startY.value = pt.y
+  currentX.value = pt.x
+  currentY.value = pt.y
   drawing.value = true
+  window.addEventListener('mouseup', onMouseUp)
 }
 
 function onMouseMove(e: MouseEvent) {
   if (!drawing.value) return
-  const rect = canvasRef.value!.getBoundingClientRect()
-  currentX.value = e.clientX - rect.left
-  currentY.value = e.clientY - rect.top
+  const pt = toCanvasCoords(e)
+  currentX.value = pt.x
+  currentY.value = pt.y
   redraw()
 }
 
 function onMouseUp() {
+  detachWindowMouseUp()
   if (!drawing.value) return
   drawing.value = false
   const x = Math.min(startX.value, currentX.value)
@@ -161,17 +180,23 @@ async function submit() {
   }
 }
 
-watch(() => annotations.value.length, () => nextTick(redraw))
+watch(() => [annotations.value.length, props.width, props.height], () => nextTick(redraw))
+onUnmounted(() => {
+  detachWindowMouseUp()
+})
 </script>
 
 <style scoped>
 .annotation-root {
-  position: relative;
+  position: absolute;
+  inset: 0;
+  pointer-events: auto;
 }
 .annotation-canvas {
   position: absolute;
-  top: 0;
-  left: 0;
+  inset: 0;
+  width: 100%;
+  height: 100%;
   cursor: crosshair;
   z-index: 10;
 }

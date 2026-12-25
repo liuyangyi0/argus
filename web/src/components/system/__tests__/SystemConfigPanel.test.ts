@@ -7,8 +7,11 @@ import SystemConfigPanel from '../SystemConfigPanel.vue'
 import { useAuthStore } from '../../../stores/useAuthStore'
 import {
   getAudioAlerts,
+  getDetectionParams,
+  getNotifications,
   listBackups,
   updateDetectionParams,
+  updateNotifications,
 } from '../../../api'
 import { getCameras } from '../../../api/cameras'
 
@@ -23,14 +26,14 @@ const antStubs = vi.hoisted(() => ({
     template: '<button type="button" :disabled="disabled" @click="$emit(\'click\', $event)"><slot name="icon" /><slot /></button>',
   },
   inputNumber: {
-    props: ['value', 'min', 'max', 'step'],
+    props: ['value', 'min', 'max', 'step', 'disabled'],
     emits: ['update:value'],
-    template: '<input class="ant-input-number" type="number" :value="value" @input="$emit(\'update:value\', Number($event.target.value))" />',
+    template: '<input class="ant-input-number" type="number" :disabled="disabled" :value="value" @input="$emit(\'update:value\', Number($event.target.value))" />',
   },
   slider: {
-    props: ['value', 'min', 'max', 'step'],
+    props: ['value', 'min', 'max', 'step', 'disabled'],
     emits: ['update:value'],
-    template: '<input data-test="anomaly-slider" type="range" :value="value" @input="$emit(\'update:value\', Number($event.target.value))" />',
+    template: '<input data-test="anomaly-slider" type="range" :disabled="disabled" :value="value" @input="$emit(\'update:value\', Number($event.target.value))" />',
   },
   table: {
     props: ['columns', 'dataSource'],
@@ -44,9 +47,9 @@ const antStubs = vi.hoisted(() => ({
     Text: { template: '<span><slot /></span>' },
   },
   switch: {
-    props: ['checked'],
+    props: ['checked', 'disabled'],
     emits: ['update:checked'],
-    template: '<button type="button" @click="$emit(\'update:checked\', !checked)">{{ checked ? "开" : "关" }}</button>',
+    template: '<button type="button" :disabled="disabled" @click="$emit(\'update:checked\', !checked)">{{ checked ? "开" : "关" }}</button>',
   },
   select: {
     Option: {
@@ -58,9 +61,9 @@ const antStubs = vi.hoisted(() => ({
     template: '<select :value="value" @change="$emit(\'update:value\', $event.target.value)"><slot /></select>',
   },
   input: {
-    props: ['value'],
+    props: ['value', 'disabled'],
     emits: ['update:value'],
-    template: '<input :value="value" @input="$emit(\'update:value\', $event.target.value)" />',
+    template: '<input :disabled="disabled" :value="value" @input="$emit(\'update:value\', $event.target.value)" />',
   },
   space: { template: '<span><slot /></span>' },
   popconfirm: { template: '<span><slot /></span>' },
@@ -75,7 +78,9 @@ vi.mock('../../../api', () => ({
   createBackup: vi.fn(),
   getAudioAlerts: vi.fn(),
   updateAudioAlerts: vi.fn(),
+  getDetectionParams: vi.fn(),
   updateDetectionParams: vi.fn(),
+  getNotifications: vi.fn(),
   updateNotifications: vi.fn(),
   testWebhook: vi.fn(),
   restartCamera: vi.fn(),
@@ -127,14 +132,33 @@ describe('SystemConfigPanel detection params', () => {
     useAuthStore().currentUser = { username: 'admin', role: 'admin' }
     vi.mocked(getAudioAlerts).mockReset()
     vi.mocked(getCameras).mockReset()
+    vi.mocked(getDetectionParams).mockReset()
+    vi.mocked(getNotifications).mockReset()
     vi.mocked(listBackups).mockReset()
     vi.mocked(updateDetectionParams).mockReset()
+    vi.mocked(updateNotifications).mockReset()
     vi.mocked(message.success).mockReset()
     vi.mocked(message.warning).mockReset()
     vi.mocked(message.error).mockReset()
 
     vi.mocked(getAudioAlerts).mockResolvedValue({ low: {}, medium: {}, high: {} })
     vi.mocked(getCameras).mockResolvedValue({ cameras: [{ camera_id: 'dev_cam', connected: true }] } as any)
+    vi.mocked(getDetectionParams).mockResolvedValue({
+      anomaly_threshold: 0.72,
+      sev_info: 0.4,
+      sev_low: 0.6,
+      sev_medium: 0.8,
+      sev_high: 0.92,
+      temp_gap: 10,
+      temp_overlap: 0.3,
+      supp_zone: 300,
+      supp_cam: 60,
+    })
+    vi.mocked(getNotifications).mockResolvedValue({
+      webhook_enabled: true,
+      webhook_url: 'https://hooks.example.com/alerts',
+      webhook_timeout: 12,
+    })
     vi.mocked(listBackups).mockResolvedValue({ backups: [] })
   })
 
@@ -216,8 +240,10 @@ describe('SystemConfigPanel detection params', () => {
     expect(wrapper.text()).toContain('保存当前配置')
     expect(wrapper.text()).toContain('更新检测参数')
     expect(wrapper.text()).toContain('保存音频配置')
+    expect(wrapper.text()).not.toContain('数据备份')
     expect(wrapper.text()).not.toContain('立即备份')
     expect(wrapper.text()).not.toContain('恢复')
+    expect(listBackups).not.toHaveBeenCalled()
 
     const saveButton = wrapper.findAll('button').find(button => button.text().includes('更新检测参数'))
     expect(saveButton).toBeTruthy()
@@ -225,5 +251,62 @@ describe('SystemConfigPanel detection params', () => {
     await flushPromises()
 
     expect(updateDetectionParams).toHaveBeenCalled()
+  })
+
+  it('hydrates server detection params and webhook config on mount', async () => {
+    const wrapper = mount(SystemConfigPanel, {
+      global: { plugins: [pinia] },
+    })
+    await flushPromises()
+
+    expect(getDetectionParams).toHaveBeenCalledTimes(1)
+    expect(getNotifications).toHaveBeenCalledTimes(1)
+    expect(listBackups).toHaveBeenCalledTimes(1)
+
+    expect((wrapper.get('[data-test="anomaly-slider"]').element as HTMLInputElement).value).toBe('0.72')
+    const inputs = wrapper.findAll('input.ant-input-number')
+    expect((inputs[0]!.element as HTMLInputElement).value).toBe('0.4')
+    expect((inputs[1]!.element as HTMLInputElement).value).toBe('0.6')
+    expect((inputs[2]!.element as HTMLInputElement).value).toBe('0.8')
+    expect((inputs[3]!.element as HTMLInputElement).value).toBe('0.92')
+    expect((inputs[4]!.element as HTMLInputElement).value).toBe('12')
+
+    const textInputs = wrapper.findAll('input:not([type="number"]):not([type="range"])')
+    expect((textInputs[0]!.element as HTMLInputElement).value).toBe('https://hooks.example.com/alerts')
+  })
+
+  it('disables saves and surfaces retry banners when config hydration fails, and reports backend save errors', async () => {
+    vi.mocked(getDetectionParams).mockRejectedValueOnce(new Error('backend detection read error'))
+    vi.mocked(getNotifications).mockRejectedValueOnce(new Error('backend webhook read error'))
+
+    const wrapper = mount(SystemConfigPanel, {
+      global: { plugins: [pinia] },
+    })
+    await flushPromises()
+
+    expect(wrapper.get('[data-test="detection-load-error"]').text()).toContain('backend detection read error')
+    expect(wrapper.get('[data-test="webhook-load-error"]').text()).toContain('backend webhook read error')
+
+    const saveDetBtn = wrapper.findAll('button').find(b => b.text().includes('更新检测参数'))!
+    const saveWebhookBtn = wrapper.findAll('button').find(b => b.text().trim() === '保存')!
+    expect(saveDetBtn.attributes('disabled')).toBeDefined()
+    expect(saveWebhookBtn.attributes('disabled')).toBeDefined()
+
+    // Retry webhook hydration and verify backend error message surfaces on save failure
+    vi.mocked(getNotifications).mockResolvedValueOnce({
+      webhook_enabled: true,
+      webhook_url: 'https://hooks.example.com/alerts',
+      webhook_timeout: 8,
+    })
+    vi.mocked(updateNotifications).mockRejectedValueOnce(new Error('webhook_url 目标地址被安全策略拒绝'))
+
+    await wrapper.get('[data-test="webhook-load-error"] button').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-test="webhook-load-error"]').exists()).toBe(false)
+    expect(saveWebhookBtn.attributes('disabled')).toBeUndefined()
+
+    await saveWebhookBtn.trigger('click')
+    await flushPromises()
+    expect(message.error).toHaveBeenCalledWith('webhook_url 目标地址被安全策略拒绝')
   })
 })

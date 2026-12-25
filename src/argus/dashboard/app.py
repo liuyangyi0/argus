@@ -10,8 +10,10 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import hashlib
+import math
 import os
 import secrets
+import threading
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -398,6 +400,17 @@ def create_app(
         lifespan=lifespan,
     )
 
+    def _sanitize_json_nonfinite(value: object) -> object:
+        if isinstance(value, float) and not math.isfinite(value):
+            return str(value)
+        if isinstance(value, dict):
+            return {k: _sanitize_json_nonfinite(v) for k, v in value.items()}
+        if isinstance(value, list):
+            return [_sanitize_json_nonfinite(item) for item in value]
+        if isinstance(value, tuple):
+            return [_sanitize_json_nonfinite(item) for item in value]
+        return value
+
     # ── Unified failure contract ──
     # Streaming/file successes are intentionally not wrapped. Their failures
     # still pass through these handlers and use the canonical JSON envelope.
@@ -413,7 +426,7 @@ def create_app(
             status_code=422,
             data={
                 "request_id": request_id,
-                "errors": jsonable_encoder(exc.errors()),
+                "errors": _sanitize_json_nonfinite(jsonable_encoder(exc.errors())),
             },
             headers=_error_headers(request),
         )
@@ -456,12 +469,19 @@ def create_app(
     app.state.alerts_dir = Path(alerts_dir) if alerts_dir else Path("data/alerts")
     app.state.config = config
     app.state.config_path = config_path
+    app.state.config_lock = threading.RLock()
     app.state.task_manager = task_manager
     app.state.ws_manager = ws_manager
     app.state.go2rtc = go2rtc
     app.state.stream_registry = stream_registry
     app.state.camera_orchestrator = camera_orchestrator
     app.state.baseline_lifecycle = BaselineLifecycle(database) if database else None
+    if (
+        baseline_manager is not None
+        and app.state.baseline_lifecycle is not None
+        and getattr(baseline_manager, "_lifecycle", None) is None
+    ):
+        baseline_manager._lifecycle = app.state.baseline_lifecycle
     app.state.baseline_manager = baseline_manager
     app.state.model_trainer = model_trainer
 
@@ -897,7 +917,8 @@ def create_app(
         )
         auth_cfg = getattr(config, "auth", None) or AuthConfig()
         secret = getattr(app.state, "session_secret", "")
-        identity = resolve_ws_identity(
+        identity = await asyncio.to_thread(
+            resolve_ws_identity,
             token,
             auth_cfg,
             session_secret=secret,
@@ -949,7 +970,8 @@ def create_app(
                 async def wait_until_session_invalid() -> None:
                     while True:
                         await asyncio.sleep(30)
-                        current = resolve_ws_identity(
+                        current = await asyncio.to_thread(
+                            resolve_ws_identity,
                             token,
                             auth_cfg,
                             session_secret=secret,
@@ -1013,7 +1035,8 @@ def create_app(
         )
         auth_cfg = getattr(config, "auth", None) or AuthConfig()
         secret = getattr(app.state, "session_secret", "")
-        identity = resolve_ws_identity(
+        identity = await asyncio.to_thread(
+            resolve_ws_identity,
             token,
             auth_cfg,
             session_secret=secret,

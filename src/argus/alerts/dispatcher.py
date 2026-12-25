@@ -34,6 +34,12 @@ from argus.storage.database import Database
 
 logger = structlog.get_logger()
 
+_DB_RETRY_BACKOFFS: tuple[float, ...] = (0.05, 0.15)
+
+
+class _CircuitBreakerOpenError(Exception):
+    """Internal signal that a worker skipped delivery because the CB is open."""
+
 
 class AlertDispatcher:
     """Dispatches alerts to all configured channels.
@@ -63,14 +69,16 @@ class AlertDispatcher:
         self._alerts_dir.mkdir(parents=True, exist_ok=True)
         self._http_client = None
         self._shutdown = threading.Event()
+        self._outbox_lock = threading.Lock()
         # M3: Cache disk space check to avoid frequent syscalls
         self._disk_space_ok: bool = True
-        self._disk_space_checked_at: float = 0.0
+        self._disk_space_checked_at: float | None = None
 
         # DET-009: Circuit breaker for webhook dispatch
         cb_config = CircuitBreakerConfig(
             failure_threshold=config.circuit_breaker_threshold,
             recovery_timeout_seconds=config.circuit_breaker_timeout,
+            fallback_file=self._alerts_dir / "circuit_breaker_state.json",
         )
         self._circuit_breaker = CircuitBreaker(cb_config)
 
@@ -211,7 +219,14 @@ class AlertDispatcher:
         """
         self._on_alert_ws = broadcaster
         if broadcaster is not None:
-            self._drain_alert_outbox()
+            try:
+                self._drain_alert_outbox()
+            except Exception as exc:
+                logger.warning(
+                    "dispatch.outbox_drain_failed",
+                    context="set_websocket_broadcaster",
+                    error=str(exc),
+                )
 
     def dispatch(self, alert: Alert) -> None:
         """Send an alert to all configured channels."""
@@ -342,35 +357,59 @@ class AlertDispatcher:
         heatmap_path: str | None,
         evidence_unavailable: bool = False,
     ) -> None:
-        """Persist alert to database (worker-safe; swallows exceptions).
+        """Persist alert to database (worker-safe; retries transient DB errors).
 
-        后台 _db_worker 线程会循环调用本方法。这里必须把异常吃掉,否则
-        worker 线程会因为单条告警写库失败而退出,后续告警全部丢失。
-        如果调用方需要在写失败时感知到失败(例如同步 fallback 路径),
+        后台 _db_worker 线程会循环调用本方法。遇到短暂 SQLite 锁或瞬时 DB 错误时
+        做有界重试（最多 3 次，退避 0.05s / 0.15s），全部失败后再吞掉异常以防
+        worker 线程退出。如果调用方需要在写失败时感知到失败（例如同步 fallback 路径），
         应改用 ``_dispatch_database_strict``。
         """
-        try:
-            self._dispatch_database_strict(
-                alert,
-                snapshot_path,
-                heatmap_path,
-                evidence_unavailable,
-            )
-        except Exception as e:
-            logger.error("dispatch.db_failed", alert_id=alert.alert_id, error=str(e))
-            get_error_channel().emit(
-                severity=SEVERITY_ERROR,
-                source="dispatcher",
-                code="db_failed",
-                message=f"后台 worker 写库失败 (alert_id={alert.alert_id})",
-                context={
-                    "alert_id": alert.alert_id,
-                    "camera_id": alert.camera_id,
-                    "severity": alert.severity.value,
-                    "error_type": type(e).__name__,
-                    "error": str(e),
-                },
-            )
+        max_attempts = len(_DB_RETRY_BACKOFFS) + 1
+        last_exc: Exception | None = None
+        for attempt in range(1, max_attempts + 1):
+            try:
+                self._dispatch_database_strict(
+                    alert,
+                    snapshot_path,
+                    heatmap_path,
+                    evidence_unavailable,
+                )
+                return
+            except Exception as e:
+                last_exc = e
+                if attempt < max_attempts:
+                    delay = _DB_RETRY_BACKOFFS[attempt - 1]
+                    logger.warning(
+                        "dispatch.db_retry",
+                        alert_id=alert.alert_id,
+                        attempt=attempt,
+                        max_attempts=max_attempts,
+                        backoff_seconds=delay,
+                        error=str(e),
+                    )
+                    time.sleep(delay)
+
+        assert last_exc is not None
+        logger.error(
+            "dispatch.db_failed",
+            alert_id=alert.alert_id,
+            error=str(last_exc),
+            attempts=max_attempts,
+        )
+        get_error_channel().emit(
+            severity=SEVERITY_ERROR,
+            source="dispatcher",
+            code="db_failed",
+            message=f"后台 worker 写库失败 (alert_id={alert.alert_id})",
+            context={
+                "alert_id": alert.alert_id,
+                "camera_id": alert.camera_id,
+                "severity": alert.severity.value,
+                "error_type": type(last_exc).__name__,
+                "error": str(last_exc),
+                "attempts": max_attempts,
+            },
+        )
 
     def _dispatch_database_strict(
         self,
@@ -463,7 +502,17 @@ class AlertDispatcher:
                 },
             },
         )
-        self._drain_alert_outbox()
+        try:
+            self._drain_alert_outbox()
+        except Exception as exc:
+            # The alert + outbox row are already committed; do not re-raise and
+            # cause a duplicate save_alert() retry. The next worker tick will
+            # replay pending outbox rows.
+            logger.warning(
+                "dispatch.outbox_drain_failed",
+                alert_id=alert.alert_id,
+                error=str(exc),
+            )
 
     def _publish_persisted_alert(
         self,
@@ -492,52 +541,61 @@ class AlertDispatcher:
 
     def _drain_alert_outbox(self, limit: int = 100) -> int:
         """Publish committed alert events in order and retain failures."""
-        broadcaster = self._on_alert_ws
-        if broadcaster is None:
-            return 0
+        with self._outbox_lock:
+            broadcaster = self._on_alert_ws
+            if broadcaster is None:
+                return 0
 
-        delivered = 0
-        supports_metadata = self._broadcaster_accepts_metadata(broadcaster)
-        for event in self._db.get_pending_outbox_events(limit=limit):
-            item = event.to_dict()
-            payload = item["payload"]
-            try:
-                if supports_metadata:
-                    accepted = broadcaster(
-                        item["topic"],
-                        payload,
-                        event_type=item["event_type"],
-                        resource_id=item["resource_id"],
+            delivered = 0
+            supports_metadata = self._broadcaster_accepts_metadata(broadcaster)
+            for event in self._db.get_pending_outbox_events(limit=limit):
+                item = event.to_dict()
+                payload = item["payload"]
+                try:
+                    if supports_metadata:
+                        accepted = broadcaster(
+                            item["topic"],
+                            payload,
+                            event_type=item["event_type"],
+                            resource_id=item["resource_id"],
+                            event_id=item["event_id"],
+                            occurred_at=item["created_at"],
+                        )
+                    else:
+                        # Test doubles and legacy integrations can remain two-arg;
+                        # preserve the durable id inside data for observability.
+                        accepted = broadcaster(
+                            item["topic"],
+                            {"outbox_event_id": item["event_id"], **payload},
+                        )
+                    if accepted is False:
+                        raise RuntimeError("websocket broadcaster did not accept event")
+                    if not self._db.mark_outbox_published(item["event_id"]):
+                        raise RuntimeError("outbox event disappeared before acknowledgement")
+                    delivered += 1
+                except Exception as exc:
+                    try:
+                        self._db.mark_outbox_failed(item["event_id"], str(exc))
+                    except Exception as mark_exc:
+                        logger.warning(
+                            "dispatch.outbox_mark_failed_error",
+                            event_id=item["event_id"],
+                            resource_id=item["resource_id"],
+                            error=str(mark_exc),
+                        )
+                    logger.warning(
+                        "dispatch.outbox_delivery_failed",
                         event_id=item["event_id"],
-                        occurred_at=item["created_at"],
+                        resource_id=item["resource_id"],
+                        error=str(exc),
                     )
-                else:
-                    # Test doubles and legacy integrations can remain two-arg;
-                    # preserve the durable id inside data for observability.
-                    accepted = broadcaster(
-                        item["topic"],
-                        {"outbox_event_id": item["event_id"], **payload},
-                    )
-                if accepted is False:
-                    raise RuntimeError("websocket broadcaster did not accept event")
-                if not self._db.mark_outbox_published(item["event_id"]):
-                    raise RuntimeError("outbox event disappeared before acknowledgement")
-                delivered += 1
-            except Exception as exc:
-                self._db.mark_outbox_failed(item["event_id"], str(exc))
-                logger.warning(
-                    "dispatch.outbox_delivery_failed",
-                    event_id=item["event_id"],
-                    resource_id=item["resource_id"],
-                    error=str(exc),
-                )
-                # Preserve transaction order. A later retry will continue from
-                # this event instead of showing clients a newer state first.
-                break
+                    # Preserve transaction order. A later retry will continue from
+                    # this event instead of showing clients a newer state first.
+                    break
 
-            if item["topic"] == "alerts" and item["event_type"] == "created":
-                self._publish_audio_alert(payload)
-        return delivered
+                if item["topic"] == "alerts" and item["event_type"] == "created":
+                    self._publish_audio_alert(payload)
+            return delivered
 
     def _publish_audio_alert(self, payload: dict) -> None:
         """Publish the non-durable audio hint after the alert event is accepted."""
@@ -579,6 +637,7 @@ class AlertDispatcher:
         payloads (single attempt each, no backoff) so the process can exit
         without dropping items that were already queued before shutdown.
         """
+        pending_on_shutdown: dict | None = None
         while not self._shutdown.is_set():
             try:
                 data = queue.get(timeout=5.0)
@@ -588,6 +647,7 @@ class AlertDispatcher:
             backoff = 1.0
             for attempt in range(1, max_retries + 1):
                 if self._shutdown.is_set():
+                    pending_on_shutdown = data
                     break
                 try:
                     send_fn(data)
@@ -595,6 +655,8 @@ class AlertDispatcher:
                         f"dispatch.{channel}_ok",
                         alert_id=data.get("alert_id"),
                     )
+                    break
+                except _CircuitBreakerOpenError:
                     break
                 except Exception as e:
                     if attempt >= max_retries:
@@ -611,7 +673,9 @@ class AlertDispatcher:
                             error=str(e),
                             attempt=attempt,
                         )
-                        self._shutdown.wait(timeout=min(backoff, 30.0))
+                        if self._shutdown.wait(timeout=min(backoff, 30.0)):
+                            pending_on_shutdown = data
+                            break
                         backoff = min(backoff * 2, 30.0)
 
         # Drain phase: single attempt per item, no retry/backoff. The DB
@@ -620,13 +684,24 @@ class AlertDispatcher:
         drained = 0
         failed = 0
         while True:
-            try:
-                data = queue.get_nowait()
-            except Empty:
-                break
+            if pending_on_shutdown is not None:
+                data = pending_on_shutdown
+                pending_on_shutdown = None
+            else:
+                try:
+                    data = queue.get_nowait()
+                except Empty:
+                    break
             try:
                 send_fn(data)
                 drained += 1
+            except _CircuitBreakerOpenError:
+                logger.warning(
+                    f"dispatch.{channel}_dropped_on_shutdown",
+                    alert_id=data.get("alert_id"),
+                    reason="circuit_open",
+                )
+                continue
             except Exception as e:
                 failed += 1
                 logger.error(
@@ -649,19 +724,36 @@ class AlertDispatcher:
         rather than silently dropped.
         """
         logger.info("db_worker.started")
-        self._drain_alert_outbox()
+        try:
+            self._drain_alert_outbox()
+        except Exception as exc:
+            logger.warning(
+                "dispatch.outbox_drain_failed",
+                context="db_worker_startup",
+                error=str(exc),
+            )
         while not self._shutdown.is_set():
             try:
                 data = self._db_queue.get(timeout=1.0)
             except Empty:
-                self._drain_alert_outbox()
+                try:
+                    self._drain_alert_outbox()
+                except Exception as exc:
+                    logger.warning(
+                        "dispatch.outbox_drain_failed",
+                        context="db_worker_poll",
+                        error=str(exc),
+                    )
                 continue
-            self._dispatch_database(
-                data["alert"],
-                data["snapshot_path"],
-                data["heatmap_path"],
-                data.get("evidence_unavailable", False),
-            )
+            try:
+                self._dispatch_database(
+                    data["alert"],
+                    data["snapshot_path"],
+                    data["heatmap_path"],
+                    data.get("evidence_unavailable", False),
+                )
+            finally:
+                self._db_queue.task_done()
 
         # Drain remaining items. _dispatch_database swallows its own exceptions
         # (see its try/except), so failures here are logged, not raised.
@@ -671,12 +763,15 @@ class AlertDispatcher:
                 data = self._db_queue.get_nowait()
             except Empty:
                 break
-            self._dispatch_database(
-                data["alert"],
-                data["snapshot_path"],
-                data["heatmap_path"],
-                data.get("evidence_unavailable", False),
-            )
+            try:
+                self._dispatch_database(
+                    data["alert"],
+                    data["snapshot_path"],
+                    data["heatmap_path"],
+                    data.get("evidence_unavailable", False),
+                )
+            finally:
+                self._db_queue.task_done()
             drained += 1
         if drained:
             logger.info("db_worker.drain_complete", drained=drained)
@@ -689,11 +784,26 @@ class AlertDispatcher:
             if self._http_client is None:
                 import httpx
                 self._http_client = httpx.Client(timeout=self._config.webhook.timeout)
-            response = self._http_client.post(self._config.webhook.url, json=payload)
+            headers: dict[str, str] = {}
+            alert_id = payload.get("alert_id")
+            if alert_id:
+                headers["Idempotency-Key"] = str(alert_id)
+            response = self._http_client.post(
+                self._config.webhook.url,
+                json=payload,
+                headers=headers,
+            )
             response.raise_for_status()
             self._circuit_breaker.record_success()
 
         def send_with_cb(payload: dict) -> None:
+            if not self._circuit_breaker.allow_request():
+                logger.warning(
+                    "dispatch.circuit_open_in_worker",
+                    alert_id=payload.get("alert_id"),
+                    msg="Circuit breaker open in webhook worker, skipping delivery",
+                )
+                raise _CircuitBreakerOpenError()
             try:
                 send(payload)
             except Exception:
@@ -733,7 +843,14 @@ class AlertDispatcher:
 
             filename = f"{alert.alert_id}_snapshot.jpg"
             path = date_dir / filename
-            cv2.imwrite(str(path), annotated, [cv2.IMWRITE_JPEG_QUALITY, 90])
+            ok = cv2.imwrite(str(path), annotated, [cv2.IMWRITE_JPEG_QUALITY, 90])
+            if not ok:
+                logger.error(
+                    "dispatch.snapshot_write_failed",
+                    alert_id=alert.alert_id,
+                    path=str(path),
+                )
+                return None
             return str(path)
         except Exception as e:
             logger.error("dispatch.snapshot_save_failed", error=str(e))
@@ -747,13 +864,19 @@ class AlertDispatcher:
     ) -> np.ndarray:
         """Draw red rectangles around anomaly regions with score labels (DET-007)."""
         annotated = frame.copy()
-        if heatmap is None:
+        if heatmap is None or heatmap.size == 0:
             return annotated
 
         from argus.core.anomaly_postprocess import AnomalyMapProcessor
 
         h, w = frame.shape[:2]
-        heatmap_resized = cv2.resize(heatmap, (w, h))
+        clean_heatmap = np.nan_to_num(
+            np.asarray(heatmap, dtype=np.float32),
+            nan=0.0,
+            posinf=1.0,
+            neginf=0.0,
+        )
+        heatmap_resized = cv2.resize(clean_heatmap, (w, h))
 
         processor = AnomalyMapProcessor(min_contour_area=100)
         regions = processor.extract_regions(heatmap_resized, threshold=0.5)
@@ -779,13 +902,25 @@ class AlertDispatcher:
             date_dir = self._alerts_dir / _date_folder(alert.timestamp) / alert.camera_id
             date_dir.mkdir(parents=True, exist_ok=True)
 
-            # Convert normalized heatmap (0-1) to colored image
-            heatmap_uint8 = (alert.heatmap * 255).astype(np.uint8)
+            # Sanitize and clip normalized heatmap (0-1) to prevent NaN/Inf/wraparound
+            clean_heatmap = np.clip(
+                np.nan_to_num(alert.heatmap, nan=0.0, posinf=1.0, neginf=0.0),
+                0.0,
+                1.0,
+            )
+            heatmap_uint8 = (clean_heatmap * 255).astype(np.uint8)
             colored = cv2.applyColorMap(heatmap_uint8, cv2.COLORMAP_JET)
 
             filename = f"{alert.alert_id}_heatmap.jpg"
             path = date_dir / filename
-            cv2.imwrite(str(path), colored, [cv2.IMWRITE_JPEG_QUALITY, 90])
+            ok = cv2.imwrite(str(path), colored, [cv2.IMWRITE_JPEG_QUALITY, 90])
+            if not ok:
+                logger.error(
+                    "dispatch.heatmap_write_failed",
+                    alert_id=alert.alert_id,
+                    path=str(path),
+                )
+                return None
             return str(path)
         except Exception as e:
             logger.error("dispatch.heatmap_save_failed", error=str(e))
@@ -800,7 +935,10 @@ class AlertDispatcher:
         import shutil
 
         now = time.monotonic()
-        if now - self._disk_space_checked_at < 30.0:
+        if (
+            self._disk_space_checked_at is not None
+            and now - self._disk_space_checked_at < 30.0
+        ):
             return self._disk_space_ok
 
         try:
@@ -821,12 +959,14 @@ class AlertDispatcher:
             return False  # Fail-closed: skip image save if check fails (DB record still written)
 
     def flush_db_queue(self, timeout: float = 5.0) -> None:
-        """Block until the DB dispatch queue is empty. Used for testing."""
+        """Block until the DB dispatch queue is fully processed. Used for testing."""
         deadline = time.monotonic() + timeout
-        while self._db_queue.qsize() > 0 and time.monotonic() < deadline:
-            time.sleep(0.01)
-        # Allow the DB worker thread to finish processing the last item
-        time.sleep(0.05)
+        with self._db_queue.all_tasks_done:
+            while self._db_queue.unfinished_tasks > 0:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                self._db_queue.all_tasks_done.wait(timeout=remaining)
 
     def get_circuit_breaker_status(self) -> dict:
         """Get circuit breaker status for dashboard display (DET-009)."""

@@ -516,6 +516,12 @@ class CameraSourceRuntime:
                         raise RuntimeError("late capture cleanup not confirmed")
                 except Exception as exc:
                     errors.append(f"late capture cleanup failed: {exc}")
+            surface_tracker = getattr(self, "surface_tracker", None)
+            if surface_tracker is not None and hasattr(surface_tracker, "close"):
+                try:
+                    surface_tracker.close()
+                except Exception as exc:
+                    errors.append(f"surface tracker close failed: {exc}")
             with self._lock:
                 if errors:
                     self._state = "cleanup_pending"

@@ -459,12 +459,31 @@ class SceneGuard:
                 metrics,
             )
 
+        inlier_mask = mask.reshape(-1).astype(bool)
+        if inlier_mask.shape[0] != len(good_matches):
+            metrics = SceneMatchMetrics(**base)
+            return self._result(
+                SceneState.UNKNOWN,
+                "homography inlier mask length does not match correspondences",
+                metrics,
+            )
+
         homography = self._to_full_resolution_homography(
             homography_small,
             frame_scale,
             self._reference_scale,
         )
-        inlier_mask = mask.reshape(-1).astype(bool)
+        homography_reason = self._invalid_homography_reason(
+            homography,
+            frame.shape[:2],
+        )
+        if homography_reason is not None:
+            metrics = SceneMatchMetrics(**base)
+            return self._result(
+                SceneState.UNKNOWN,
+                homography_reason,
+                metrics,
+            )
         inlier_count = int(np.count_nonzero(inlier_mask))
         inlier_ratio = inlier_count / max(1, len(good_matches))
 
@@ -525,18 +544,39 @@ class SceneGuard:
         )
         if inlier_count < minimum_inliers:
             evidence_failures.append(f"inliers {inlier_count} < {minimum_inliers}")
-        if inlier_ratio < self.config.min_inlier_ratio:
+        if not math.isfinite(inlier_ratio) or inlier_ratio < self.config.min_inlier_ratio:
             evidence_failures.append(
                 f"inlier ratio {inlier_ratio:.3f} < {self.config.min_inlier_ratio:.3f}"
             )
-        if coverage < self.config.min_coverage_ratio:
+        if not math.isfinite(coverage) or coverage < self.config.min_coverage_ratio:
             evidence_failures.append(
                 f"coverage {coverage:.3f} < {self.config.min_coverage_ratio:.3f}"
             )
-        if reprojection_error > self.config.max_reprojection_error_px:
+        if (
+            not math.isfinite(reprojection_error)
+            or reprojection_error > self.config.max_reprojection_error_px
+        ):
             evidence_failures.append(
                 "reprojection error "
                 f"{reprojection_error:.2f}px > {self.config.max_reprojection_error_px:.2f}px"
+            )
+        non_finite_metrics = [
+            name
+            for name, value in (
+                ("overlap_ratio", overlap),
+                ("shift_px", transform["shift_px"]),
+                ("max_corner_displacement_px", transform["max_corner_displacement_px"]),
+                ("rotation_deg", transform["rotation_deg"]),
+                ("scale", transform["scale"]),
+                ("scale_delta", transform["scale_delta"]),
+                ("anisotropy", transform["anisotropy"]),
+                ("perspective", transform["perspective"]),
+            )
+            if not math.isfinite(value)
+        ]
+        if non_finite_metrics:
+            evidence_failures.append(
+                "non-finite geometry metrics: " + ", ".join(non_finite_metrics)
             )
         if evidence_failures:
             return self._result(
@@ -555,10 +595,14 @@ class SceneGuard:
             )
 
         is_stable = (
-            metrics.shift_px <= self.config.stable_max_shift_px
+            math.isfinite(metrics.shift_px)
+            and metrics.shift_px <= self.config.stable_max_shift_px
+            and math.isfinite(metrics.max_corner_displacement_px)
             and metrics.max_corner_displacement_px
             <= self.config.stable_max_corner_displacement_px
+            and math.isfinite(metrics.rotation_deg)
             and abs(metrics.rotation_deg) <= self.config.stable_max_rotation_deg
+            and math.isfinite(metrics.scale_delta)
             and metrics.scale_delta <= self.config.stable_max_scale_delta
         )
         raw_state = SceneState.STABLE if is_stable else SceneState.ALIGNABLE
@@ -675,6 +719,41 @@ class SceneGuard:
                 return homography, mask, name
         return None, None, "none"
 
+    @staticmethod
+    def _invalid_homography_reason(
+        homography: np.ndarray | None,
+        frame_shape: tuple[int, int],
+    ) -> str | None:
+        """Reject singular, reflected, non-finite, or horizon-crossing homographies."""
+        if (
+            homography is None
+            or not isinstance(homography, np.ndarray)
+            or homography.shape != (3, 3)
+            or not np.all(np.isfinite(homography))
+        ):
+            return "homography contains non-finite entries"
+        h22 = float(homography[2, 2])
+        if not math.isfinite(h22) or abs(h22) <= 1e-12:
+            return "homography has degenerate projective scale"
+        normalized = homography / h22
+        if not np.all(np.isfinite(normalized)):
+            return "normalized homography contains non-finite entries"
+        det = float(np.linalg.det(normalized))
+        if not math.isfinite(det) or det <= 1e-9:
+            return f"homography has invalid orientation determinant ({det:.4g})"
+        frame_h, frame_w = frame_shape
+        corners = (
+            (0.0, 0.0),
+            (float(frame_w), 0.0),
+            (float(frame_w), float(frame_h)),
+            (0.0, float(frame_h)),
+        )
+        for cx, cy in corners:
+            w = float(normalized[2, 0] * cx + normalized[2, 1] * cy + normalized[2, 2])
+            if not math.isfinite(w) or w <= 1e-3:
+                return "homography projects an image corner onto or behind the horizon"
+        return None
+
     def _unreasonable_transform_reason(
         self,
         *,
@@ -686,29 +765,29 @@ class SceneGuard:
         overlap_ratio: float,
     ) -> str | None:
         failures: list[str] = []
-        if shift_px > self.config.alignable_max_shift_px:
+        if not math.isfinite(shift_px) or shift_px > self.config.alignable_max_shift_px:
             failures.append(
                 f"shift {shift_px:.1f}px > {self.config.alignable_max_shift_px:.1f}px"
             )
-        if abs(rotation_deg) > self.config.alignable_max_rotation_deg:
+        if not math.isfinite(rotation_deg) or abs(rotation_deg) > self.config.alignable_max_rotation_deg:
             failures.append(
                 "rotation "
                 f"{abs(rotation_deg):.2f}deg > {self.config.alignable_max_rotation_deg:.2f}deg"
             )
-        if scale_delta > self.config.alignable_max_scale_delta:
+        if not math.isfinite(scale_delta) or scale_delta > self.config.alignable_max_scale_delta:
             failures.append(
                 "scale delta "
                 f"{scale_delta:.3f} > {self.config.alignable_max_scale_delta:.3f}"
             )
-        if anisotropy > self.config.max_anisotropy:
+        if not math.isfinite(anisotropy) or anisotropy > self.config.max_anisotropy:
             failures.append(
                 f"anisotropy {anisotropy:.3f} > {self.config.max_anisotropy:.3f}"
             )
-        if perspective > self.config.max_perspective:
+        if not math.isfinite(perspective) or perspective > self.config.max_perspective:
             failures.append(
                 f"perspective {perspective:.4f} > {self.config.max_perspective:.4f}"
             )
-        if overlap_ratio < self.config.min_overlap_ratio:
+        if not math.isfinite(overlap_ratio) or overlap_ratio < self.config.min_overlap_ratio:
             failures.append(
                 f"overlap {overlap_ratio:.3f} < {self.config.min_overlap_ratio:.3f}"
             )
@@ -720,6 +799,21 @@ class SceneGuard:
         frame_shape: tuple[int, int],
         reference_shape: tuple[int, int],
     ) -> dict[str, float]:
+        if (
+            homography is None
+            or homography.shape != (3, 3)
+            or not np.all(np.isfinite(homography))
+            or abs(float(homography[2, 2])) <= 1e-12
+        ):
+            return {
+                "shift_px": math.inf,
+                "max_corner_displacement_px": math.inf,
+                "rotation_deg": math.inf,
+                "scale": math.nan,
+                "scale_delta": math.inf,
+                "anisotropy": math.inf,
+                "perspective": math.inf,
+            }
         frame_h, frame_w = frame_shape
         ref_h, ref_w = reference_shape
         center = np.float32([[[frame_w / 2.0, frame_h / 2.0]]])
@@ -852,7 +946,10 @@ class SceneGuard:
             [reference_scale[0], reference_scale[1], 1.0]
         )
         full = np.linalg.inv(reference_to_small) @ homography @ frame_to_small
-        return full / full[2, 2]
+        scale_entry = float(full[2, 2])
+        if not math.isfinite(scale_entry) or abs(scale_entry) <= 1e-12:
+            return np.full((3, 3), np.nan, dtype=np.float64)
+        return full / scale_entry
 
     def _resize_for_processing(
         self,
@@ -883,6 +980,12 @@ class SceneGuard:
         contrast: float,
         blur: float,
     ) -> str | None:
+        if not math.isfinite(brightness):
+            return "camera frame brightness is non-finite"
+        if not math.isfinite(contrast):
+            return "camera frame contrast is non-finite"
+        if not math.isfinite(blur):
+            return "camera frame blur variance is non-finite"
         if brightness < self.config.min_brightness:
             return "camera frame is black or severely underexposed"
         if brightness > self.config.max_brightness:

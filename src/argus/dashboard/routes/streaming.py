@@ -13,11 +13,14 @@ from __future__ import annotations
 
 from fastapi import APIRouter, Request
 
+from argus.dashboard._security import redact_credentials_recursive, redact_url_credentials
 from argus.dashboard.api_response import (
-    api_success,
+    api_forbidden,
     api_not_found,
+    api_success,
     api_unavailable,
 )
+from argus.dashboard.auth import require_permission
 from argus.streaming.preview_gateway import PreviewGateway
 
 router = APIRouter()
@@ -34,6 +37,9 @@ def _find_camera_config(request: Request, camera_id: str):
 @router.get("/{camera_id}")
 def stream_info(request: Request, camera_id: str):
     """Return streaming URLs for a camera."""
+    if not require_permission(request, "read_cameras"):
+        return api_forbidden("权限不足")
+
     gateway = _preview_gateway(request)
     cam_config = gateway.find_camera_config(camera_id)
     if cam_config is None:
@@ -44,14 +50,23 @@ def stream_info(request: Request, camera_id: str):
 
 @router.get("")
 def streams_list(request: Request):
-    """List all registered streams in go2rtc."""
+    """List all registered streams in go2rtc (with URL credentials redacted)."""
+    if not require_permission(request, "read_cameras"):
+        return api_forbidden("权限不足")
+
     go2rtc_running, streams = _preview_gateway(request).list_registered_streams()
-    return api_success({"go2rtc": go2rtc_running, "streams": streams})
+    return api_success({
+        "go2rtc": go2rtc_running,
+        "streams": redact_credentials_recursive(streams),
+    })
 
 
 @router.post("/{camera_id}/register")
 def register_stream(request: Request, camera_id: str):
     """Dynamically register a camera stream with go2rtc."""
+    if not require_permission(request, "edit_config"):
+        return api_forbidden("权限不足")
+
     gateway = _preview_gateway(request)
     if not gateway.stream_manager_running():
         return api_unavailable("go2rtc 未运行")
@@ -70,6 +85,6 @@ def register_stream(request: Request, camera_id: str):
     return api_success({
         "status": "ok",
         "camera_id": camera_id,
-        "runtime_source": resolution.runtime_source,
+        "runtime_source": redact_url_credentials(str(resolution.runtime_source)),
         "runtime_protocol": resolution.runtime_protocol,
     })

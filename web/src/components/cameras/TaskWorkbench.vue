@@ -12,6 +12,7 @@ import TaskLifecyclePanel from './TaskLifecyclePanel.vue'
 import TaskGuidanceCard from './TaskGuidanceCard.vue'
 import type { AnalysisTaskTemplateResponse } from '../../types/generated-openapi'
 import { extractErrorMessage } from '../../utils/error'
+import { randomUUID } from '../../utils/uuid'
 
 const props = withDefaults(defineProps<{ cameraId: string; tasks: AnalysisTask[]; initialTaskId?: string; initialSection?: string; stale?: boolean; taskListReady?: boolean; navigationInvalid?: boolean }>(), { taskListReady: true })
 const emit = defineEmits<{ refresh: []; openSource: []; clearNavigation: [] }>()
@@ -108,7 +109,7 @@ function objectJson(value: string): Record<string, unknown> {
 }
 function commandKey(action: string, payload: unknown): string {
   const identity = JSON.stringify([props.cameraId, action, payload])
-  if (!commandKeys.has(identity)) commandKeys.set(identity, crypto.randomUUID())
+  if (!commandKeys.has(identity)) commandKeys.set(identity, randomUUID())
   return commandKeys.get(identity)!
 }
 async function perform(action: () => Promise<unknown>, success: string, refreshSelection = true) {

@@ -7,10 +7,14 @@ reports the alert as uncorroborated, the manager MUST drop the alert entirely
 
 from __future__ import annotations
 
+import threading
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import pytest
 
 from argus.alerts.grader import Alert
+from argus.capture.camera import CameraState
 from argus.capture.manager import CameraManager
 from argus.config.schema import (
     AlertConfig,
@@ -28,6 +32,40 @@ from argus.config.schema import (
     ZoneConfig,
     ZonePriority,
 )
+
+
+class _FakeConnectedCapture:
+    """Controllable connected capture adapter for CameraSourceRuntime in unit tests."""
+
+    def __init__(self, config: CameraConfig) -> None:
+        self.camera_id = config.camera_id
+        self.source = config.source
+        self.protocol = config.protocol
+        self.state = CameraState()
+        self._stopped = threading.Event()
+
+    def connect(self) -> bool:
+        self.state.connected = True
+        return True
+
+    def read(self):
+        self._stopped.wait(0.05)
+        return None
+
+    def request_stop(self) -> None:
+        self._stopped.set()
+
+    def stop(self) -> None:
+        self.request_stop()
+        self.state.connected = False
+
+
+@pytest.fixture(autouse=True)
+def _fake_source_capture(monkeypatch):
+    monkeypatch.setattr(
+        "argus.capture.manager.create_source_capture",
+        lambda config, *, source_declared, stream_id=None: _FakeConnectedCapture(config),
+    )
 
 
 def _cam_config(
@@ -98,13 +136,16 @@ def _make_alert(zone_id: str, severity: AlertSeverity = AlertSeverity.HIGH) -> A
     )
 
 
-def _captured_alert_handler(mock_pipeline_cls):
-    """Extract the ``on_alert`` callback captured by the patched DetectionPipeline."""
+def _captured_alert_handler(mock_pipeline_cls, camera_id: str = "cam_a"):
+    """Extract the ``on_alert`` callback captured for ``camera_id``."""
     assert mock_pipeline_cls.called
-    _args, kwargs = mock_pipeline_cls.call_args
-    handler = kwargs.get("on_alert")
-    assert handler is not None, "DetectionPipeline was not constructed with on_alert"
-    return handler
+    for _args, kwargs in mock_pipeline_cls.call_args_list:
+        cam_cfg = kwargs.get("camera_config")
+        if cam_cfg is not None and cam_cfg.camera_id == camera_id:
+            handler = kwargs.get("on_alert")
+            assert handler is not None, "DetectionPipeline was not constructed with on_alert"
+            return handler
+    raise AssertionError(f"DetectionPipeline was not constructed for {camera_id}")
 
 
 class TestForceCorroboration:
@@ -117,14 +158,6 @@ class TestForceCorroboration:
         correlator_result_corroborated: bool,
     ) -> tuple[CameraManager, list[Alert]]:
         """Build a manager whose correlator deterministically returns the given result."""
-        mock_instance = MagicMock()
-        mock_instance.initialize.return_value = True
-        mock_instance.stats = MagicMock(frames_captured=0)
-        mock_instance._camera.state.connected = True
-        mock_instance.run_once.return_value = None
-        mock_instance.get_latest_anomaly_map.return_value = None
-        MockPipeline.return_value = mock_instance
-
         alerts_received: list[Alert] = []
         manager = CameraManager(
             [_cam_config("cam_a", zones), _cam_config("cam_b", [])],
@@ -133,12 +166,40 @@ class TestForceCorroboration:
             cross_camera_config=_cross_config(),
         )
 
+        def _build_mock_pipeline(*_args, **kwargs):
+            cam_cfg = kwargs["camera_config"]
+            cam_id = cam_cfg.camera_id
+            inst = MagicMock()
+            inst.camera_config = cam_cfg
+            inst.initialize.return_value = True
+            inst.reconcile_auxiliary_desired.return_value = True
+            inst.stats = MagicMock(frames_captured=0)
+            inst._camera.state.connected = True
+            inst.run_once.return_value = None
+            inst.get_latest_anomaly_map.return_value = None
+
+            def _latest_identity():
+                src = manager.get_camera_source(cam_id)
+                token = src.source_token if src is not None else None
+                if token is None:
+                    return None
+                return SimpleNamespace(
+                    source_session_id=token[0],
+                    source_epoch=token[1],
+                )
+
+            inst.get_latest_frame_identity.side_effect = _latest_identity
+            return inst
+
+        MockPipeline.side_effect = _build_mock_pipeline
+
         # Replace the correlator with a deterministic mock.
         correlator_mock = MagicMock()
         correlator_mock.check.return_value = MagicMock(
             corroborated=correlator_result_corroborated,
             partner_camera="cam_b",
             partner_score_at_location=0.2 if not correlator_result_corroborated else 0.8,
+            status="corroborated" if correlator_result_corroborated else "partner_observed_normal",
         )
         manager._correlator = correlator_mock
 
@@ -162,13 +223,16 @@ class TestForceCorroboration:
         )
 
         # Start the camera so _alert_handler is constructed and passed to pipeline.
-        manager.start_all()
+        started = manager.start_all()
+        assert "cam_a" in started
         try:
-            handler = _captured_alert_handler(MockPipeline)
+            handler = _captured_alert_handler(MockPipeline, "cam_a")
             alert = _make_alert("critical_zone", severity=AlertSeverity.HIGH)
 
-            handler(alert)
+            accepted = handler(alert)
 
+            assert accepted is False
+            manager._correlator.check.assert_called_once()
             # Alert should have been dropped — dispatcher never called.
             assert alerts_received == []
             # Internal counter also should not advance for suppressed alerts.
@@ -192,13 +256,16 @@ class TestForceCorroboration:
         manager, alerts_received = self._patched_manager(
             MockPipeline, [relaxed_zone], correlator_result_corroborated=False,
         )
-        manager.start_all()
+        started = manager.start_all()
+        assert "cam_a" in started
         try:
-            handler = _captured_alert_handler(MockPipeline)
+            handler = _captured_alert_handler(MockPipeline, "cam_a")
             alert = _make_alert("relaxed_zone", severity=AlertSeverity.HIGH)
 
-            handler(alert)
+            accepted = handler(alert)
 
+            assert accepted is True
+            manager._correlator.check.assert_called_once()
             # Alert still dispatched — with severity downgraded by 1 level.
             assert len(alerts_received) == 1
             dispatched = alerts_received[0]
@@ -224,13 +291,16 @@ class TestForceCorroboration:
         manager, alerts_received = self._patched_manager(
             MockPipeline, [strict_zone], correlator_result_corroborated=True,
         )
-        manager.start_all()
+        started = manager.start_all()
+        assert "cam_a" in started
         try:
-            handler = _captured_alert_handler(MockPipeline)
+            handler = _captured_alert_handler(MockPipeline, "cam_a")
             alert = _make_alert("critical_zone", severity=AlertSeverity.HIGH)
 
-            handler(alert)
+            accepted = handler(alert)
 
+            assert accepted is True
+            manager._correlator.check.assert_called_once()
             assert len(alerts_received) == 1
             assert alerts_received[0].corroborated is True
             # No downgrade because corroborated.
@@ -272,3 +342,22 @@ class TestForceCorroboration:
             _alert_config(),
         )
         assert manager._zone_requires_corroboration("cam_a", "critical") is True
+
+    def test_zone_requires_corroboration_reads_hot_updated_live_pipeline_zones(self):
+        """Hot-updated zones on a live pipeline take precedence over static config."""
+        relaxed_zone = ZoneConfig(
+            zone_id="z1",
+            name="Z1",
+            polygon=[(0, 0), (10, 0), (10, 10), (0, 10)],
+            priority=ZonePriority.STANDARD,
+            require_corroboration=False,
+        )
+        strict_zone = relaxed_zone.model_copy(update={"require_corroboration": True})
+        manager = CameraManager(
+            [_cam_config("cam_a", [relaxed_zone])],
+            _alert_config(),
+        )
+        manager._pipelines["cam_a"] = SimpleNamespace(
+            camera_config=SimpleNamespace(zones=[strict_zone]),
+        )
+        assert manager._zone_requires_corroboration("cam_a", "z1") is True

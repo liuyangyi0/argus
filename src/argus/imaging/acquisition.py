@@ -283,13 +283,23 @@ class IndustrialCameraCapture:
     # Arena (LUCID) backend
     # ==================================================================
 
+    @staticmethod
+    def _destroy_arena_devices(devices: list) -> None:
+        """Release specific Arena device handles without touching other cameras."""
+        for device in devices:
+            try:
+                _arena_system.destroy_device(device)
+            except Exception as e:
+                logger.warning("acquisition.arena_destroy_error", error=str(e))
+
     def _open_arena(self) -> bool:
         if self._arena_device is not None:
             logger.debug("acquisition.arena_already_open", source=self._source)
             return True
 
+        devices: list = []
+        selected = None
         try:
-            _arena_system.destroy_device()
             devices = _arena_system.create_device()
             if not devices:
                 logger.error("acquisition.arena_no_devices", msg="No LUCID devices found")
@@ -297,14 +307,16 @@ class IndustrialCameraCapture:
 
             # Select device by index or serial number
             if isinstance(self._source, int):
-                if self._source >= len(devices):
+                if self._source < 0 or self._source >= len(devices):
                     logger.error(
                         "acquisition.arena_device_index_oob",
                         source=self._source,
                         device_count=len(devices),
                     )
+                    self._destroy_arena_devices(devices)
+                    devices = []
                     return False
-                self._arena_device = devices[self._source]
+                selected = devices[self._source]
             else:
                 # Match by serial number string
                 target_serial = str(self._source)
@@ -320,10 +332,18 @@ class IndustrialCameraCapture:
                             str(d.nodemap["DeviceSerialNumber"].value) for d in devices
                         ],
                     )
+                    self._destroy_arena_devices(devices)
+                    devices = []
                     return False
-                self._arena_device = matched[0]
+                selected = matched[0]
 
-            self._arena_nodemap = self._arena_device.nodemap
+            # Release handles for all unselected devices immediately
+            unselected = [d for d in devices if d is not selected]
+            self._destroy_arena_devices(unselected)
+            devices = [selected]
+
+            self._arena_device = selected
+            self._arena_nodemap = selected.nodemap
 
             # Configure for polarization if needed
             if self._is_polarization:
@@ -342,7 +362,14 @@ class IndustrialCameraCapture:
             return True
         except Exception as e:
             logger.error("acquisition.arena_open_failed", error=str(e))
+            if selected is not None:
+                try:
+                    selected.stop_stream()
+                except Exception:
+                    pass
+            self._destroy_arena_devices(devices)
             self._arena_device = None
+            self._arena_nodemap = None
             return False
 
     def _arena_configure_polarization(self) -> None:
@@ -366,9 +393,13 @@ class IndustrialCameraCapture:
 
     def _close_arena(self) -> None:
         if self._arena_device is not None:
+            device = self._arena_device
             try:
-                self._arena_device.stop_stream()
-                _arena_system.destroy_device()
+                device.stop_stream()
+            except Exception as e:
+                logger.warning("acquisition.arena_close_error", error=str(e))
+            try:
+                _arena_system.destroy_device(device)
             except Exception as e:
                 logger.warning("acquisition.arena_close_error", error=str(e))
             self._arena_device = None
@@ -382,22 +413,39 @@ class IndustrialCameraCapture:
                 frame_number=self._frame_counter,
             )
 
+        buffer = None
         try:
             buffer = self._arena_device.get_buffer(timeout=5000)
             ts = time.monotonic()
             self._frame_counter += 1
 
-            # Convert buffer to numpy array
-            nparray = np.ctypeslib.as_array(buffer.pdata, shape=(buffer.height, buffer.width))
-            # Copy because buffer is recycled
-            frame = nparray.copy()
+            height = int(buffer.height)
+            width = int(buffer.width)
+            bits_per_pixel = int(buffer.bits_per_pixel)
+            bytes_per_pixel = max(1, bits_per_pixel // 8)
 
-            # Handle multi-channel pixel formats
-            bits_per_pixel = buffer.bits_per_pixel
-            if bits_per_pixel > 8:
-                # 4-channel polarization or 16-bit
+            # Read the full byte payload for multi-byte / multi-channel formats
+            # and copy before requeuing because the SDK recycles the buffer.
+            if bytes_per_pixel == 1:
+                nparray = np.ctypeslib.as_array(buffer.pdata, shape=(height, width))
+                frame = nparray.copy()
+            else:
+                nparray = np.ctypeslib.as_array(
+                    buffer.pdata,
+                    shape=(height, width, bytes_per_pixel),
+                )
+                frame = nparray.copy()
                 if self._is_polarization and bits_per_pixel >= 32:
-                    frame = frame.view(np.uint8).reshape(buffer.height, buffer.width, -1)
+                    if bits_per_pixel == 64:
+                        frame = frame.view(np.uint16).reshape(height, width, 4)
+                    else:
+                        frame = frame.view(np.uint8).reshape(
+                            height, width, bytes_per_pixel,
+                        )
+                elif bytes_per_pixel == 2:
+                    frame = frame.view(np.uint16).reshape(height, width)
+                elif bytes_per_pixel == 3:
+                    frame = frame.view(np.uint8).reshape(height, width, 3)
 
             # Extract metadata from buffer/nodemap
             exposure_us = 0.0
@@ -419,7 +467,6 @@ class IndustrialCameraCapture:
                 sensor_temperature_c=temp_c,
             )
 
-            self._arena_device.requeue_buffer(buffer)
             return frame, meta
 
         except Exception as e:
@@ -428,6 +475,12 @@ class IndustrialCameraCapture:
                 timestamp=time.monotonic(),
                 frame_number=self._frame_counter,
             )
+        finally:
+            if buffer is not None:
+                try:
+                    self._arena_device.requeue_buffer(buffer)
+                except Exception as e:
+                    logger.warning("acquisition.arena_requeue_failed", error=str(e))
 
     def _arena_set_nir_strobe(self, enabled: bool) -> None:
         """Configure ExposureActive GPIO output for NIR LED triggering."""
@@ -455,28 +508,35 @@ class IndustrialCameraCapture:
             logger.debug("acquisition.spinnaker_already_open", source=self._source)
             return True
 
+        cam_list = None
+        opened = False
         try:
             self._spin_system = PySpin.System.GetInstance()
             cam_list = self._spin_system.GetCameras()
             if cam_list.GetSize() == 0:
                 logger.error("acquisition.spinnaker_no_cameras", msg="No FLIR cameras found")
-                cam_list.Clear()
                 return False
 
             # Select camera by index or serial number
             if isinstance(self._source, int):
-                if self._source >= cam_list.GetSize():
+                if self._source < 0 or self._source >= cam_list.GetSize():
                     logger.error(
                         "acquisition.spinnaker_index_oob",
                         source=self._source,
                         camera_count=cam_list.GetSize(),
                     )
-                    cam_list.Clear()
                     return False
                 self._spin_camera = cam_list.GetByIndex(self._source)
             else:
                 target_serial = str(self._source)
                 self._spin_camera = cam_list.GetBySerial(target_serial)
+
+            if self._spin_camera is None or (
+                hasattr(self._spin_camera, "IsValid") and not self._spin_camera.IsValid()
+            ):
+                logger.error("acquisition.spinnaker_camera_not_found", source=self._source)
+                self._spin_camera = None
+                return False
 
             self._spin_camera.Init()
 
@@ -507,13 +567,20 @@ class IndustrialCameraCapture:
                 serial=serial,
                 model=model,
             )
-            cam_list.Clear()
+            opened = True
             return True
 
-        except PySpin.SpinnakerException as e:
+        except Exception as e:
             logger.error("acquisition.spinnaker_open_failed", error=str(e))
-            self._close_spinnaker()
             return False
+        finally:
+            if cam_list is not None:
+                try:
+                    cam_list.Clear()
+                except Exception as e:
+                    logger.warning("acquisition.spinnaker_camlist_clear_error", error=str(e))
+            if not opened:
+                self._close_spinnaker()
 
     def _spinnaker_configure_polarization(self) -> None:
         """Configure FLIR polarization camera pixel format."""
@@ -531,21 +598,25 @@ class IndustrialCameraCapture:
             logger.warning("acquisition.spinnaker_polarization_config_failed", error=str(e))
 
     def _close_spinnaker(self) -> None:
-        try:
-            if self._spin_camera is not None:
-                if self._spin_camera.IsStreaming():
-                    self._spin_camera.EndAcquisition()
-                self._spin_camera.DeInit()
-                del self._spin_camera
-                self._spin_camera = None
-            if self._spin_system is not None:
-                self._spin_system.ReleaseInstance()
-                self._spin_system = None
-            logger.info("acquisition.closed", source=self._source, backend="spinnaker")
-        except Exception as e:
-            logger.warning("acquisition.spinnaker_close_error", error=str(e))
+        if self._spin_camera is not None:
+            cam = self._spin_camera
             self._spin_camera = None
+            try:
+                if cam.IsStreaming():
+                    cam.EndAcquisition()
+                cam.DeInit()
+            except Exception as e:
+                logger.warning("acquisition.spinnaker_close_error", error=str(e))
+            finally:
+                del cam
+        if self._spin_system is not None:
+            system = self._spin_system
             self._spin_system = None
+            try:
+                system.ReleaseInstance()
+            except Exception as e:
+                logger.warning("acquisition.spinnaker_close_error", error=str(e))
+        logger.info("acquisition.closed", source=self._source, backend="spinnaker")
 
     def _grab_spinnaker(self) -> tuple[np.ndarray | None, FrameMetadata]:
         if self._spin_camera is None or not self._spin_camera.IsStreaming():
@@ -554,6 +625,7 @@ class IndustrialCameraCapture:
                 frame_number=self._frame_counter,
             )
 
+        image_result = None
         try:
             image_result = self._spin_camera.GetNextImage(5000)
             ts = time.monotonic()
@@ -564,7 +636,6 @@ class IndustrialCameraCapture:
                     "acquisition.spinnaker_incomplete",
                     status=image_result.GetImageStatus(),
                 )
-                image_result.Release()
                 return None, FrameMetadata(
                     timestamp=ts,
                     frame_number=self._frame_counter,
@@ -599,15 +670,20 @@ class IndustrialCameraCapture:
                 sensor_temperature_c=temp_c,
             )
 
-            image_result.Release()
             return frame, meta
 
-        except PySpin.SpinnakerException as e:
+        except Exception as e:
             logger.warning("acquisition.spinnaker_grab_failed", error=str(e))
             return None, FrameMetadata(
                 timestamp=time.monotonic(),
                 frame_number=self._frame_counter,
             )
+        finally:
+            if image_result is not None:
+                try:
+                    image_result.Release()
+                except Exception as e:
+                    logger.warning("acquisition.spinnaker_release_failed", error=str(e))
 
     def _spinnaker_set_nir_strobe(self, enabled: bool) -> None:
         """Configure strobe output for NIR LED triggering."""

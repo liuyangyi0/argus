@@ -208,14 +208,24 @@ class PlumeHead:
             self._reference_samples = 0
 
     def set_reference(self, frame: np.ndarray) -> None:
+        if frame is None or getattr(frame, "size", 0) == 0:
+            raise ValueError("Cannot set reference from empty frame")
         gray, _bgr, _hsv, _scale_x, _scale_y = self._prepare(frame)
         self._reference = gray.astype(np.float32)
         self._reference_samples = self._reference_frames
         self.reset_tracks()
 
     def process(self, frame: np.ndarray, *, timestamp: float | None = None) -> PlumeResult:
+        if frame is None or getattr(frame, "size", 0) == 0:
+            return PlumeResult(
+                ready=False,
+                warmup_remaining=max(0, self._reference_frames - self._reference_samples),
+                suppression_reason="empty_frame",
+            )
         ts = time.time() if timestamp is None else float(timestamp)
         gray, _bgr_small, hsv, scale_x, scale_y = self._prepare(frame)
+        if self._reference is not None and gray.shape != self._reference.shape:
+            self.reset(clear_reference=True)
         if self._reference is None:
             self._reference = gray.astype(np.float32)
             self._reference_samples = 1

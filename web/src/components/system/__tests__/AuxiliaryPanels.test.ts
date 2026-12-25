@@ -1,8 +1,10 @@
 import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
+import { createPinia, setActivePinia } from 'pinia'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { message } from 'ant-design-vue'
 import { getClassifierConfig, getSegmenterConfig, toggleModule } from '../../../api'
 import type { ClassifierConfigPayload, SegmenterConfigPayload } from '../../../api/system'
+import { useAuthStore } from '../../../stores/useAuthStore'
 import ClassifierPanel from '../ClassifierPanel.vue'
 import SegmenterPanel from '../SegmenterPanel.vue'
 
@@ -49,7 +51,20 @@ function segmenterConfig(): SegmenterConfigPayload {
 }
 
 describe('auxiliary module control panels', () => {
-  beforeEach(() => vi.clearAllMocks())
+  beforeEach(() => {
+    vi.clearAllMocks()
+    setActivePinia(createPinia())
+    useAuthStore().currentUser = { username: 'engineer', role: 'engineer' }
+  })
+
+  it('disables auxiliary toggles and hides edit controls for non-admin/engineer roles', async () => {
+    useAuthStore().currentUser = { username: 'operator', role: 'operator' }
+    vi.mocked(getClassifierConfig).mockResolvedValue(classifierConfig())
+    const wrapper = mount(ClassifierPanel)
+    await flushPromises()
+    expect(wrapper.find('[data-switch]').attributes('disabled')).toBeDefined()
+    expect(wrapper.text()).not.toContain('编辑')
+  })
 
   it('does not show the SAM2 model as ready for a legacy loaded-only response', async () => {
     vi.mocked(getSegmenterConfig).mockResolvedValue(segmenterConfig())

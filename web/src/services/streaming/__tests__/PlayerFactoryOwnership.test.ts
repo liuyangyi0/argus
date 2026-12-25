@@ -174,7 +174,9 @@ describe('player media ownership and cancellation', () => {
     let rejectOperation!: (reason: Error) => void
     const operation = new Promise<void>((_resolve, reject) => { rejectOperation = reject })
     class SlowPeer extends FakePeer {
-      setRemoteDescription = vi.fn().mockReturnValue(operation)
+      setRemoteDescription = kind === 'answer'
+        ? vi.fn().mockReturnValue(operation)
+        : vi.fn().mockResolvedValue(undefined)
       addIceCandidate = vi.fn().mockReturnValue(operation)
     }
     vi.stubGlobal('RTCPeerConnection', SlowPeer)
@@ -188,6 +190,10 @@ describe('player media ownership and cancellation', () => {
     FakePeer.instances[0]?.ontrack?.({ streams: [old.media] })
     decodedFrame(video)
     await expect(pending).resolves.toBe(true)
+    if (kind === 'candidate') {
+      FakeSocket.instances[0]?.onmessage?.({ data: JSON.stringify({ type: 'webrtc/answer', value: 'v=0' }) } as MessageEvent)
+      await flushPromises()
+    }
     FakeSocket.instances[0]?.onmessage?.({ data: JSON.stringify({ type: `webrtc/${kind}`, value: 'negotiation' }) } as MessageEvent)
     player.destroy()
     video.srcObject = newer.media
@@ -216,11 +222,14 @@ describe('player media ownership and cancellation', () => {
     expect(FakePeer.instances[0]?.close).toHaveBeenCalledOnce()
   })
 
-  it('requests recovery for a current ICE failure after playback has started', async () => {
-    class RejectedPeer extends FakePeer {
-      addIceCandidate = vi.fn().mockRejectedValue(new Error('candidate rejected'))
+  it('queues trickle ICE candidates until setRemoteDescription resolves and ignores benign candidate errors', async () => {
+    let resolveAnswer!: () => void
+    const answerPromise = new Promise<void>(resolve => { resolveAnswer = resolve })
+    class QueuedPeer extends FakePeer {
+      setRemoteDescription = vi.fn().mockReturnValue(answerPromise)
+      addIceCandidate = vi.fn().mockRejectedValue(new Error('benign candidate mismatch'))
     }
-    vi.stubGlobal('RTCPeerConnection', RejectedPeer)
+    vi.stubGlobal('RTCPeerConnection', QueuedPeer)
     const video = document.createElement('video')
     const owned = stream()
     const player = new WebRTCPlayer('cam1', 'ws://example.test/webrtc', video)
@@ -230,11 +239,21 @@ describe('player media ownership and cancellation', () => {
     FakePeer.instances[0]?.ontrack?.({ streams: [owned.media] })
     decodedFrame(video)
     await expect(pending).resolves.toBe(true)
-    FakeSocket.instances[0]?.onmessage?.({ data: JSON.stringify({ type: 'webrtc/candidate', value: 'bad-candidate' }) } as MessageEvent)
+
+    // Candidate arrives before remote description is set -> must be queued, not applied yet
+    FakeSocket.instances[0]?.onmessage?.({ data: JSON.stringify({ type: 'webrtc/candidate', value: 'candidate:1 1 udp 2122260223 192.168.1.1 5000 typ host' }) } as MessageEvent)
+    expect(FakePeer.instances[0]?.addIceCandidate).not.toHaveBeenCalled()
+
+    // Answer arrives and resolves -> queued candidate is flushed, and a benign candidate rejection does not abort healthy playback
+    FakeSocket.instances[0]?.onmessage?.({ data: JSON.stringify({ type: 'webrtc/answer', value: 'v=0' }) } as MessageEvent)
+    resolveAnswer()
     await flushPromises()
-    expect(player.status).toBe('error')
-    expect(player.onReconnectRequest).toHaveBeenCalledOnce()
-    expect(owned.stop).toHaveBeenCalledOnce()
+
+    expect(FakePeer.instances[0]?.addIceCandidate).toHaveBeenCalledOnce()
+    expect(player.status).toBe('playing')
+    expect(player.onReconnectRequest).not.toHaveBeenCalled()
+    expect(owned.stop).not.toHaveBeenCalled()
+    player.destroy()
   })
 
   it('fails malformed WebRTC messages through controlled cleanup', async () => {
@@ -455,5 +474,99 @@ describe('player media ownership and cancellation', () => {
 
     expect(peer?.setLocalDescription).not.toHaveBeenCalled()
     expect(FakeSocket.instances[0]?.send).not.toHaveBeenCalled()
+  })
+
+  it('evicts old MSE buffered ranges on updateend and recovers from QuotaExceededError', async () => {
+    let bufferedEnd = 50
+    const remove = vi.fn((_start: number, end: number) => {
+      bufferedEnd = Math.max(10, bufferedEnd - end)
+    })
+    let quotaThrownOnce = false
+    const appendBuffer = vi.fn(() => {
+      if (!quotaThrownOnce) {
+        quotaThrownOnce = true
+        const err = new Error('quota exceeded')
+        err.name = 'QuotaExceededError'
+        throw err
+      }
+    })
+    class FakeSourceBuffer extends EventTarget {
+      mode = 'segments'
+      updating = false
+      buffered = {
+        get length() { return 1 },
+        start: () => 0,
+        end: () => bufferedEnd,
+      }
+      appendBuffer = appendBuffer
+      remove = remove
+    }
+    const sourceBuffer = new FakeSourceBuffer()
+    class BufferMediaSource extends FakeMediaSource {
+      addSourceBuffer = vi.fn().mockReturnValue(sourceBuffer)
+      removeSourceBuffer = vi.fn()
+      endOfStream = vi.fn()
+    }
+    vi.stubGlobal('MediaSource', BufferMediaSource)
+
+    const video = document.createElement('video')
+    vi.spyOn(video, 'load').mockImplementation(() => {})
+    Object.defineProperty(video, 'currentTime', { value: 45, configurable: true })
+
+    const player = new MSEPlayer('cam1', 'ws://example.test/mse', video)
+    player.onReconnectRequest = vi.fn()
+    const pending = player.connect()
+    FakeMediaSource.instances[0]!.dispatchEvent(new Event('sourceopen'))
+    const socket = FakeSocket.instances[0]!
+    socket.onopen!()
+    socket.onmessage!({ data: JSON.stringify({ type: 'mse', value: 'video/mp4; codecs="avc1.64002A"' }) } as MessageEvent)
+
+    // First binary chunk triggers QuotaExceededError -> aggressive eviction + retry succeeds!
+    socket.onmessage!({ data: new ArrayBuffer(16) } as MessageEvent)
+    await expect(pending).resolves.toBe(true)
+    expect(remove).toHaveBeenCalledTimes(1)
+    expect(appendBuffer).toHaveBeenCalledTimes(2)
+    expect(player.onReconnectRequest).not.toHaveBeenCalled()
+
+    // Normal eviction on updateend when buffer grows past 30s behind currentTime - 10
+    bufferedEnd = 50
+    sourceBuffer.dispatchEvent(new Event('updateend'))
+    expect(remove).toHaveBeenCalledTimes(2)
+    expect(remove).toHaveBeenLastCalledWith(0, 35)
+    player.destroy()
+  })
+
+  it('recovers cleanly via onReconnectRequest on malformed MSE JSON or fatal appendBuffer error', async () => {
+    const video = document.createElement('video')
+    vi.spyOn(video, 'load').mockImplementation(() => {})
+    const sourceBuffer = Object.assign(new EventTarget(), {
+      mode: 'segments',
+      updating: false,
+      buffered: { length: 0, start: () => 0, end: () => 0 },
+      appendBuffer: vi.fn(),
+      remove: vi.fn(),
+    })
+    class BufferMediaSource extends FakeMediaSource {
+      addSourceBuffer = vi.fn().mockReturnValue(sourceBuffer)
+      removeSourceBuffer = vi.fn()
+      endOfStream = vi.fn()
+    }
+    vi.stubGlobal('MediaSource', BufferMediaSource)
+
+    const player = new MSEPlayer('cam1', 'ws://example.test/mse', video)
+    player.onReconnectRequest = vi.fn()
+    const pending = player.connect()
+    FakeMediaSource.instances[0]!.dispatchEvent(new Event('sourceopen'))
+    const socket = FakeSocket.instances[0]!
+    socket.onopen!()
+    socket.onmessage!({ data: JSON.stringify({ type: 'mse', value: 'video/mp4; codecs="avc1.64002A"' }) } as MessageEvent)
+    socket.onmessage!({ data: new ArrayBuffer(8) } as MessageEvent)
+    await expect(pending).resolves.toBe(true)
+
+    // Corrupted JSON after playback started must not throw uncaught and must request reconnect
+    expect(() => socket.onmessage!({ data: '{broken-json' } as MessageEvent)).not.toThrow()
+    expect(player.status).toBe('error')
+    expect(player.onReconnectRequest).toHaveBeenCalledOnce()
+    player.destroy()
   })
 })

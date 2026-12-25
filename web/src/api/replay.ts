@@ -37,42 +37,42 @@ export interface ReplayReferenceResponse {
 // ── Replay (FR-033) ──
 export const getReplayMetadata = (alertId: string) =>
   api
-    .get<ApiResponse<ReplayMetadataPayload>>(`/replay/${alertId}/metadata`)
+    .get<ApiResponse<ReplayMetadataPayload>>(`/replay/${encodeURIComponent(alertId)}/metadata`)
     .then(unwrap)
 export const getReplaySignals = (alertId: string) =>
   api
-    .get<ApiResponse<ReplaySignalsPayload>>(`/replay/${alertId}/signals`)
+    .get<ApiResponse<ReplaySignalsPayload>>(`/replay/${encodeURIComponent(alertId)}/signals`)
     .then(unwrap)
 export const getReplayVideoUrl = (alertId: string) =>
-  `/api/replay/${alertId}/video`
+  `/api/replay/${encodeURIComponent(alertId)}/video`
 export const getReplayFrameUrl = (alertId: string, index: number) =>
-  `/api/replay/${alertId}/frame/${index}`
+  `/api/replay/${encodeURIComponent(alertId)}/frame/${index}`
 export const getReplayHeatmapUrl = (alertId: string, index: number) =>
-  `/api/replay/${alertId}/heatmap/${index}`
+  `/api/replay/${encodeURIComponent(alertId)}/heatmap/${index}`
 export const getReplayReference = (
   alertId: string,
   params?: { date?: string; time?: string; frame_offset_seconds?: number },
 ) =>
   api
-    .get<ApiResponse<ReplayReferenceResponse>>(`/replay/${alertId}/reference`, { params })
+    .get<ApiResponse<ReplayReferenceResponse>>(`/replay/${encodeURIComponent(alertId)}/reference`, { params })
     .then(unwrap)
 export const pinReplayFrame = (alertId: string, data: { index: number; label: string }) =>
   api
-    .post<ApiResponse<ReplayPinFrameResponse>>(`/replay/${alertId}/pin-frame`, data)
+    .post<ApiResponse<ReplayPinFrameResponse>>(`/replay/${encodeURIComponent(alertId)}/pin-frame`, data)
     .then(unwrap)
 export const addReplayClip = (
   alertId: string,
   data: { start_index: number; end_index: number; label?: string },
 ) => api
-  .post<ApiResponse<ReplayClipMutationResponse>>(`/replay/${alertId}/clips`, data)
+  .post<ApiResponse<ReplayClipMutationResponse>>(`/replay/${encodeURIComponent(alertId)}/clips`, data)
   .then(unwrap)
 export const deleteReplayClip = (alertId: string, index: number) =>
   api
-    .delete<ApiResponse<ReplayClipListResponse>>(`/replay/${alertId}/clips/${index}`)
+    .delete<ApiResponse<ReplayClipListResponse>>(`/replay/${encodeURIComponent(alertId)}/clips/${index}`)
     .then(unwrap)
 
 // ── Multi-camera Storyboard ──
 export const getStoryboard = (alertId: string): Promise<StoryboardResponse> =>
   api
-    .get<ApiResponse<StoryboardResponse>>(`/replay/storyboard/${alertId}`)
+    .get<ApiResponse<StoryboardResponse>>(`/replay/storyboard/${encodeURIComponent(alertId)}`)
     .then(unwrap)

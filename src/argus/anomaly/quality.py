@@ -329,7 +329,8 @@ class PostTrainingValidator:
         from argus.anomaly.detector import AnomalibDetector
 
         detector = AnomalibDetector(model_path=model_path, threshold=threshold)
-        detector.load()
+        if not detector.load():
+            raise RuntimeError(f"Failed to load model for post-training validation: {model_path}")
 
         val_images = _list_images(val_dir)
         val_count = len(val_images)
@@ -343,8 +344,15 @@ class PostTrainingValidator:
             t0 = time.perf_counter()
             result = detector.predict(frame)
             elapsed = (time.perf_counter() - t0) * 1000.0
+            if result is None or getattr(result, "detection_failed", False) is True:
+                raise RuntimeError(f"Detector inference failed on validation image: {img_path}")
+            score = float(result.anomaly_score)
+            if not np.isfinite(score):
+                raise RuntimeError(
+                    f"Detector returned non-finite score on validation image: {img_path}"
+                )
             total_ms += elapsed
-            scores.append(result.anomaly_score)
+            scores.append(score)
 
         if not scores:
             return ModelQualityReport(
@@ -417,16 +425,19 @@ class OutputValidationResult:
 class OutputValidator:
     """Validate training output files (TRN-006)."""
 
-    CHECKPOINT_EXTENSIONS = {".ckpt", ".pt", ".xml"}
-    EXPORT_EXTENSIONS = {".xml", ".onnx", ".bin"}
+    # Deterministic priority order: deployable inference artifacts first, then
+    # training checkpoints (.ckpt) which are never passed to inference smoke tests.
+    CHECKPOINT_EXTENSIONS = (".xml", ".pt", ".ckpt")
+    EXPORT_EXTENSIONS = (".xml", ".onnx", ".bin")
 
     def validate_output(self, output_dir: Path) -> OutputValidationResult:
         """Validate training output files.
 
         Checks:
-        - At least one checkpoint file exists (.ckpt, .pt, .xml)
+        - At least one checkpoint file exists (.xml, .pt, .ckpt)
         - File size > 0
-        - Try loading with AnomalibDetector (smoke test)
+        - Try loading the first deployable artifact (.xml/.pt) with AnomalibDetector
+          (excludes Lightning .ckpt files from inference smoke checks)
         - If export directory exists, validate export files too
         """
         errors: list[str] = []
@@ -441,9 +452,9 @@ class OutputValidator:
                 errors=errors,
             )
 
-        # Find checkpoint files (recursive)
+        # Find checkpoint/artifact files deterministically (recursive)
         for ext in self.CHECKPOINT_EXTENSIONS:
-            for f in output_dir.rglob(f"*{ext}"):
+            for f in sorted(output_dir.rglob(f"*{ext}")):
                 if f.is_file():
                     checkpoint_files.append(str(f))
 
@@ -456,28 +467,39 @@ class OutputValidator:
                 if size == 0:
                     errors.append(f"Empty checkpoint file: {ckpt}")
 
-            # Smoke test: try loading the first checkpoint
-            first_ckpt = Path(checkpoint_files[0])
-            try:
-                from argus.anomaly.detector import AnomalibDetector
+            # Smoke test: only run inference load on deployable artifacts
+            # (.xml / .pt), never on Lightning .ckpt training checkpoints.
+            deployable_candidates = [
+                Path(ckpt)
+                for ckpt in checkpoint_files
+                if Path(ckpt).suffix.lower() != ".ckpt"
+                and Path(ckpt).stat().st_size > 0
+            ]
+            if deployable_candidates:
+                smoke_target = deployable_candidates[0]
+                try:
+                    from argus.anomaly.detector import AnomalibDetector
 
-                detector = AnomalibDetector(
-                    model_path=first_ckpt, threshold=0.5
-                )
-                loaded = detector.load()
-                if not loaded:
-                    warnings.append(
-                        f"Model load returned False for {first_ckpt.name} "
-                        f"(may need anomalib installed)"
+                    detector = AnomalibDetector(
+                        model_path=smoke_target, threshold=0.5
                     )
-            except Exception as e:
-                warnings.append(f"Smoke test failed for {first_ckpt.name}: {e}")
+                    loaded = detector.load()
+                    if not loaded:
+                        errors.append(
+                            f"Model load returned False for {smoke_target.name}"
+                        )
+                except Exception as e:
+                    errors.append(f"Smoke test failed for {smoke_target.name}: {e}")
+            elif not errors:
+                warnings.append(
+                    "Only Lightning .ckpt checkpoint found; skipping inference smoke test"
+                )
 
-        # Check for export files
+        # Check for export files deterministically
         export_dir = output_dir / "exports"
         if export_dir.is_dir():
             for ext in self.EXPORT_EXTENSIONS:
-                for f in export_dir.rglob(f"*{ext}"):
+                for f in sorted(export_dir.rglob(f"*{ext}")):
                     if f.is_file():
                         export_files.append(str(f))
             if not export_files:

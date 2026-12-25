@@ -1,19 +1,31 @@
 <script setup lang="ts">
 import { ref, onMounted } from 'vue'
-import { Card, Table, Space, Select, Tag } from 'ant-design-vue'
+import { Alert, Button, Card, Table, Space, Select, Tag } from 'ant-design-vue'
 import { getDegradationHistory } from '../../api'
+import { extractErrorMessage } from '../../utils/error'
 
 const degradationEvents = ref<any[]>([])
 const degradationLoading = ref(false)
+const degradationError = ref<string | null>(null)
 const degradationDays = ref(7)
+let requestSeq = 0
 
 async function loadDegradation() {
+  const seq = ++requestSeq
   degradationLoading.value = true
+  degradationError.value = null
   try {
     const res = await getDegradationHistory(degradationDays.value)
+    if (seq !== requestSeq) return
     degradationEvents.value = Array.isArray(res) ? res : (res?.items || [])
-  } catch { /* silent */ }
-  finally { degradationLoading.value = false }
+  } catch (e) {
+    if (seq !== requestSeq) return
+    degradationError.value = extractErrorMessage(e, '加载降级事件历史失败')
+  } finally {
+    if (seq === requestSeq) {
+      degradationLoading.value = false
+    }
+  }
 }
 
 onMounted(() => {
@@ -48,6 +60,17 @@ const degradationLevelLabels: Record<string, string> = {
         <Select.Option :value="90">最近 90 天</Select.Option>
       </Select>
     </Space>
+    <Alert
+      v-if="degradationError"
+      type="error"
+      :message="degradationError"
+      show-icon
+      style="margin-bottom: 12px"
+    >
+      <template #action>
+        <Button size="small" :loading="degradationLoading" @click="loadDegradation">重试</Button>
+      </template>
+    </Alert>
     <Table
       :columns="degradationColumns"
       :data-source="degradationEvents"

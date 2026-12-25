@@ -1,13 +1,45 @@
 import { defineStore } from 'pinia'
 import { ref, computed } from 'vue'
 import { getAlerts, getCameras, acknowledgeAlert, markFalsePositive, deleteAlert, bulkDeleteAlerts, bulkAcknowledge, bulkFalsePositive } from '../api'
-import type { AlertQueryParams, WsEvent } from '../types/api'
+import type { AlertQueryParams, AlertSummary, CameraSummary, WsEvent } from '../types/api'
 import { toApiError } from '../utils/error'
+
+type AlertWsRecord = Partial<AlertSummary> & {
+  alert_id: string
+  type?: string
+}
+
+function isAlertWsRecord(value: unknown): value is AlertWsRecord {
+  return Boolean(
+    value
+    && typeof value === 'object'
+    && !Array.isArray(value)
+    && typeof (value as { alert_id?: unknown }).alert_id === 'string'
+    && (value as { alert_id: string }).alert_id.length > 0,
+  )
+}
+
+function toAlertSummary(record: AlertWsRecord): AlertSummary {
+  return {
+    timestamp: '',
+    camera_id: '',
+    zone_id: '',
+    severity: 'info',
+    anomaly_score: 0,
+    acknowledged: false,
+    false_positive: false,
+    has_recording: false,
+    recording_status: null,
+    workflow_status: 'new',
+    notes: '',
+    ...record,
+  }
+}
 
 export const useAlertStore = defineStore('alertStore', () => {
   // State
-  const alerts = ref<any[]>([])
-  const cameras = ref<any[]>([])
+  const alerts = ref<AlertSummary[]>([])
+  const cameras = ref<CameraSummary[]>([])
   const totalAlerts = ref(0)
   const loading = ref(false)
   const loaded = ref(false)
@@ -28,7 +60,7 @@ export const useAlertStore = defineStore('alertStore', () => {
   let reconciliationRequested = false
 
   // Selection
-  const selectedAlert = ref<any>(null)
+  const selectedAlert = ref<AlertSummary | null>(null)
   
   // Computed stats
   const activeCount = computed(() => alerts.value.filter(a => a.workflow_status === 'new').length)
@@ -63,8 +95,9 @@ export const useAlertStore = defineStore('alertStore', () => {
       lastFilterKey = filterKey
       
       // Update selectedAlert reference if data refreshed
-      if (selectedAlert.value) {
-        const updated = alerts.value.find(a => a.alert_id === selectedAlert.value.alert_id)
+      const currentSelectedId = selectedAlert.value?.alert_id
+      if (currentSelectedId && selectedAlert.value) {
+        const updated = alerts.value.find(a => a.alert_id === currentSelectedId)
         if (updated) {
           selectedAlert.value = { ...selectedAlert.value, ...updated }
         }
@@ -137,7 +170,7 @@ export const useAlertStore = defineStore('alertStore', () => {
   }
 
   // Handle incoming WS data
-  function matchesCurrentFilters(alert: any): boolean {
+  function matchesCurrentFilters(alert: Partial<Pick<AlertSummary, 'camera_id' | 'severity'>>): boolean {
     if (filters.value.camera_id && alert.camera_id !== filters.value.camera_id) {
       return false
     }
@@ -165,8 +198,8 @@ export const useAlertStore = defineStore('alertStore', () => {
     })
   }
 
-  function updateFromWebSocket(data: any, event?: WsEvent<unknown>) {
-    if (data && typeof data === 'object' && !Array.isArray(data) && data.alert_id) {
+  function updateFromWebSocket(data: unknown, event?: WsEvent<unknown>) {
+    if (isAlertWsRecord(data)) {
       const eventType = event?.type || (typeof data.type === 'string' ? data.type : '')
       const authoritativeEvent = Boolean(eventType)
       if (authoritativeEvent) alertRequestRevision++
@@ -182,18 +215,18 @@ export const useAlertStore = defineStore('alertStore', () => {
         return
       }
       if (idx >= 0) {
-        const merged = { ...alerts.value[idx], ...data }
+        const merged: AlertSummary = { ...alerts.value[idx]!, ...data }
         if (matchesCurrentFilters(merged)) {
           alerts.value[idx] = merged
         } else {
           alerts.value.splice(idx, 1)
           totalAlerts.value = Math.max(0, totalAlerts.value - 1)
         }
-        if (selectedMatches) {
+        if (selectedMatches && selectedAlert.value) {
           selectedAlert.value = { ...selectedAlert.value, ...data }
         }
       } else {
-        if (selectedMatches) {
+        if (selectedMatches && selectedAlert.value) {
           selectedAlert.value = { ...selectedAlert.value, ...data }
         }
         // A workflow/recording update is not a new alert. In particular, never
@@ -201,7 +234,7 @@ export const useAlertStore = defineStore('alertStore', () => {
         // Unversioned callers retain the old upsert behavior for compatibility.
         if ((!authoritativeEvent || eventType === 'created') && matchesCurrentFilters(data)) {
           if (pageParams.value.offset === 0) {
-            alerts.value.unshift(data)
+            alerts.value.unshift(toAlertSummary(data))
             if (pageParams.value.limit > 0 && alerts.value.length > pageParams.value.limit) {
               alerts.value = alerts.value.slice(0, pageParams.value.limit)
             }
@@ -211,7 +244,7 @@ export const useAlertStore = defineStore('alertStore', () => {
       }
       if (authoritativeEvent) reconcileAlertEvents()
     } else if (Array.isArray(data)) {
-      const filtered = data.filter(matchesCurrentFilters)
+      const filtered = data.filter(isAlertWsRecord).filter(matchesCurrentFilters).map(toAlertSummary)
       alerts.value = filtered.slice(0, pageParams.value.limit)
       totalAlerts.value = filtered.length
     }

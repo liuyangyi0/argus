@@ -10,11 +10,14 @@ import pytest
 class TestBatchInferenceEndpoint:
     """Test POST /api/models/batch-inference."""
 
-    def _make_request(self, body: dict, camera_manager=None):
-        """Create a mock FastAPI Request."""
+    def _make_request(self, body: dict, camera_manager=None, *, role: str = "engineer", approved_root=None):
+        """Create a mock FastAPI Request with RBAC state and approved data roots."""
         request = MagicMock()
         request.json = AsyncMock(return_value=body)
+        request.state.user = {"username": f"{role}-user", "role": role} if role else None
         request.app.state.camera_manager = camera_manager
+        request.app.state.config = None
+        request.app.state.alerts_dir = approved_root
         return request
 
     @staticmethod
@@ -106,6 +109,7 @@ class TestBatchInferenceEndpoint:
             request = self._make_request(
                 {"camera_id": "cam_01", "image_paths": [str(img_file)]},
                 camera_manager=mgr,
+                approved_root=tmp_path,
             )
             response = await batch_inference(request, self._body({
                 "camera_id": "cam_01",

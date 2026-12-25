@@ -11,10 +11,13 @@ operation status are then persisted atomically.
 from __future__ import annotations
 
 import json
+import os
 import threading
 import uuid
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Callable, Protocol, runtime_checkable
 
 import structlog
@@ -145,12 +148,57 @@ class ModelReleaseService:
         *,
         runtime_prepare: RuntimePrepare,
         event_publisher: EventPublisher | None = None,
+        evidence_allowed_roots: Sequence[str | Path] | None = None,
     ) -> None:
         self._session_factory = session_factory
         self._pipeline = pipeline
         self._runtime_prepare = runtime_prepare
         self._event_publisher = event_publisher
+        self._evidence_allowed_roots = (
+            tuple(Path(root).expanduser().resolve(strict=False) for root in evidence_allowed_roots)
+            if evidence_allowed_roots is not None
+            else None
+        )
         self._interrupted_operations: set[str] = set()
+
+    def _resolve_evidence_allowed_roots(self, model: ModelRecord | None = None) -> tuple[Path, ...]:
+        """Return server-enforced roots containing allowed release evidence sources."""
+        from argus.storage.release_evidence import (
+            RELEASE_EVIDENCE_ROOTS_ENV,
+            resolve_allowed_evidence_roots,
+        )
+
+        if self._evidence_allowed_roots is not None:
+            return self._evidence_allowed_roots
+
+        if os.environ.get(RELEASE_EVIDENCE_ROOTS_ENV, "").strip():
+            return resolve_allowed_evidence_roots(None) or ()
+
+        cwd = Path.cwd().resolve(strict=False)
+        roots: list[Path] = [
+            cwd / "data",
+            cwd / "configs",
+            cwd / "reports",
+        ]
+        # File-backed SQLite DB directory (in production: data/db, already under data/;
+        # in isolated test/workspace deployments: the workspace's storage root).
+        try:
+            with self._session_factory() as session:
+                bind = session.get_bind()
+            db_url = getattr(bind, "url", None)
+            db_name = getattr(db_url, "database", None)
+            if isinstance(db_name, str) and db_name and db_name != ":memory:":
+                db_parent = Path(db_name).expanduser().resolve(strict=False).parent
+                if db_parent != db_parent.parent and db_parent not in roots:
+                    roots.append(db_parent)
+        except Exception:
+            pass
+        # Bound model artifact directory (in production: data/models/..., under data/).
+        if model is not None and model.model_path:
+            model_parent = Path(model.model_path).expanduser().resolve(strict=False).parent
+            if model_parent != model_parent.parent and model_parent not in roots:
+                roots.append(model_parent)
+        return tuple(roots)
 
     @classmethod
     def _lock_for_camera(cls, camera_id: str) -> threading.RLock:
@@ -232,6 +280,8 @@ class ModelReleaseService:
 
         with self._session_factory() as session:
             model, context = rollback_context(session, model_version_id)
+            if not model.model_path:
+                raise ValueError("Registry model_path is missing")
             history = session.query(ModelReleaseOperation).filter_by(
                 operation_id=context["history_operation_id"],
             ).one()
@@ -312,8 +362,7 @@ class ModelReleaseService:
             self._publish(operation, model)
         return operation, model
 
-    @staticmethod
-    def _build_rollback_evidence(model, context: dict, operator_id: str, approved_time):
+    def _build_rollback_evidence(self, model, context: dict, operator_id: str, approved_time):
         from argus.preprocessing.scene_profile import runtime_artifact_sha256
         from argus.storage.release_evidence import build_release_evidence_from_sources
 
@@ -326,6 +375,7 @@ class ModelReleaseService:
             runtime_artifact_digest=runtime_artifact_sha256(model.model_path),
             operator_id=operator_id, operator_approved=True,
             approved_at=approved_time.isoformat(),
+            allowed_roots=self._resolve_evidence_allowed_roots(model),
         )
 
     def submit_transition(
@@ -457,29 +507,43 @@ class ModelReleaseService:
                     raise ValueError("Rollback command evidence identity is inconsistent")
                 evidence = desired.get("release_evidence")
                 if operation.target_stage == ModelStage.PRODUCTION.value:
-                    from argus.preprocessing.scene_profile import runtime_artifact_sha256
-                    from argus.storage.release_evidence import build_release_evidence_from_sources
-
                     model = self._get_model(operation.model_version_id)
                     if model is None or not model.model_path:
                         raise ValueError("Registry model_path is missing")
-                    # This timestamp comes from the durable request, never
-                    # from a retry or a worker's current wall clock.
-                    approved_time = operation.requested_at
-                    if approved_time.tzinfo is None:
-                        approved_time = approved_time.replace(tzinfo=timezone.utc)
-                    approved_at = approved_time.isoformat()
-                    evidence = build_release_evidence_from_sources(
-                        desired.get("release_evidence_sources"),
-                        model_version_id=model.model_version_id,
-                        camera_id=model.camera_id,
-                        registry_model_hash=model.model_hash,
-                        registry_data_hash=model.data_hash,
-                        runtime_artifact_digest=runtime_artifact_sha256(model.model_path),
-                        operator_id=operation.requested_by,
-                        operator_approved=True,
-                        approved_at=approved_at,
-                    )
+                    if desired.get("rollback") is not None:
+                        # Reuse the exact rollback evidence helper used by
+                        # rollback_readiness(), binding the new rollback
+                        # operation's own requester and durable timestamp.
+                        evidence = self._build_rollback_evidence(
+                            model,
+                            desired["rollback"],
+                            operation.requested_by,
+                            operation.requested_at,
+                        )
+                    else:
+                        from argus.preprocessing.scene_profile import runtime_artifact_sha256
+                        from argus.storage.release_evidence import (
+                            build_release_evidence_from_sources,
+                        )
+
+                        # This timestamp comes from the durable request, never
+                        # from a retry or a worker's current wall clock.
+                        approved_time = operation.requested_at
+                        if approved_time.tzinfo is None:
+                            approved_time = approved_time.replace(tzinfo=timezone.utc)
+                        approved_at = approved_time.isoformat()
+                        evidence = build_release_evidence_from_sources(
+                            desired.get("release_evidence_sources"),
+                            model_version_id=model.model_version_id,
+                            camera_id=model.camera_id,
+                            registry_model_hash=model.model_hash,
+                            registry_data_hash=model.data_hash,
+                            runtime_artifact_digest=runtime_artifact_sha256(model.model_path),
+                            operator_id=operation.requested_by,
+                            operator_approved=True,
+                            approved_at=approved_at,
+                            allowed_roots=self._resolve_evidence_allowed_roots(model),
+                        )
                 return self.request_transition(
                     model_version_id=operation.model_version_id,
                     target_stage=operation.target_stage,

@@ -17,6 +17,21 @@ function asRecord(value: unknown): Record<string, unknown> | null {
   return value && typeof value === 'object' ? value as Record<string, unknown> : null
 }
 
+async function parseErrorBody(rawBody: unknown): Promise<unknown> {
+  if (typeof Blob !== 'undefined' && rawBody instanceof Blob) {
+    try {
+      const text = await rawBody.text()
+      if (text.trim().startsWith('{')) {
+        return JSON.parse(text) as unknown
+      }
+      return text || rawBody
+    } catch {
+      return rawBody
+    }
+  }
+  return rawBody
+}
+
 // The interceptor used to `message.error(...)` here — which collided with the
 // 36+ call sites that also toast in their own catch blocks, producing double
 // popups. It is now silent: it logs and normalizes failures into a rejected
@@ -25,8 +40,8 @@ function asRecord(value: unknown): Record<string, unknown> | null {
 // from `utils/error.ts`, which understands this shape.
 api.interceptors.response.use(
   (res) => res,
-  (err) => {
-    const body = err?.response?.data
+  async (err) => {
+    const body = await parseErrorBody(err?.response?.data)
     const status = err?.response?.status ?? -1
     const bodyRecord = asRecord(body)
     const businessCode = typeof bodyRecord?.code === 'number' ? bodyRecord.code : null
@@ -35,6 +50,8 @@ api.interceptors.response.use(
     if (bodyRecord) {
       const pick = bodyRecord.msg ?? bodyRecord.error ?? bodyRecord.detail ?? bodyRecord.message
       if (typeof pick === 'string' && pick.trim().length > 0) msg = pick
+    } else if (typeof body === 'string' && body.trim().length > 0) {
+      msg = body.trim()
     }
     if (msg === '请求失败' && typeof err?.message === 'string' && err.message) {
       msg = err.message

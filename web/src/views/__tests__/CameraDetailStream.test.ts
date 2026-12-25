@@ -10,6 +10,7 @@ import { getCameraDetail } from '../../api'
 import { setCameraMode } from '../../api/cameras'
 import { getAnalysisTasks } from '../../api/analysisTasks'
 import { updateZones } from '../../api/zones'
+import { getCameraSurfaces } from '../../api/surfaces'
 import { ApiError, ErrorCode, type CameraDetailPayload } from '../../types/api'
 
 enableAutoUnmount(afterEach)
@@ -76,6 +77,22 @@ vi.mock('../../api/analysisTasks', () => ({
 
 vi.mock('../../api/zones', () => ({
   updateZones: vi.fn(),
+}))
+
+vi.mock('../../api/surfaces', () => ({
+  getCameraSurfaces: vi.fn(),
+}))
+
+vi.mock('../../api/taskDeployments', () => ({
+  getCameraSource: vi.fn().mockResolvedValue({
+    camera_id: 'dev_cam',
+    state: 'running',
+    connected: true,
+    running: true,
+    declared_source: '0',
+    runtime_source: 'rtsp://127.0.0.1:8554/dev_cam',
+  }),
+  commandCameraSource: vi.fn(),
 }))
 
 vi.mock('../../composables/useGo2RTC', () => ({
@@ -162,6 +179,9 @@ describe('CameraDetail live stream fallback', () => {
     vi.mocked(setCameraMode).mockReset()
     vi.mocked(getAnalysisTasks).mockClear()
     vi.mocked(updateZones).mockReset()
+    vi.mocked(getCameraSurfaces).mockReset().mockResolvedValue({
+      camera_id: 'dev_cam', state: 'disabled', reference_size: null, regions: [],
+    })
     vi.mocked(message.success).mockReset()
     vi.mocked(message.error).mockReset()
   })
@@ -180,6 +200,10 @@ describe('CameraDetail live stream fallback', () => {
   })
 
   it('renders MJPEG stream when go2rtc falls back for a connected camera', async () => {
+    vi.mocked(getCameraSurfaces).mockResolvedValue({
+      camera_id: 'dev_cam', state: 'candidate', reference_size: [1920, 1080],
+      regions: [{ id: 'glass-1', material: 'glass', polygon: [[0, 0], [1, 0], [1, 1]] }],
+    })
     vi.mocked(getCameraDetail).mockResolvedValue(cameraDetail())
 
     const wrapper = mount(CameraDetail, {
@@ -199,6 +223,13 @@ describe('CameraDetail live stream fallback', () => {
     expect(getAnalysisTasks).toHaveBeenCalledWith('dev_cam')
     expect(streamVideoElementAtStart).toHaveBeenCalledWith(expect.any(HTMLVideoElement))
     const stream = wrapper.find('img.player-vid')
+    const overlay = wrapper.get('[data-test="surface-overlay"]')
+    expect(overlay.get('svg').attributes('preserveAspectRatio')).toBe('xMidYMid meet')
+    expect(overlay.text()).toContain('自动候选')
+    await overlay.get('button').trigger('click')
+    expect(overlay.find('svg').exists()).toBe(false)
+    expect(updateZones).not.toHaveBeenCalled()
+    expect(streamStart).toHaveBeenCalledTimes(1)
     expect(stream.exists()).toBe(true)
     expect(stream.attributes('src')).toBe('/api/cameras/dev_cam/stream')
     expect(wrapper.text()).toContain('MJPEG fallback')
@@ -616,7 +647,6 @@ describe('CameraDetail live stream fallback', () => {
     await flushPromises()
 
     expect(streamStop).toHaveBeenCalled()
-    expect(streamStart).toHaveBeenLastCalledWith('cam_02')
     expect(getCameraDetail).toHaveBeenCalledWith('cam_02')
     expect(getAnalysisTasks).toHaveBeenCalledWith('cam_02')
     expect(wrapper.text()).toContain('Second camera')
@@ -625,7 +655,73 @@ describe('CameraDetail live stream fallback', () => {
 
     await wrapper.findAll('button').find(button => button.text().includes('实时画面'))!.trigger('click')
     await nextTick()
+    await flushPromises()
+    expect(streamStart).toHaveBeenLastCalledWith('cam_02')
     expect(wrapper.find('img.player-vid').attributes('src')).toBe('/api/cameras/cam_02/stream')
+  })
+
+  it('stops stream when leaving live tab and restarts with mounted video element on return', async () => {
+    vi.mocked(getCameraDetail).mockResolvedValue(cameraDetail())
+    const wrapper = mount(CameraDetail, {
+      global: {
+        plugins: [pinia],
+        stubs: {
+          ZoneEditor: true,
+          CalibrationWizard: true,
+          Message: passthrough,
+        },
+      },
+    })
+    await flushPromises()
+    expect(streamStart).toHaveBeenCalledTimes(1)
+    expect(streamStop).not.toHaveBeenCalled()
+
+    await wrapper.findAll('button').find(button => button.text().includes('区域编辑'))!.trigger('click')
+    await nextTick()
+    expect(streamStop).toHaveBeenCalledTimes(1)
+
+    await wrapper.findAll('button').find(button => button.text().includes('实时画面'))!.trigger('click')
+    await nextTick()
+    expect(streamStart).toHaveBeenCalledTimes(2)
+    expect(streamVideoElementAtStart).toHaveBeenLastCalledWith(expect.any(HTMLVideoElement))
+  })
+
+  it('normalizes backend config.zones polygon tuples and passes native resolution to ZoneEditor', async () => {
+    vi.mocked(getCameraDetail).mockResolvedValue(cameraDetail({
+      zones: undefined,
+      config: {
+        resolution: [1920, 1080],
+        zones: [
+          {
+            zone_id: 'legacy_zone',
+            name: 'Legacy Zone',
+            zone_type: 'exclude',
+            polygon: [[10.4, 20.6], [100, 20], [100, 200]],
+          },
+        ],
+      },
+    }))
+    const wrapper = mount(CameraDetail, {
+      global: {
+        plugins: [pinia],
+        stubs: {
+          ZoneEditor: {
+            props: ['modelValue', 'width', 'height'],
+            template: '<div data-test="zone-editor">{{ width }}x{{ height }} {{ JSON.stringify(modelValue) }}</div>',
+          },
+          CalibrationWizard: true,
+          Message: passthrough,
+        },
+      },
+    })
+    await flushPromises()
+
+    await wrapper.findAll('button').find(button => button.text().includes('区域编辑'))!.trigger('click')
+    await nextTick()
+    const editor = wrapper.get('[data-test="zone-editor"]').text()
+    expect(editor).toContain('1920x1080')
+    expect(editor).toContain('"zone_id":"legacy_zone"')
+    expect(editor).toContain('"vertices":[{"x":10,"y":21},{"x":100,"y":20},{"x":100,"y":200}]')
   })
 
   it('lets engineers operate camera mode and save zones', async () => {

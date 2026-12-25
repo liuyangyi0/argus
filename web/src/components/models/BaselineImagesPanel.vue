@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, h, onMounted, ref, watch } from 'vue'
+import { computed, h, onMounted, onUnmounted, ref, watch } from 'vue'
 import {
   Alert, Button, Empty, Popconfirm, Segmented, Space, Spin, Tooltip, Upload,
   message,
@@ -57,8 +57,16 @@ const formatCreatedAt = (iso: string): string => {
   return iso.replace('T', ' ').split('.')[0].split('+')[0]
 }
 
+let requestSeq = 0
+
 async function refresh() {
-  if (!props.cameraId || !props.version) return
+  const seq = ++requestSeq
+  if (!props.cameraId || !props.version) {
+    images.value = []
+    totalBytes.value = 0
+    loading.value = false
+    return
+  }
   loading.value = true
   try {
     const res = await listBaselineImages(
@@ -66,15 +74,19 @@ async function refresh() {
       props.version,
       props.zoneId || 'default',
     )
+    if (seq !== requestSeq) return
     images.value = res.images || []
     totalBytes.value = res.total_bytes || 0
     serverSaysActive.value = !!res.is_active
   } catch (e) {
+    if (seq !== requestSeq) return
     images.value = []
     totalBytes.value = 0
     message.error(extractErrorMessage(e, '加载图片失败'))
   } finally {
-    loading.value = false
+    if (seq === requestSeq) {
+      loading.value = false
+    }
   }
 }
 
@@ -84,6 +96,7 @@ watch(
 )
 
 onMounted(() => { void refresh() })
+onUnmounted(() => { requestSeq++ })
 
 function contentUrl(filename: string): string {
   return baselineImageContentUrl(

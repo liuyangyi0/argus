@@ -3,10 +3,28 @@ import { ref, computed } from 'vue'
 import { getWallStatus, getHealth } from '../api'
 import { useWebSocket } from '../composables/useWebSocket'
 import type { CameraTileData } from '../components/VideoTile.vue'
+import type { HealthPayload } from '../types/api'
+
+function isWallPayload(data: unknown): data is { cameras: CameraTileData[] } {
+  return Boolean(
+    data
+    && typeof data === 'object'
+    && Array.isArray((data as { cameras?: unknown }).cameras),
+  )
+}
+
+function isHealthPayload(data: unknown): data is HealthPayload {
+  return Boolean(
+    data
+    && typeof data === 'object'
+    && !Array.isArray(data)
+    && typeof (data as { status?: unknown }).status === 'string',
+  )
+}
 
 export const useWallStore = defineStore('wall', () => {
   const cameras = ref<CameraTileData[]>([])
-  const health = ref<any>(null)
+  const health = ref<HealthPayload | null>(null)
   const loading = ref(false)
   let wallRequestRevision = 0
   let healthRequestRevision = 0
@@ -52,10 +70,11 @@ export const useWallStore = defineStore('wall', () => {
     })
   }
 
-  useWebSocket<{ cameras?: CameraTileData[] }>({
+  useWebSocket<unknown>({
     topics: ['wall', 'alerts', 'health'],
+    persistent: true,
     onMessage(topic, data) {
-      if (topic === 'wall' && data?.cameras) {
+      if (topic === 'wall' && isWallPayload(data)) {
         wallRequestRevision++
         loading.value = false
         const previous = new Map(cameras.value.map(camera => [camera.camera_id, camera]))
@@ -77,7 +96,7 @@ export const useWallStore = defineStore('wall', () => {
         // on the alerts page. Do not wait 60 seconds for the wall to reconcile.
         refreshWallAfterAlert()
       }
-      if (topic === 'health') {
+      if (topic === 'health' && isHealthPayload(data)) {
         healthRequestRevision++
         health.value = data
       }

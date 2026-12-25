@@ -29,12 +29,15 @@ export interface AlertAnnotation {
 
 export const getAlerts = (params?: AlertQueryParams) =>
   api.get<ApiResponse<AlertsPayload>>('/alerts/json', { params }).then(unwrap)
-export const getAlert = (id: string) => api.get(`/alerts/${id}/detail`).then(u)
-export const acknowledgeAlert = (id: string) => api.post(`/alerts/${id}/acknowledge`).then(u)
-export const markFalsePositive = (id: string) => api.post(`/alerts/${id}/false-positive`).then(u)
+export const getAlert = (id: string) =>
+  api.get<ApiResponse<AlertSummary>>(`/alerts/${encodeURIComponent(id)}/detail`).then(unwrap)
+export const acknowledgeAlert = (id: string) =>
+  api.post(`/alerts/${encodeURIComponent(id)}/acknowledge`).then(u)
+export const markFalsePositive = (id: string) =>
+  api.post(`/alerts/${encodeURIComponent(id)}/false-positive`).then(u)
 // 痛点 10: explicit "this WAS a real anomaly" — feeds confirmed feedback to validation set
 export const confirmRealAnomaly = (id: string) =>
-  api.post(`/alerts/${id}/confirm-anomaly`).then(u)
+  api.post(`/alerts/${encodeURIComponent(id)}/confirm-anomaly`).then(u)
 export const getFeedbackStats = (camera_id?: string) =>
   api
     .get<ApiResponse<FeedbackStats>>('/alerts/feedback-stats', {
@@ -42,7 +45,7 @@ export const getFeedbackStats = (camera_id?: string) =>
     })
     .then(unwrap)
 export const updateAlertWorkflow = (id: string, data: AlertWorkflowUpdate) =>
-  api.post(`/alerts/${id}/workflow`, data).then(u)
+  api.post(`/alerts/${encodeURIComponent(id)}/workflow`, data).then(u)
 export const bulkAcknowledge = (ids: string[]) =>
   api
     .post<ApiResponse<AlertBulkMutationResponse>>('/alerts/bulk-acknowledge', { alert_ids: ids })
@@ -53,20 +56,21 @@ export const bulkFalsePositive = (ids: string[]) =>
       alert_ids: ids,
     })
     .then(unwrap)
-export const deleteAlert = (id: string) => api.delete(`/alerts/${id}`).then(u)
+export const deleteAlert = (id: string) =>
+  api.delete(`/alerts/${encodeURIComponent(id)}`).then(u)
 export const bulkDeleteAlerts = (ids: string[]) =>
   api
     .post<ApiResponse<AlertBulkMutationResponse>>('/alerts/bulk-delete', { alert_ids: ids })
     .then(unwrap)
 export const saveAnnotations = (alertId: string, annotations: AlertAnnotation[]) =>
-  api.post(`/alerts/${alertId}/annotations`, { annotations }).then(u)
+  api.post(`/alerts/${encodeURIComponent(alertId)}/annotations`, { annotations }).then(u)
 export const getAlertGroup = (eventGroupId: string) =>
   api
-    .get<ApiResponse<{ alerts: AlertSummary[] }>>(`/alerts/group/${eventGroupId}`)
+    .get<ApiResponse<{ alerts: AlertSummary[] }>>(`/alerts/group/${encodeURIComponent(eventGroupId)}`)
     .then(unwrap)
 
 export async function downloadEvidencePackage(alertId: string): Promise<void> {
-  const res = await api.get(`/alerts/${alertId}/evidence.zip`, {
+  const res = await api.get(`/alerts/${encodeURIComponent(alertId)}/evidence.zip`, {
     responseType: 'blob',
   })
 

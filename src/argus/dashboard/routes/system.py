@@ -6,6 +6,7 @@ into a single tabbed interface.
 
 from __future__ import annotations
 
+import re
 from typing import Literal
 
 from fastapi import APIRouter, Request
@@ -13,9 +14,79 @@ from fastapi.responses import Response
 from pydantic import BaseModel, ConfigDict
 
 from argus.core.metrics import METRICS
+from argus.dashboard._security import redact_url_credentials
 from argus.dashboard.api_response import ApiEnvelope, api_error, api_success, api_typed_success
 
 router = APIRouter()
+
+_SAFE_REASON_CODE_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
+_ABS_PATH_RE = re.compile(
+    r"(?:[A-Za-z]:\\[^\s'\",;]+|/(?:home|root|etc|var|tmp|opt|usr|srv|app|data|mnt|proc|sys)/[^\s'\",;]*)"
+)
+
+
+def _is_unauthenticated_public_request(request: Request) -> bool:
+    """Return True when auth is enabled and the caller did not authenticate."""
+    config = getattr(request.app.state, "config", None)
+    auth_cfg = getattr(config, "auth", None) if config is not None else None
+    if not bool(getattr(auth_cfg, "enabled", False)):
+        return False
+    auth_method = getattr(request.state, "auth_method", None)
+    return auth_method in (None, "anonymous")
+
+
+def _sanitize_health_text(value: object, *, coarse: bool = False) -> str | None:
+    """Strip credentials, filesystem paths, and (when coarse) raw exception strings."""
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    cleaned = redact_url_credentials(text)
+    cleaned = _ABS_PATH_RE.sub("<path>", cleaned)
+    if coarse:
+        # Keep only compact machine-readable reason codes for unauthenticated probes.
+        if "://" in cleaned or "<path>" in cleaned or not _SAFE_REASON_CODE_RE.fullmatch(cleaned):
+            return "redacted"
+    return cleaned
+
+
+def _sanitize_readiness_payload(payload: dict, *, unauthenticated: bool) -> dict:
+    """Sanitize readiness camera diagnostics so secrets/paths never leak."""
+    reasons = payload.get("reasons") or []
+    sanitized_reasons = [
+        _sanitize_health_text(r, coarse=unauthenticated) or "redacted"
+        for r in reasons
+    ]
+    cameras = []
+    for cam in payload.get("cameras") or []:
+        if not isinstance(cam, dict):
+            continue
+        item = dict(cam)
+        if unauthenticated:
+            item["error"] = None
+            item["model_error"] = None
+            item["scene_guard_reason"] = _sanitize_health_text(
+                item.get("scene_guard_reason"), coarse=True,
+            )
+            item["detection_reason"] = _sanitize_health_text(
+                item.get("detection_reason"), coarse=True,
+            )
+        else:
+            item["error"] = _sanitize_health_text(item.get("error"), coarse=False)
+            item["model_error"] = _sanitize_health_text(item.get("model_error"), coarse=False)
+            item["scene_guard_reason"] = _sanitize_health_text(
+                item.get("scene_guard_reason"), coarse=False,
+            )
+            item["detection_reason"] = _sanitize_health_text(
+                item.get("detection_reason"), coarse=False,
+            )
+        cameras.append(item)
+    return {
+        **payload,
+        "reasons": sanitized_reasons,
+        "cameras": cameras,
+    }
 
 
 class LivenessResponse(BaseModel):
@@ -91,6 +162,12 @@ def health(request: Request):
         return api_success({"status": "unknown"})
 
     h = health_monitor.get_health()
+    if _is_unauthenticated_public_request(request):
+        return api_success({
+            "status": h.status.value,
+            "uptime_seconds": round(h.uptime_seconds, 1),
+        })
+
     return api_success({
         "status": h.status.value,
         "uptime_seconds": round(h.uptime_seconds, 1),
@@ -103,7 +180,7 @@ def health(request: Request):
                 "avg_latency_ms": round(c.avg_latency_ms, 1),
                 "capture_state": c.capture_state,
                 "detection_state": c.detection_state,
-                "detection_reason": c.detection_reason,
+                "detection_reason": _sanitize_health_text(c.detection_reason),
                 "pipeline_mode": c.pipeline_mode,
             }
             for c in h.cameras
@@ -139,7 +216,11 @@ def detection_readiness(request: Request):
         "reasons": ["health_monitor_unavailable"],
         "cameras": [],
     }
-    validated = DetectionReadinessResponse.model_validate(payload).model_dump(mode="json")
+    sanitized = _sanitize_readiness_payload(
+        payload,
+        unauthenticated=_is_unauthenticated_public_request(request),
+    )
+    validated = DetectionReadinessResponse.model_validate(sanitized).model_dump(mode="json")
     if not validated["ready"]:
         return api_error(
             50300, "检测尚未就绪", 503, data=validated,

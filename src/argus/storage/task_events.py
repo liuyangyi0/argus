@@ -16,6 +16,7 @@ import os
 from pathlib import Path
 import queue
 import threading
+import time
 from uuid import uuid4
 
 import cv2
@@ -93,6 +94,8 @@ class TaskEventService:
         self._continuity_lock = threading.Lock()
         self._continuity: dict[str, object] = {}
         self._processed_continuity: dict[str, object] = {}
+        self._outbox_backoff_s: float = 0.0
+        self._outbox_next_attempt_at: float = 0.0
 
     def start(self) -> bool:
         with self._lock:
@@ -271,11 +274,24 @@ class TaskEventService:
                 self._queue.task_done()
             self._deliver_outbox()
 
+    def _record_outbox_failure_backoff(self) -> None:
+        self._outbox_backoff_s = (
+            0.5 if self._outbox_backoff_s <= 0.0 else min(self._outbox_backoff_s * 2.0, 30.0)
+        )
+        self._outbox_next_attempt_at = time.monotonic() + self._outbox_backoff_s
+
+    def _reset_outbox_backoff(self) -> None:
+        self._outbox_backoff_s = 0.0
+        self._outbox_next_attempt_at = 0.0
+
     def _deliver_outbox(self):
+        if time.monotonic() < self._outbox_next_attempt_at:
+            return
         try:
             self.drain_outbox()
         except Exception:
             self._last_error = "EVENT_OUTBOX_UNAVAILABLE"
+            self._record_outbox_failure_backoff()
 
     def drain_outbox(self, limit: int = 50) -> int:
         """At-least-once task-event broadcast, independent of legacy activity.
@@ -293,6 +309,7 @@ class TaskEventService:
                 OutboxEvent.topic == "task_events", OutboxEvent.status == "pending"
             ).order_by(OutboxEvent.id).limit(limit))]
         delivered = 0
+        head_failed = False
         for row in rows:
             try:
                 payload = row["payload"]
@@ -312,7 +329,11 @@ class TaskEventService:
             except Exception:
                 self._db.mark_outbox_failed(row["event_id"], "TASK_EVENT_BROADCAST_FAILED")
                 self._last_error = "TASK_EVENT_BROADCAST_FAILED"
+                head_failed = True
+                self._record_outbox_failure_backoff()
                 break
+        if not head_failed:
+            self._reset_outbox_backoff()
         return delivered
 
     def _runtime_current(self, binding, source) -> bool:

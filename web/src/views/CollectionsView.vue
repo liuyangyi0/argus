@@ -78,6 +78,13 @@ async function handleDelete(c: BaselineCollection) {
   }
 }
 
+function encodeUtf8Base64(text: string): string {
+  const bytes = new TextEncoder().encode(text)
+  let binary = ''
+  for (const byte of bytes) binary += String.fromCharCode(byte)
+  return btoa(binary)
+}
+
 function trainWithThis(c: BaselineCollection) {
   // 痛点 5: deep-link to TrainingCreate with this version pre-selected.
   const payload = {
@@ -89,7 +96,7 @@ function trainWithThis(c: BaselineCollection) {
     }],
     total_frames: c.image_count,
   }
-  const encoded = btoa(JSON.stringify(payload))
+  const encoded = encodeUtf8Base64(JSON.stringify(payload))
   router.push({ path: '/models/training', query: { preselect: encoded } })
 }
 
@@ -131,7 +138,7 @@ const rows = computed(() => collections.value)
         :data-source="rows"
         :loading="loading"
         :pagination="{ pageSize: 20 }"
-        row-key="version"
+        :row-key="(r: BaselineCollection) => `${r.camera_id}:${r.zone_id}:${r.version}`"
         size="small"
       >
         <template #bodyCell="{ column, record }">

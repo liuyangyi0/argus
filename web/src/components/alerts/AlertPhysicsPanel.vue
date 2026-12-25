@@ -1,22 +1,35 @@
 <script setup lang="ts">
-import { ref, onMounted, computed } from 'vue'
+import { ref, watch, computed, onUnmounted } from 'vue'
 import { getAlertTrajectory, type TrajectoryResponse } from '../../api/physics'
+import { useOptionalAuthStore } from '../../stores/useAuthStore'
 import type { TrajectoryFit } from '../../types/api'
 
 const props = defineProps<{ alertId: string }>()
+const auth = useOptionalAuthStore()
+const canViewReplay = computed(() => Boolean(auth?.hasRole(['admin', 'engineer', 'operator'])))
 
 const data = ref<TrajectoryResponse | null>(null)
 const loading = ref(false)
+let requestSeq = 0
 
 async function loadData() {
+  const seq = ++requestSeq
+  if (!canViewReplay.value || !props.alertId) {
+    data.value = null
+    loading.value = false
+    return
+  }
   loading.value = true
   try {
-    data.value = await getAlertTrajectory(props.alertId)
+    const res = await getAlertTrajectory(props.alertId)
+    if (seq !== requestSeq) return
+    data.value = res
   } catch {
+    if (seq !== requestSeq) return
     // Physics data may not be available for this alert
     data.value = null
   } finally {
-    loading.value = false
+    if (seq === requestSeq) loading.value = false
   }
 }
 
@@ -50,12 +63,13 @@ function trackColor(id: number, alpha = 1): string {
   return `hsla(${trackHue(id).toFixed(1)}, 70%, 55%, ${alpha})`
 }
 
-onMounted(loadData)
+watch([() => props.alertId, canViewReplay], () => { void loadData() }, { immediate: true })
+onUnmounted(() => { requestSeq++ })
 </script>
 
 <template>
   <a-card
-    v-if="data && (primary || classification || secondaries.length > 0)"
+    v-if="canViewReplay && data && (primary || classification || secondaries.length > 0)"
     title="物理分析"
     :bordered="false"
     size="small"

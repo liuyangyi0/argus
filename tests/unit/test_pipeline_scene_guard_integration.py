@@ -184,6 +184,48 @@ def test_explicit_no_model_does_not_run_secondary_filesystem_discovery() -> None
     assert detector.call_args.kwargs["model_path"] is None
 
 
+def test_shadow_binding_follows_scene_replacement_rejection_and_restore(tmp_path, monkeypatch):
+    import hashlib
+
+    from argus.config.schema import DetectionShadowConfig, ReflectionReferenceConfig
+
+    monkeypatch.chdir(tmp_path)
+    primary = _feature_scene()
+    alternate = primary.copy()
+    alternate[40:82, 60:104] = 200
+    encoded = cv2.imencode(".png", alternate)[1].tobytes()
+    digest = hashlib.sha256(encoded).hexdigest()
+    folder = tmp_path / "data" / "reflection_references"
+    folder.mkdir(parents=True)
+    (folder / f"{digest}.png").write_bytes(encoded)
+    camera = _camera_config(scene_guard=SceneGuardConfig(enabled=True))
+    camera.detection_shadow = DetectionShadowConfig(
+        reflection=True, reflection_reference=ReflectionReferenceConfig(
+            scene_sha256=_frame_content_sha256(primary), image_sha256=digest,
+        ),
+    )
+    pipeline = _build_pipeline(camera)
+
+    def review():
+        diag = FrameDiagnostics(frame_number=1, timestamp=0, camera_id=camera.camera_id)
+        pipeline._detection_shadow.static(diag, alternate, [
+            SimpleNamespace(track_id=1, observed_this_frame=True, bbox=(60, 40, 44, 42)),
+        ])
+        return diag.stages[-1].metadata
+
+    pipeline.set_scene_reference(primary, source="test:primary")
+    assert review()["state"] == "reviewed"
+    old = pipeline._snapshot_model_release_scene_state()
+    pipeline.set_scene_reference(_feature_scene(14), source="test:replacement")
+    assert review()["state"] == "scene_reference_mismatch"
+    pipeline._restore_model_release_scene_state(old)
+    assert review()["state"] == "reviewed"
+    pipeline._reject_scene_guard_reference(
+        source="test:rejected", profile_id=None, metadata={}, error="reference unavailable",
+    )
+    assert review()["state"] == "missing_scene_reference"
+
+
 def test_missing_reference_blocks_before_any_detector_and_keeps_preview() -> None:
     camera = _camera_config(scene_guard=SceneGuardConfig(
         enabled=True,
@@ -256,32 +298,33 @@ def test_explicitly_disabled_scene_guard_without_runtime_instance_passes() -> No
 
 
 def test_scene_isolation_and_recovery_are_published_once_per_transition() -> None:
+    from argus.core.event_bus import EventBus, SceneGuardChanged
+
     pipeline = _build_pipeline(_camera_config(scene_guard=SceneGuardConfig(
         enabled=True,
         fallback_to_baseline=False,
         consecutive_matches=1,
     )))
-    pipeline._event_bus = MagicMock()
+    bus = EventBus()
+    received: list[SceneGuardChanged] = []
+    bus.subscribe(SceneGuardChanged, received.append)
+    pipeline._event_bus = bus
     pipeline._degradation_publisher = MagicMock()
     reference = _feature_scene()
 
     with patch("argus.core.pipeline.get_error_channel"):
         pipeline.process_frame(_frame_data(reference, 1))
         pipeline.process_frame(_frame_data(reference, 2))
-        assert pipeline._event_bus.publish.call_count == 1
-        assert (
-            pipeline._event_bus.publish.call_args.args[0]
-            == "pipeline.scene_guard_blocked"
-        )
+        assert len(received) == 1
+        assert received[0].usable is False
+        assert received[0].camera_id == "scene-cam"
 
         pipeline.set_scene_reference(reference, source="test:approved")
         pipeline.process_frame(_frame_data(reference, 3))
 
-        assert pipeline._event_bus.publish.call_count == 2
-        assert (
-            pipeline._event_bus.publish.call_args.args[0]
-            == "pipeline.scene_guard_recovered"
-        )
+        assert len(received) == 2
+        assert received[1].usable is True
+        assert received[1].camera_id == "scene-cam"
         assert pipeline._degradation_publisher.call_count == 2
 
 
@@ -667,9 +710,52 @@ def test_fresh_alignable_check_warps_downstream_prefilter_and_model_input() -> N
     )
     assert scene_stage.metadata["checked"] is True
     assert scene_stage.metadata["geometry_normalization_applied"] is True
+    assert "homography" not in scene_stage.metadata
     assert scene_stage.metadata["warp_border_policy"] == (
         "approved_reference_fill_outside_source_footprint"
     )
+
+
+def test_replay_records_only_the_applied_fresh_or_cached_scene_warp() -> None:
+    pipeline = _build_pipeline(_camera_config(scene_guard=SceneGuardConfig(
+        enabled=True,
+        fallback_to_baseline=False,
+        allow_alignable=True,
+        consecutive_matches=1,
+        stable_max_shift_px=5.0,
+        alignable_max_shift_px=32.0,
+        check_interval_frames=600,
+        check_interval_seconds=60.0,
+    )))
+    pipeline._record_scene_homography = True
+    reference = _feature_scene()
+    shifted = cv2.warpAffine(
+        reference, np.float32([[1, 0, 18], [0, 1, 7]]),
+        (reference.shape[1], reference.shape[0]), borderMode=cv2.BORDER_REPLICATE,
+    )
+    pipeline.set_scene_reference(reference, source="test:approved")
+
+    def process(frame, number):
+        pipeline.process_frame(_frame_data(frame, number))
+        diagnostic = pipeline.get_diagnostics_buffer().get_recent(1)[0]
+        assert diagnostic.frame_number == number
+        return next(s.metadata for s in diagnostic.stages if s.stage_name == "scene_guard")
+
+    fresh = process(shifted, 1)
+    expected = pipeline._scene_guard_last_result.homography.tolist()
+    assert fresh["checked"] is True
+    assert fresh["homography"] == expected
+    assert all(type(v) is float for row in fresh["homography"] for v in row)
+    with patch.object(pipeline, "_scene_quick_evidence", side_effect=[(1.0, 0.0), (0.0, None)]):
+        cached = process(shifted, 2)
+        assert cached["checked"] is False
+        assert cached["homography"] == expected
+        # The sentinel tried the cached warp but the fresh check kept the raw frame.
+        stable = process(reference, 3)
+        assert stable["checked"] is True
+        assert stable["state"] == "stable"
+        assert stable["geometry_normalization_applied"] is False
+        assert "homography" not in stable
 
 
 def test_policy_recovery_counts_only_fresh_geometry_checks() -> None:

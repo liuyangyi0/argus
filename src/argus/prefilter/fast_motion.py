@@ -14,6 +14,8 @@ from dataclasses import dataclass, field
 import cv2
 import numpy as np
 
+from argus.prefilter.motion_scale import reference_factors
+
 
 @dataclass
 class FastMotionCandidate:
@@ -29,9 +31,10 @@ class FastMotionCandidate:
     track_id: int | None = None
     speed_px_per_sec: float | None = None
     trajectory: list[tuple[float, float, float]] = field(default_factory=list)
+    recovery_origin: str | None = None
 
     def to_detected_object(self) -> dict:
-        return {
+        payload = {
             "class_name": "fast_projectile",
             "confidence": round(self.confidence, 3),
             "track_id": self.track_id,
@@ -51,6 +54,14 @@ class FastMotionCandidate:
                 for t, x, y in self.trajectory
             ],
         }
+        if self.recovery_origin:
+            payload["recovery_origin"] = self.recovery_origin
+            # Corroboration compares capture times across paths. Retain the
+            # exact three observations rather than display-rounded timestamps.
+            payload["trajectory_points"] = [
+                dict(t=t, x=x, y=y) for t, x, y in self.trajectory
+            ]
+        return payload
 
 
 @dataclass
@@ -63,6 +74,11 @@ class FastMotionResult:
     max_confidence: float = 0.0
     motion_fraction: float = 0.0
     suppression_reason: str | None = None
+    # Shadow/replay diagnostics only. None breaks continuity, [] is a valid miss.
+    review_candidates: list[dict] | None = None
+    # An oversized streak breaks tracks but still leaves a usable image
+    # for an adjacent-frame brightness comparison in the shadow branch.
+    scene_streak: bool = False
 
 
 class FastMotionDetector:
@@ -104,6 +120,21 @@ class FastMotionDetector:
         self._prev_timestamp: float | None = None
         self._next_track_id = 1
         self._track_histories: dict[int, list[tuple[float, float, float]]] = {}
+        self._review_floor: float | None = None
+        self._normalize_scale = False
+        self._source_shape: tuple[int, int] | None = None
+
+    def enable_scale_normalization(self) -> None:
+        """Opt into reference-scale motion scoring, keeping measurements in source pixels."""
+        if not self._normalize_scale:
+            self.reset()
+            self._normalize_scale = True
+
+    def enable_candidate_review(self, min_confidence: float) -> None:
+        """Include weaker proposals in diagnostics without changing detections."""
+        if not 0 <= min_confidence <= self._min_confidence:
+            raise ValueError("Review confidence must be between zero and the detector threshold")
+        self._review_floor = min_confidence
 
     def process(self, frame: np.ndarray, *, timestamp: float | None = None) -> FastMotionResult:
         """Run detection on one BGR frame."""
@@ -112,15 +143,27 @@ class FastMotionDetector:
 
         ts = timestamp if timestamp is not None else time.time()
         frame_h, frame_w = frame.shape[:2]
+        if self._normalize_scale and self._source_shape != (frame_h, frame_w):
+            # Different source resolutions can share a processing grid but not tracks.
+            self.reset()
+            self._source_shape = (frame_h, frame_w)
         scale = min(1.0, self._process_width / max(frame_w, 1))
-        proc_w = int(round(frame_w * scale))
-        proc_h = int(round(frame_h * scale))
+        proc_w = max(1, int(round(frame_w * scale)))
+        proc_h = max(1, int(round(frame_h * scale)))
 
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) if frame.ndim == 3 else frame
         if scale < 1.0:
             small = cv2.resize(gray, (proc_w, proc_h), interpolation=cv2.INTER_AREA)
         else:
             small = gray.copy()
+
+        if (
+            (self._prev_gray is not None and self._prev_gray.shape != small.shape)
+            or (self._background is not None and self._background.shape != small.shape)
+        ):
+            self.reset()
+            if self._normalize_scale:
+                self._source_shape = (frame_h, frame_w)
 
         if self._prev_gray is None or self._background is None:
             self._prev_gray = small
@@ -168,7 +211,7 @@ class FastMotionDetector:
                 suppression_reason="global_motion",
             )
 
-        candidates, accepted_mask = self._extract_candidates(
+        candidates, accepted_mask, review = self._extract_candidates(
             # Frame differencing contains both the object's new position and a
             # disappearance ghost at its old position.  Candidate geometry
             # must therefore come from current-vs-background evidence only.
@@ -189,7 +232,11 @@ class FastMotionDetector:
         self._prev_timestamp = ts
 
         if not candidates:
-            return FastMotionResult(motion_fraction=motion_fraction)
+            return FastMotionResult(
+                motion_fraction=motion_fraction,
+                review_candidates=review,
+                scene_streak=self._review_floor is not None and review is None,
+            )
 
         anomaly_map = cv2.resize(
             accepted_mask.astype(np.float32) / 255.0,
@@ -203,9 +250,11 @@ class FastMotionDetector:
             anomaly_map=anomaly_map,
             max_confidence=max_conf,
             motion_fraction=motion_fraction,
+            review_candidates=review,
         )
 
     def reset(self) -> None:
+        self._source_shape = None
         self._prev_gray = None
         self._background = None
         self._prev_candidates.clear()
@@ -221,32 +270,44 @@ class FastMotionDetector:
         frame_shape: tuple[int, int],
         scale: float,
         timestamp: float,
-    ) -> tuple[list[FastMotionCandidate], np.ndarray]:
+    ) -> tuple[list[FastMotionCandidate], np.ndarray, list[dict] | None]:
         frame_h, frame_w = frame_shape
         inv_scale = 1.0 / max(scale, 1e-6)
+        # The connected-component area limits and morphological kernel already
+        # use processing-grid pixels. Only source-domain decisions need scaling.
+        factors = reference_factors(frame_shape if self._normalize_scale else None)
+        ref_x, ref_y = inv_scale * factors[0], inv_scale * factors[1]
+        max_scene_streak = self._max_streak_frame_fraction * max(
+            frame_w * factors[0], frame_h * factors[1]
+        )
         num_labels, labels, stats, centroids = cv2.connectedComponentsWithStats(
             mask, connectivity=8,
         )
         _raw_count, raw_labels = cv2.connectedComponents(raw_mask, connectivity=8)
-        accepted: list[FastMotionCandidate] = []
-        accepted_mask = np.zeros_like(mask)
+        accepted_with_labels: list[tuple[FastMotionCandidate, int]] = []
+        weaker: list[FastMotionCandidate] = []
 
         for label in range(1, num_labels):
             x, y, w, h, area = stats[label]
-            if area < self._min_area_px or area > self._max_area_px:
+            if area < self._min_area_px:
                 continue
 
-            streak = float(max(w, h) * inv_scale)
-            full_area = int(round(area * inv_scale * inv_scale))
-            max_scene_streak = self._max_streak_frame_fraction * max(frame_w, frame_h)
-            if self._max_streak_frame_fraction > 0 and streak > max_scene_streak:
+            score_streak = float(max(w * ref_x, h * ref_y))
+            if self._max_streak_frame_fraction > 0 and score_streak > max_scene_streak:
                 # This frame deliberately breaks all fast-motion tracks.  The
                 # next frame can only match against ``_prev_candidates`` and
                 # process() replaces that list with this empty result, so no
                 # trajectory history remains reconnectable.
                 self._prune_inactive_track_histories([])
-                return [], np.zeros_like(mask)
-            if streak < self._min_streak_length_px and full_area < self._min_area_px * 4:
+                return [], np.zeros_like(mask), None
+
+            if area > self._max_area_px:
+                continue
+
+            streak = float(max(w, h) * inv_scale)
+            full_area = int(round(area * inv_scale * inv_scale))
+            score_area = int(round(area * ref_x * ref_y))
+            if score_streak < self._min_streak_length_px and score_area < self._min_area_px * 4:
                 continue
 
             label_mask = labels == label
@@ -255,13 +316,15 @@ class FastMotionDetector:
             mean_motion = float(motion[motion_support].mean()) / 255.0
             raw_components = np.unique(raw_labels[raw_support])
             fragment_count = int(np.count_nonzero(raw_components))
-            streak_score = min(1.0, streak / max(self._min_streak_length_px, 1))
-            area_score = min(1.0, full_area / max(self._min_area_px * 16, 1))
+            streak_score = min(1.0, score_streak / max(self._min_streak_length_px, 1))
+            area_score = min(1.0, score_area / max(self._min_area_px * 16, 1))
             confidence = min(
                 1.0,
                 0.20 + mean_motion * 0.55 + streak_score * 0.20 + area_score * 0.05,
             )
-            if confidence < self._min_confidence:
+            if confidence < self._min_confidence and (
+                self._review_floor is None or confidence < self._review_floor
+            ):
                 continue
 
             cx_small, cy_small = centroids[label]
@@ -280,53 +343,64 @@ class FastMotionDetector:
                 mean_motion=mean_motion,
                 fragment_count=max(1, fragment_count),
             )
-            accepted.append(candidate)
-            accepted_mask[label_mask] = 255
+            if confidence < self._min_confidence:
+                weaker.append(candidate)
+                continue
+            accepted_with_labels.append((candidate, label))
 
-        accepted.sort(key=lambda item: item.confidence, reverse=True)
-        if len(accepted) > self._max_candidates:
-            keep = accepted[: self._max_candidates]
-            keep_ids = {id(item) for item in keep}
-            accepted_mask[:] = 0
-            for label in range(1, num_labels):
-                for item in keep:
-                    x1, y1, x2, y2 = item.bbox
-                    sx1 = int(x1 * scale)
-                    sy1 = int(y1 * scale)
-                    sx2 = max(sx1 + 1, int(x2 * scale))
-                    sy2 = max(sy1 + 1, int(y2 * scale))
-                    accepted_mask[sy1:sy2, sx1:sx2] = mask[sy1:sy2, sx1:sx2]
-                    keep_ids.discard(id(item))
-            accepted = keep
-        self._assign_tracks(accepted, timestamp)
-        return accepted, accepted_mask
+        accepted_with_labels.sort(key=lambda item: item[0].confidence, reverse=True)
+        if len(accepted_with_labels) > self._max_candidates:
+            accepted_with_labels = accepted_with_labels[: self._max_candidates]
+        accepted_mask = np.zeros_like(mask)
+        for _candidate, cand_label in accepted_with_labels:
+            accepted_mask[labels == cand_label] = 255
+        accepted = [candidate for candidate, _label in accepted_with_labels]
+        self._assign_tracks(accepted, timestamp, factors=factors)
+        review = [] if self._review_floor is not None else None
+        if review is not None:
+            # Keep the original top-K and masks untouched. Only spend unused
+            # slots on weaker proposals, and never assign them live track IDs.
+            weaker.sort(key=lambda item: item.confidence, reverse=True)
+            for selected, group in (
+                (True, accepted),
+                (False, weaker[: self._max_candidates - len(accepted)]),
+            ):
+                review.extend({
+                    "bbox": list(c.bbox),
+                    "centroid": list(c.centroid),
+                    "confidence": round(c.confidence, 6),
+                    "selected": selected,
+                } for c in group)
+        return accepted, accepted_mask, review
 
     def _assign_tracks(
         self,
         candidates: list[FastMotionCandidate],
         timestamp: float,
+        *,
+        factors: tuple[float, float] = (1.0, 1.0),
     ) -> None:
         """Assign previous tracks to this frame's candidates one-to-one."""
         max_match_distance = 120.0
         match_options: list[tuple[float, int, int]] = []
+        dt: float | None = None
         if self._prev_timestamp is not None:
+            raw_dt = timestamp - self._prev_timestamp
+            if math.isfinite(raw_dt) and raw_dt > 0.0:
+                dt = raw_dt
+        if dt is not None:
             for candidate_index, candidate in enumerate(candidates):
                 for previous_index, previous in enumerate(self._prev_candidates):
                     if previous.track_id is None:
                         continue
                     dx = candidate.centroid[0] - previous.centroid[0]
                     dy = candidate.centroid[1] - previous.centroid[1]
-                    distance = math.hypot(dx, dy)
+                    distance = math.hypot(dx * factors[0], dy * factors[1])
                     if distance < max_match_distance:
                         match_options.append((distance, candidate_index, previous_index))
 
         matched_candidates: set[int] = set()
         consumed_previous_tracks: set[int] = set()
-        dt = (
-            max(timestamp - self._prev_timestamp, 1e-6)
-            if self._prev_timestamp is not None
-            else None
-        )
         for distance, candidate_index, previous_index in sorted(match_options):
             previous = self._prev_candidates[previous_index]
             track_id = previous.track_id
@@ -340,7 +414,7 @@ class FastMotionDetector:
             candidate = candidates[candidate_index]
             candidate.track_id = track_id
             if dt is not None:
-                candidate.speed_px_per_sec = distance / dt
+                candidate.speed_px_per_sec = math.dist(candidate.centroid, previous.centroid) / dt
             self._append_history(candidate, timestamp)
             matched_candidates.add(candidate_index)
             consumed_previous_tracks.add(track_id)

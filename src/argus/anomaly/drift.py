@@ -7,6 +7,7 @@ diverge significantly.
 
 from __future__ import annotations
 
+import math
 import time
 from collections import deque
 from dataclasses import dataclass
@@ -50,7 +51,7 @@ class DriftDetector:
         p_value_threshold: float = 0.01,
         on_drift_callback: callable | None = None,
     ):
-        self._reference = np.sort(reference_scores) if reference_scores is not None else None
+        self._reference: np.ndarray | None = None
         self._window: deque[float] = deque(maxlen=window_size)
         self._check_interval = check_interval
         self._ks_threshold = ks_threshold
@@ -58,17 +59,31 @@ class DriftDetector:
         self._on_drift = on_drift_callback
         self._count_since_check = 0
         self._status = DriftStatus()
-        if self._reference is not None:
-            self._status.reference_mean = float(self._reference.mean())
+        if reference_scores is not None:
+            self.set_reference(reference_scores)
 
     def set_reference(self, scores: np.ndarray) -> None:
         """Set reference distribution (from calibration)."""
-        self._reference = np.sort(scores)
-        self._status.reference_mean = float(scores.mean())
+        arr = np.asarray(scores, dtype=np.float64).ravel()
+        if arr.size == 0:
+            raise ValueError("reference_scores must not be empty")
+        if not np.all(np.isfinite(arr)):
+            raise ValueError("reference_scores must contain only finite values")
+        self._reference = np.sort(arr)
+        self._status.reference_mean = float(self._reference.mean())
 
     def update(self, score: float) -> None:
         """Feed a new anomaly score. Periodically runs KS test."""
-        self._window.append(score)
+        try:
+            value = float(score)
+        except (TypeError, ValueError):
+            logger.warning("drift.invalid_score_ignored", score=score)
+            return
+        if not math.isfinite(value):
+            logger.warning("drift.non_finite_score_ignored", score=score)
+            return
+
+        self._window.append(value)
         self._count_since_check += 1
 
         if self._count_since_check >= self._check_interval and len(self._window) >= 100:
@@ -77,7 +92,7 @@ class DriftDetector:
 
     def _run_check(self) -> None:
         """Run KS test between reference and current window."""
-        if self._reference is None or len(self._window) < 100:
+        if self._reference is None or self._reference.size == 0 or len(self._window) < 100:
             return
 
         current = np.array(self._window)

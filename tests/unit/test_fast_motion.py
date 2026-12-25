@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import numpy as np
+import pytest
 
 from argus.prefilter.fast_motion import FastMotionCandidate, FastMotionDetector
+from argus.validation.motion_review import review_frame
 
 
 def _blank_frame() -> np.ndarray:
@@ -219,6 +221,7 @@ def test_long_structural_edge_is_left_to_anomaly_path():
         min_confidence=0.55,
         max_streak_frame_fraction=0.25,
     )
+    detector.enable_candidate_review(0.50)
     detector.process(_blank_frame(), timestamp=1.0)
 
     frame = _blank_frame()
@@ -227,6 +230,7 @@ def test_long_structural_edge_is_left_to_anomaly_path():
 
     assert result.has_detection is False
     assert result.candidates == []
+    assert result.review_candidates is None  # breaks even tentative cross-frame links
 
 
 def test_dark_small_object_against_bright_background_triggers():
@@ -400,3 +404,55 @@ def test_single_frame_speed_uses_streak_and_fps_hint():
     assert result.has_detection is True
     assert result.candidates[0].speed_px_per_sec is not None
     assert result.candidates[0].speed_px_per_sec > 0
+
+
+@pytest.mark.parametrize(
+    "gray, step, live, displaced",
+    [(180, 0, True, False), (180, 24, True, True),
+     (130, 0, False, False), (130, 24, False, True)],
+)
+def test_replay_observes_displacement_without_changing_live_candidates(gray, step, live, displaced):
+    live_head = FastMotionDetector(fps_hint=60)
+    replay_head = FastMotionDetector(fps_hint=60)
+    replay_head.enable_candidate_review(0.5)
+    previous = None
+    for i in range(5):
+        frame = _gray_frame(96)
+        if i:
+            x = 600 + (i - 1) * step
+            frame[400:440, x:x + 40] = gray
+        actual = live_head.process(frame, timestamp=i / 60)
+        replay = replay_head.process(frame, timestamp=i / 60)
+        assert actual.review_candidates is None
+        assert actual.has_detection == replay.has_detection == (live and i > 0)
+        assert actual.candidates == replay.candidates
+        assert actual.max_confidence == replay.max_confidence
+        np.testing.assert_array_equal(actual.anomaly_map, replay.anomaly_map)
+        row = {"frame_index": i, "timestamp_sec": i / 60, "score_eligible": True}
+        stage = {"metadata": {"review_candidates": replay.review_candidates}}
+        outcome = review_frame(stage, row, previous, 60)
+        if i:
+            assert len(outcome["proposals"]) == 1
+            observed = outcome["proposals"][0]
+            assert observed["selected"] is live
+            assert (observed.get("motion") == "displaced") == (displaced and i >= 2)
+        row["fast_motion_review"] = outcome
+        previous = row
+
+
+def test_weak_replay_proposals_cannot_displace_live_tracks_or_change_masks():
+    live_head = FastMotionDetector(max_candidates_per_frame=1)
+    replay_head = FastMotionDetector(max_candidates_per_frame=1)
+    replay_head.enable_candidate_review(0.5)
+    for head in (live_head, replay_head):
+        head.process(_gray_frame(96), timestamp=0)
+    frame = _gray_frame(96)
+    frame[100:140, 100:140] = 130
+    frame[400:440, 400:440] = 180
+    actual = live_head.process(frame, timestamp=1 / 60)
+    replay = replay_head.process(frame, timestamp=1 / 60)
+    assert replay.candidates == actual.candidates
+    np.testing.assert_array_equal(replay.anomaly_map, actual.anomaly_map)
+    assert len(replay.review_candidates) == 1
+    assert replay.review_candidates[0]["selected"] is True
+    assert replay.review_candidates[0]["bbox"] == list(actual.candidates[0].bbox)

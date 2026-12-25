@@ -12,11 +12,15 @@ import {
   updateClassifierVocabulary,
   type ClassifierConfigPayload,
 } from '../../api'
+import { useAuthStore } from '../../stores/useAuthStore'
 import { extractErrorMessage } from '../../utils/error'
 import { notifyModuleToggleResult, type ModuleToggleFeedback } from '../../utils/moduleToggleFeedback'
 import AuxiliaryRuntimeStatus from './AuxiliaryRuntimeStatus.vue'
 
 defineOptions({ name: 'ClassifierPanel' })
+
+const auth = useAuthStore()
+const canManage = computed(() => auth.hasRole(['admin', 'engineer']))
 
 type Bucket = 'high' | 'low' | 'suppress' | 'neutral'
 
@@ -51,7 +55,7 @@ async function load() {
 }
 
 async function handleToggle(checked: string | number | boolean) {
-  if (!cfg.value || toggling.value || loading.value) return
+  if (!canManage.value || !cfg.value || toggling.value || loading.value) return
   const next = Boolean(checked)
   toggling.value = true
   try {
@@ -115,7 +119,7 @@ const BUCKET_OPTIONS: { label: string; value: Bucket }[] = [
 ]
 
 function enterEdit() {
-  if (!cfg.value) return
+  if (!canManage.value || !cfg.value) return
   // Preserve the visual order: high / low / suppress / neutral, then by
   // insertion order within each bucket.
   const ordered: DraftEntry[] = []
@@ -156,6 +160,7 @@ function setBucket(label: string, bucket: Bucket) {
 }
 
 async function saveDraft() {
+  if (!canManage.value) return
   if (draft.value.length === 0) {
     message.warning('词表不能为空')
     return
@@ -218,7 +223,7 @@ onMounted(load)
           <Switch
             :checked="cfg.enabled"
             :loading="toggling"
-            :disabled="loading || saving"
+            :disabled="!canManage || loading || saving"
             @update:checked="handleToggle"
           />
         </div>
@@ -252,13 +257,13 @@ onMounted(load)
           <Typography.Text strong>
             识别词表 ({{ editing ? draft.length : cfg.vocabulary.length }} 词)
           </Typography.Text>
-          <Space v-if="!editing">
+          <Space v-if="canManage && !editing">
             <Button size="small" @click="enterEdit">
               <template #icon><EditOutlined /></template>
               编辑
             </Button>
           </Space>
-          <Space v-else>
+          <Space v-else-if="canManage && editing">
             <Button size="small" @click="cancelEdit" :disabled="saving">
               <template #icon><CloseOutlined /></template>
               取消

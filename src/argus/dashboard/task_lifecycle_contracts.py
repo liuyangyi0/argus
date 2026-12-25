@@ -2,7 +2,7 @@
 
 from typing import Literal
 
-from pydantic import Field, StrictBool, StrictStr
+from pydantic import ConfigDict, Field, StrictBool, StrictStr
 
 from argus.dashboard.api_contracts import ApiContractModel
 from argus.dashboard.task_release_contracts import (
@@ -70,7 +70,9 @@ class TaskTrainingResourceCapabilities(ApiContractModel):
 
 
 class TaskTrainingCapabilitiesResponse(ApiContractModel):
-    schema: Literal["argus.task-training-capabilities.v1"]
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    schema_version: Literal["argus.task-training-capabilities.v1"] = Field(alias="schema")
     recipe_id: Literal["yolov8_detection.v1"]
     configured_enabled: StrictBool
     maintenance_approved: StrictBool

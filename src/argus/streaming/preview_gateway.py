@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import sys
 import uuid
 import time
 from collections.abc import Callable
@@ -116,6 +117,62 @@ def _frame_identity_headers(identity: FrameIdentity | None) -> dict[str, str]:
     return headers
 
 
+def _usb_probe_backend() -> int | None:
+    """Select the platform-appropriate OpenCV backend for USB device probing."""
+    if sys.platform.startswith("win"):
+        return getattr(cv2, "CAP_DSHOW", None)
+    return getattr(cv2, "CAP_V4L2", None)
+
+
+def _open_probe_capture(
+    source: str | int,
+    protocol: str | None,
+    timeout_ms: int,
+):
+    """Open a VideoCapture for probing with platform backend and timeout params."""
+    usb_backend = _usb_probe_backend()
+    timeout_params: list[int] = []
+    if hasattr(cv2, "CAP_PROP_OPEN_TIMEOUT_MSEC"):
+        timeout_params.extend([cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, timeout_ms])
+    if hasattr(cv2, "CAP_PROP_READ_TIMEOUT_MSEC"):
+        timeout_params.extend([cv2.CAP_PROP_READ_TIMEOUT_MSEC, timeout_ms])
+
+    def _open_usb(usb_src: str | int):
+        if usb_backend is not None:
+            return cv2.VideoCapture(usb_src, usb_backend)
+        return cv2.VideoCapture(usb_src)
+
+    if protocol == "usb":
+        if isinstance(source, int):
+            usb_source: str | int = source
+        else:
+            text = str(source).strip()
+            usb_source = int(text) if text.isdigit() else text
+        return _open_usb(usb_source)
+
+    if protocol == "rtsp":
+        ffmpeg_backend = getattr(cv2, "CAP_FFMPEG", None)
+        if ffmpeg_backend is not None and timeout_params:
+            try:
+                return cv2.VideoCapture(str(source), ffmpeg_backend, timeout_params)
+            except TypeError:
+                pass
+        return cv2.VideoCapture(str(source))
+
+    if protocol in {"file", "gige", "event"}:
+        return cv2.VideoCapture(str(source))
+
+    if isinstance(source, int):
+        return _open_usb(source)
+
+    source_text = str(source).strip()
+    if source_text.isdigit():
+        return _open_usb(int(source_text))
+    if source_text.startswith("/dev/video"):
+        return _open_usb(source_text)
+    return cv2.VideoCapture(str(source))
+
+
 def probe_source_blocking(
     source: str | int,
     timeout: float = 5.0,
@@ -126,25 +183,12 @@ def probe_source_blocking(
 
     result: dict[str, Any] = {"ok": False}
     start = time.monotonic()
+    timeout_ms = max(500, int(timeout * 1000))
 
     def _worker() -> None:
         cap = None
         try:
-            if protocol == "usb":
-                try:
-                    usb_source = int(source)
-                except (TypeError, ValueError):
-                    usb_source = source
-                cap = cv2.VideoCapture(usb_source, cv2.CAP_DSHOW)
-            elif protocol in {"rtsp", "file", "gige", "event"}:
-                cap = cv2.VideoCapture(str(source))
-            elif isinstance(source, int):
-                cap = cv2.VideoCapture(source, cv2.CAP_DSHOW)
-            else:
-                try:
-                    cap = cv2.VideoCapture(int(source), cv2.CAP_DSHOW)
-                except ValueError:
-                    cap = cv2.VideoCapture(str(source))
+            cap = _open_probe_capture(source, protocol, timeout_ms)
             if not cap.isOpened():
                 result["error"] = "open_failed"
                 return

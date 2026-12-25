@@ -65,18 +65,18 @@ def test_detection_params_accept_json_payload(db, health, alerts_dir):
         "/api/config/detection-params",
         json={
             "anomaly_threshold": 0.42,
-            "sev_info": 0.0,
+            "sev_info": 0.15,
             "sev_low": 0.35,
             "temp_gap": 1.5,
-            "supp_zone": 3.0,
+            "supp_zone": 15.0,
         },
     )
 
     assert response.status_code == 200
-    assert config.alerts.severity_thresholds.info == 0.0
+    assert config.alerts.severity_thresholds.info == 0.15
     assert config.alerts.severity_thresholds.low == 0.35
     assert config.alerts.temporal.max_gap_seconds == 1.5
-    assert config.alerts.suppression.same_zone_window_seconds == 3.0
+    assert config.alerts.suppression.same_zone_window_seconds == 15.0
     camera_manager.update_pipeline_thresholds.assert_called_once_with(
         camera_ids=["cam_01"],
         anomaly_threshold=0.42,

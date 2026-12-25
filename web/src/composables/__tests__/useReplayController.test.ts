@@ -322,4 +322,94 @@ describe('useReplayController', () => {
 
     wrapper.unmount()
   })
+
+  it('applies trigger_frame_index only once and guards loadReference against stale responses', async () => {
+    const { normalizeReplaySignals } = await import('../useReplayController')
+    const normalized = normalizeReplaySignals({
+      timestamps: [100, 101, 102],
+      trajectory_points: {
+        '7': [{ frame_index: 1, x: 42, y: 84 }],
+      },
+    })
+    expect(normalized.trajectory_points_by_track?.['7']).toEqual([null, { x: 42, y: 84 }, null])
+
+    vi.mocked(getReplayMetadata).mockResolvedValue({
+      alert_id: 'alert-1',
+      camera_id: 'cam_01',
+      fps: 10,
+      frame_count: 10,
+      trigger_frame_index: 2,
+      status: 'complete',
+    })
+    let resolveSlowRef!: (val: { available: boolean; frame_base64: string; source_date: string }) => void
+    vi.mocked(getReplayReference).mockImplementation((_id, params) => {
+      if (params?.date === '2026-05-01') {
+        return new Promise(resolve => { resolveSlowRef = resolve })
+      }
+      if (params?.date === '2026-05-02') {
+        return Promise.resolve({ available: true, frame_base64: 'NEW_FRAME', source_date: '2026-05-02' })
+      }
+      return Promise.resolve({ available: false, frame_base64: null, source_date: '' })
+    })
+
+    const { wrapper, ctrl } = mountHarness()
+    await ctrl.loadMetadata()
+    expect(ctrl.currentIndex.value).toBe(2)
+
+    // User scrubs to frame 7; a subsequent metadata poll must NOT yank currentIndex back to 2
+    ctrl.currentIndex.value = 7
+    await ctrl.loadMetadata()
+    expect(ctrl.currentIndex.value).toBe(7)
+
+    // Start slow reference request, then supersede with newer request
+    const slowPromise = ctrl.loadReference('2026-05-01')
+    await ctrl.loadReference('2026-05-02')
+    expect(ctrl.referenceDate.value).toBe('2026-05-02')
+    resolveSlowRef({ available: true, frame_base64: 'STALE_FRAME', source_date: '2026-05-01' })
+    await slowPromise
+    await flushPromises()
+    expect(ctrl.referenceDate.value).toBe('2026-05-02')
+    expect(ctrl.referenceFrame.value).toBe('data:image/jpeg;base64,NEW_FRAME')
+
+    wrapper.unmount()
+  })
+
+  it('does not schedule a leaked recording refresh loop when unmounted during an in-flight load', async () => {
+    vi.useFakeTimers()
+    let resolveMeta!: (val: {
+      alert_id: string
+      camera_id: string
+      fps: number
+      frame_count: number
+      trigger_frame_index: number
+      trigger_timestamp: number
+      status: string
+    }) => void
+    vi.mocked(getReplayMetadata).mockImplementation(() => new Promise(resolve => { resolveMeta = resolve }))
+    vi.mocked(getReplaySignals).mockResolvedValue({ timestamps: [], anomaly_scores: [], clips: [] })
+    vi.mocked(getReplayReference).mockResolvedValue({ available: false })
+    vi.mocked(getAlertTrajectory).mockRejectedValue(new Error('404 not found'))
+
+    const { wrapper, ctrl } = mountHarness()
+    const inflight = ctrl.loadData()
+
+    // Unmount BEFORE metadata resolves
+    wrapper.unmount()
+    resolveMeta({
+      alert_id: 'alert-1',
+      camera_id: 'cam_01',
+      fps: 10,
+      frame_count: 4,
+      trigger_frame_index: 2,
+      trigger_timestamp: 1_777_777_000,
+      status: 'recording',
+    })
+    await inflight
+    await flushPromises()
+
+    expect(getReplayMetadata).toHaveBeenCalledTimes(1)
+    await vi.advanceTimersByTimeAsync(10_000)
+    await flushPromises()
+    expect(getReplayMetadata).toHaveBeenCalledTimes(1)
+  })
 })

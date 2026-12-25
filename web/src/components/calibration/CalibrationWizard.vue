@@ -1,16 +1,55 @@
 <script setup lang="ts">
-import { ref, computed } from 'vue'
+import { ref, computed, watch } from 'vue'
 import { message } from 'ant-design-vue'
-import axios from 'axios'
+import { api, unwrap } from '../../api/client'
+import type { ApiResponse } from '../../types/api'
+import { extractErrorMessage } from '../../utils/error'
+import { useOptionalAuthStore } from '../../stores/useAuthStore'
+
+interface CalibrationGridPoint {
+  world_x_mm: number
+  world_y_mm: number
+  pixel_x: number
+  pixel_y: number
+}
+
+interface CalibrationPosition {
+  x_mm: number
+  y_mm: number
+  z_mm: number
+}
+
+interface CalibrationStatusPayload {
+  calibrated?: boolean
+  reprojection_error?: number
+}
+
+interface CalibrationVerifyPayload {
+  grid_points?: CalibrationGridPoint[]
+  camera_position?: CalibrationPosition | null
+}
 
 const props = defineProps<{ cameraId: string }>()
+const auth = useOptionalAuthStore()
+const canEditCalibration = computed(() => Boolean(auth?.hasRole(['admin', 'engineer'])))
 
 const step = ref(0)
 const calibrated = ref(false)
 const reprojError = ref(0)
 const loading = ref(false)
-const gridPoints = ref<Array<{ world_x_mm: number; world_y_mm: number; pixel_x: number; pixel_y: number }>>([])
-const cameraPosition = ref<{ x_mm: number; y_mm: number; z_mm: number } | null>(null)
+const gridPoints = ref<CalibrationGridPoint[]>([])
+const cameraPosition = ref<CalibrationPosition | null>(null)
+let requestSeq = 0
+
+watch(() => props.cameraId, () => {
+  requestSeq++
+  step.value = 0
+  calibrated.value = false
+  reprojError.value = 0
+  loading.value = false
+  gridPoints.value = []
+  cameraPosition.value = null
+})
 
 const steps = [
   { title: '检查状态', description: '查看当前标定状态' },
@@ -18,66 +57,81 @@ const steps = [
   { title: '验证', description: '验证标定精度' },
 ]
 
+function calibrationPath(suffix = ''): string {
+  return `/calibration/${encodeURIComponent(props.cameraId)}${suffix}`
+}
+
 async function checkStatus() {
+  const seq = ++requestSeq
   loading.value = true
   try {
-    const res = await axios.get(`/api/calibration/${props.cameraId}`)
-    const data = res.data?.data || res.data
-    calibrated.value = data.calibrated
-    reprojError.value = data.reprojection_error || 0
+    const data = await api.get<ApiResponse<CalibrationStatusPayload>>(calibrationPath()).then(unwrap)
+    if (seq !== requestSeq) return
+    calibrated.value = Boolean(data?.calibrated)
+    reprojError.value = data?.reprojection_error || 0
     if (calibrated.value) step.value = 2
-  } catch {
-    message.error('无法获取标定状态')
+  } catch (e) {
+    if (seq !== requestSeq) return
+    message.error(extractErrorMessage(e, '无法获取标定状态'))
   } finally {
-    loading.value = false
+    if (seq === requestSeq) loading.value = false
   }
 }
 
 async function uploadFile(file: File) {
+  if (!canEditCalibration.value) return false
+  const seq = ++requestSeq
   const formData = new FormData()
   formData.append('file', file)
   loading.value = true
   try {
-    await axios.post(`/api/calibration/${props.cameraId}/upload`, formData)
+    await api.post<ApiResponse<unknown>>(calibrationPath('/upload'), formData).then(unwrap)
+    if (seq !== requestSeq) return false
     message.success('标定文件上传成功')
     calibrated.value = true
     step.value = 2
-  } catch {
-    message.error('上传失败')
+  } catch (e) {
+    if (seq !== requestSeq) return false
+    message.error(extractErrorMessage(e, '上传失败'))
   } finally {
-    loading.value = false
+    if (seq === requestSeq) loading.value = false
   }
   return false // prevent default upload
 }
 
 async function computeCalibration() {
+  if (!canEditCalibration.value) return
+  const seq = ++requestSeq
   loading.value = true
   try {
-    const res = await axios.post(`/api/calibration/${props.cameraId}/compute`)
-    const data = res.data?.data || res.data
-    reprojError.value = data.reprojection_error || 0
+    const data = await api.post<ApiResponse<CalibrationStatusPayload>>(calibrationPath('/compute')).then(unwrap)
+    if (seq !== requestSeq) return
+    reprojError.value = data?.reprojection_error || 0
     calibrated.value = true
     message.success(`标定完成，重投影误差: ${reprojError.value.toFixed(3)} px`)
     step.value = 2
-  } catch (err: any) {
-    message.error(err.response?.data?.message || '标定计算失败')
+  } catch (e) {
+    if (seq !== requestSeq) return
+    message.error(extractErrorMessage(e, '标定计算失败'))
   } finally {
-    loading.value = false
+    if (seq === requestSeq) loading.value = false
   }
 }
 
 async function verifyCalibration() {
+  const seq = ++requestSeq
   loading.value = true
   try {
-    const res = await axios.get(`/api/calibration/${props.cameraId}/verify`)
-    const data = res.data?.data || res.data
-    gridPoints.value = data.grid_points || []
-    cameraPosition.value = data.camera_position || null
+    const data = await api.get<ApiResponse<CalibrationVerifyPayload>>(calibrationPath('/verify')).then(unwrap)
+    if (seq !== requestSeq) return
+    gridPoints.value = data?.grid_points || []
+    cameraPosition.value = data?.camera_position || null
     message.success(`验证完成，${gridPoints.value.length} 个网格点`)
-  } catch {
-    message.error('验证失败')
+  } catch (e) {
+    if (seq !== requestSeq) return
+    message.error(extractErrorMessage(e, '验证失败'))
   } finally {
-    loading.value = false
+    if (seq === requestSeq) loading.value = false
   }
 }
 
@@ -99,13 +153,13 @@ const statusText = computed(() =>
       <a-button type="primary" :loading="loading" @click="checkStatus">
         检查标定状态
       </a-button>
-      <a-button style="margin-left: 8px" @click="step = 1">
+      <a-button v-if="canEditCalibration" style="margin-left: 8px" @click="step = 1">
         跳过，直接上传
       </a-button>
     </div>
 
     <!-- Step 1: Upload or compute -->
-    <div v-if="step === 1">
+    <div v-if="step === 1 && canEditCalibration">
       <a-space direction="vertical" style="width: 100%">
         <a-card size="small" title="方式一：上传标定文件">
           <a-upload

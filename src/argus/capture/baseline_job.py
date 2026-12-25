@@ -111,7 +111,7 @@ def run_baseline_capture_job(
     from argus.dashboard.tasks import TaskAbortedError
 
     # ── Setup ────────────────────────────────────────────────────────────
-    bm = BaselineManager(job_config.storage_path)
+    bm = BaselineManager(job_config.storage_path, lifecycle=lifecycle)
     version_dir = bm.create_new_version(job_config.camera_id)
     min_required_frames = min(job_config.target_frames, max(10, job_config.target_frames // 10))
 
@@ -211,12 +211,20 @@ def run_baseline_capture_job(
     mode_guard.__enter__()
     try:
         while collected < job_config.target_frames and time.monotonic() < deadline:
-            # Pause checkpoint — blocks with zero CPU while paused
-            pause_event.wait()
+            # Pause checkpoint — bounded against abort_event and capture deadline
+            while not pause_event.is_set():
+                if abort_event.is_set():
+                    raise TaskAbortedError("采集任务已中止")
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                pause_event.wait(timeout=min(0.25, remaining))
 
             # Abort check
             if abort_event.is_set():
                 raise TaskAbortedError("采集任务已中止")
+            if time.monotonic() >= deadline:
+                break
 
             # Layer 1: Anomaly lock check
             if (

@@ -237,7 +237,7 @@ class TestStationarySuppressionF5:
             stationary_suppress_enabled=True,
         )
         base = 1_000_000.0
-        with patch("argus.core.temporal_tracker.time.time") as mock_time:
+        with patch("argus.core.temporal_tracker.time.monotonic") as mock_time:
             # 15 updates spanning 14 seconds — plenty past the 10s window.
             mock_time.side_effect = [base + i * 1.0 for i in range(15)]
             for i in range(15):
@@ -257,7 +257,7 @@ class TestStationarySuppressionF5:
             stationary_suppress_enabled=True,
         )
         base = 2_000_000.0
-        with patch("argus.core.temporal_tracker.time.time") as mock_time:
+        with patch("argus.core.temporal_tracker.time.monotonic") as mock_time:
             mock_time.side_effect = [base + i * 1.0 for i in range(15)]
             for i in range(15):
                 result = tracker.update(
@@ -277,7 +277,7 @@ class TestStationarySuppressionF5:
         base = 3_000_000.0
         phase1 = [base + i * 1.0 for i in range(10)]          # 10s stationary
         phase2 = [base + 10.0 + i * 1.0 for i in range(5)]    # moving phase
-        with patch("argus.core.temporal_tracker.time.time") as mock_time:
+        with patch("argus.core.temporal_tracker.time.monotonic") as mock_time:
             mock_time.side_effect = phase1 + phase2
             # Phase 1 — stationary for 10s, suppression kicks in at 5s.
             for i in range(10):
@@ -303,7 +303,7 @@ class TestStationarySuppressionF5:
             stationary_suppress_enabled=False,
         )
         base = 4_000_000.0
-        with patch("argus.core.temporal_tracker.time.time") as mock_time:
+        with patch("argus.core.temporal_tracker.time.monotonic") as mock_time:
             mock_time.side_effect = [base + i * 1.0 for i in range(15)]
             for i in range(15):
                 result = tracker.update(

@@ -368,4 +368,38 @@ describe('useWebSocket v1 contract', () => {
     expect(onMessage).not.toHaveBeenCalled()
     wrapper.unmount()
   })
+
+  it('keeps persistent store subscriptions alive when the first caller component unmounts', async () => {
+    const { createPinia, defineStore, setActivePinia } = await import('pinia')
+    const { useWebSocket } = await import('../useWebSocket')
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    const onStoreMessage = vi.fn()
+    const useTestStore = defineStore('ws-persistent-test', () => {
+      useWebSocket({ topics: ['wall'], persistent: true, onMessage: onStoreMessage })
+      return {}
+    })
+
+    const FirstCaller = defineComponent({
+      setup() {
+        useTestStore()
+        return () => h('div')
+      },
+    })
+    const first = mount(FirstCaller, { global: { plugins: [pinia] } })
+    const socket = MockWebSocket.instances[0]!
+    socket.open()
+
+    // Unmounting the first caller component must NOT kill the Pinia store's subscription
+    first.unmount()
+    expect(socket.readyState).toBe(MockWebSocket.OPEN)
+
+    socket.receive(event('wall-after-unmount', 'wall', 'wall.updated', 1, { cameras: [] }, 'wall-1'))
+    expect(onStoreMessage).toHaveBeenCalledOnce()
+
+    // Clean up the Pinia scope at test end
+    const disposePinia = (pinia as unknown as { _e?: { stop: () => void } })._e
+    disposePinia?.stop()
+    expect(socket.readyState).toBe(MockWebSocket.CLOSED)
+  })
 })

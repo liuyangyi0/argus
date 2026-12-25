@@ -536,7 +536,10 @@ class TaskExecutionManager:
         with self._control(task_id):
             with self._lock:
                 execution = self._executions.get(task_id)
-                if execution is not None and execution.lease_held:
+                prepared = self._prepared.get(task_id)
+                if (execution is not None and execution.lease_held) or (
+                    prepared is not None and prepared.lease_held
+                ):
                     raise TaskExecutionError("BUSY", "stop the task and confirm cleanup before mutation")
             return callback()
 

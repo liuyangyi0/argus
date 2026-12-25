@@ -34,12 +34,18 @@ const createForm = ref({
 })
 const createLoading = ref(false)
 
+function decodeUtf8Base64(encoded: string): string {
+  const binary = atob(encoded)
+  const bytes = Uint8Array.from(binary, (c) => c.charCodeAt(0))
+  return new TextDecoder().decode(bytes)
+}
+
 // 痛点 5: deep-link from CollectionsView "用这批训练" pre-fills the selector.
 onMounted(() => {
   const raw = route.query.preselect
   if (typeof raw === 'string' && raw.length > 0) {
     try {
-      const decoded = JSON.parse(atob(raw))
+      const decoded = JSON.parse(decodeUtf8Base64(raw))
       if (decoded?.items?.[0]?.camera_id) {
         createForm.value.camera_id = decoded.items[0].camera_id
       }

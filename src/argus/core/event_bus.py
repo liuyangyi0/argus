@@ -157,6 +157,26 @@ class UncertainFrameDetected(Event):
     frame_path: str = ""  # saved frame path for labeling queue
 
 
+@dataclass(frozen=True, slots=True)
+class SceneGuardChanged(Event):
+    """Emitted when SceneGuard transitions between usable and blocked."""
+
+    camera_id: str = ""
+    usable: bool = False
+    state: str = ""
+    reason: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class AnomalyDegraded(Event):
+    """Emitted when the anomaly head enters or recovers from degraded mode."""
+
+    camera_id: str = ""
+    degraded: bool = True
+    reason: str = ""
+    simplex_active: bool = False
+
+
 # ── Handler type ──
 
 EventHandler = Callable[[Any], None]

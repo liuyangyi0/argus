@@ -51,17 +51,23 @@ export const useBaselineStore = defineStore('baselineStore', () => {
   const versionsLoading = ref(false)
   const versionDrawerVisible = ref(false)
   const versionDrawerCamera = ref('')
+  let versionsRequestSeq = 0
 
   async function loadBaselineVersions(cameraId: string) {
+    const seq = ++versionsRequestSeq
     versionsLoading.value = true
     try {
       const res = await getBaselineVersions({ camera_id: cameraId })
+      if (seq !== versionsRequestSeq) return
       baselineVersions.value = res.versions || []
     } catch {
+      if (seq !== versionsRequestSeq) return
       baselineVersions.value = []
       throw new Error('加载基线版本失败')
     } finally {
-      versionsLoading.value = false
+      if (seq === versionsRequestSeq) {
+        versionsLoading.value = false
+      }
     }
   }
 

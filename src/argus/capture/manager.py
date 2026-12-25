@@ -321,6 +321,7 @@ class CameraManager:
         self._module_apply_lock = threading.RLock()
         self._stop_event = threading.Event()
         self._lock = threading.Lock()
+        self._degradation_publisher: Callable[[str, dict], None] | None = None
         self._alert_count = 0
         self._last_frame_counts: dict[str, int] = {}  # camera_id -> last known frame count
 
@@ -581,6 +582,7 @@ class CameraManager:
             ("_legacy_candidate_sources", dict),
             ("_source_snapshot_identities", dict), ("_source_preview_identities", dict),
             ("_legacy_task_enabled", dict), ("_legacy_task_locks", dict),
+            ("_last_frame_counts", dict),
         ):
             if not hasattr(self, name):
                 setattr(self, name, factory())
@@ -801,14 +803,35 @@ class CameraManager:
             self._source_task_canceller = callback
 
     def _resolve_source_config(self, cam_config: CameraConfig) -> CameraConfig:
-        if self._source_resolver is not None:
+        usb_camera = getattr(cam_config, "protocol", None) == "usb"
+        source_resolver = getattr(self, "_source_resolver", None)
+        if source_resolver is not None:
             try:
-                resolved = self._source_resolver(cam_config)
-                if resolved is not None:
-                    return resolved
+                resolved = source_resolver(cam_config)
             except Exception as exc:
-                logger.warning("manager.source_resolve_failed", camera_id=cam_config.camera_id,
-                               error=str(exc))
+                logger.warning(
+                    "manager.source_resolve_failed",
+                    camera_id=cam_config.camera_id,
+                    protocol=getattr(cam_config, "protocol", None),
+                    error=str(exc),
+                )
+                if usb_camera:
+                    raise RuntimeError(
+                        f"USB camera {cam_config.camera_id} runtime source resolution "
+                        f"failed closed: {exc}"
+                    ) from exc
+                return cam_config
+            if resolved is not None:
+                if usb_camera and getattr(resolved, "protocol", None) == "usb":
+                    raise RuntimeError(
+                        f"USB camera {cam_config.camera_id} resolved to direct USB "
+                        "capture; refusing fail-open fallback"
+                    )
+                return resolved
+            if usb_camera:
+                raise RuntimeError(
+                    f"USB camera {cam_config.camera_id} has no managed runtime source"
+                )
         return cam_config
 
     def _create_source_capture(self, runtime_config, declared_config, stream_id):
@@ -817,7 +840,16 @@ class CameraManager:
 
     def _start_source(self, cam_config, *, runtime_config=None, expected_generation=None) -> bool:
         camera_id = cam_config.camera_id
-        runtime_config = runtime_config or self._resolve_source_config(cam_config)
+        if runtime_config is None:
+            try:
+                runtime_config = self._resolve_source_config(cam_config)
+            except RuntimeError as exc:
+                logger.error(
+                    "manager.source_resolve_failed_closed",
+                    camera_id=camera_id,
+                    error=str(exc),
+                )
+                return False
         # Reconnect must use this source's frozen capture settings, never an
         # in-place edit of the manager/YAML object made after source startup.
         cam_config = cam_config.model_copy(deep=True)
@@ -851,21 +883,40 @@ class CameraManager:
             if camera_id in self._sources or camera_id in self._starting_sources:
                 return False
 
+            from argus.capture.surface_tracker import SurfaceTracker
+
+            surfaces = SurfaceTracker(
+                camera_id,
+                enabled=getattr(cam_config, "auto_glass_regions", True),
+                confirmed=getattr(cam_config, "glass_regions", None),
+            )
+            source_active = threading.Event()
+            source_stopping = threading.Event()
+
             def on_frame(frame_data):
                 # Ownership is independent of legacy generations. A failed or
                 # restarted legacy task cannot stop recording for peer tasks.
-                with self._lock:
-                    current = (self._sources.get(camera_id) is source
-                               and camera_id not in self._stopping_cameras)
-                if current and self._continuous_recording_mgr is not None:
+                # Lock-free check avoids contending with nonblocking manager
+                # lock probes (e.g. get_managed_scene_guard_status) on hot paths.
+                if not source_active.is_set() or source_stopping.is_set():
+                    return
+                rec_mgr = self._continuous_recording_mgr
+                if rec_mgr is not None:
                     wall_ts = (frame_data.identity.capture_wall_ts
                                if frame_data.identity is not None else time.time())
-                    self._continuous_recording_mgr.push_frame(camera_id, frame_data.frame, wall_ts)
+                    rec_mgr.push_frame(camera_id, frame_data.frame, wall_ts)
+                try:
+                    surfaces.observe(frame_data)
+                except Exception:
+                    logger.warning("surface.preview_unavailable", camera_id=camera_id, exc_info=True)
 
             source = CameraSourceRuntime(
                 camera_id, lambda: self._create_source_capture(runtime_config, cam_config, stream_id),
                 source=runtime_config.source, protocol=runtime_config.protocol, on_frame=on_frame,
             )
+            source.surface_tracker = surfaces
+            source._manager_active = source_active
+            source._manager_stopping = source_stopping
             source.configure_frame_identity(source_declared=cam_config.source,
                                             source_runtime=runtime_config.source, stream_id=stream_id)
             self._starting_sources[camera_id] = source
@@ -881,11 +932,15 @@ class CameraManager:
                     self._sources[camera_id] = source
                     self._source_runtime_configs[camera_id] = runtime_config
                     self._source_declared_inputs[camera_id] = (cam_config.source, cam_config.protocol)
+                    source_active.set()
                     published = True
             return published
         finally:
             if not published:
+                source_stopping.set()
+                source_active.clear()
                 clean = source.stop()
+                surfaces.close()
                 with self._lock:
                     if not clean:
                         self._retiring_sources[camera_id] = source
@@ -904,6 +959,14 @@ class CameraManager:
             if camera_id in self._stopping_cameras:
                 raise RuntimeError(f"camera {camera_id} stop is already in progress")
             self._stopping_cameras.add(camera_id)
+            for candidate_src in (
+                self._sources.get(camera_id),
+                self._starting_sources.get(camera_id),
+                self._retiring_sources.get(camera_id),
+            ):
+                stopping_ev = getattr(candidate_src, "_manager_stopping", None)
+                if stopping_ev is not None:
+                    stopping_ev.set()
             cleanup_lock = self._camera_cleanup_locks.setdefault(camera_id, threading.RLock())
         failures = []
         try:
@@ -953,11 +1016,21 @@ class CameraManager:
                     except Exception as exc:
                         failures.append(f"thread cleanup: {exc}")
                 if source is not None:
+                    stopping_ev = getattr(source, "_manager_stopping", None)
+                    if stopping_ev is not None:
+                        stopping_ev.set()
                     try:
                         if not source.stop():
                             failures.append("source cleanup is still pending")
                     except Exception as exc:
                         failures.append(f"source cleanup: {exc}")
+                    tracker = getattr(source, "surface_tracker", None)
+                    close_tracker = getattr(tracker, "close", None)
+                    if callable(close_tracker):
+                        try:
+                            close_tracker()
+                        except Exception:
+                            logger.debug("manager.surface_tracker_close_failed", camera_id=camera_id, exc_info=True)
                 if not failures:
                     if not self._task_supervisor.unregister_clean_source(camera_id, source=source):
                         failures.append("analysis task ownership cleanup is still pending")
@@ -973,6 +1046,7 @@ class CameraManager:
                         self._source_preview_identities.pop(camera_id, None)
                         self._camera_lifecycle_errors.pop(camera_id, None)
                         self._legacy_task_errors.pop(camera_id, None)
+                        self._last_frame_counts.pop(camera_id, None)
         finally:
             with self._lock:
                 self._stopping_cameras.discard(camera_id)
@@ -1254,11 +1328,13 @@ class CameraManager:
     ) -> dict[str, str]:
         """Wire degradation events without exposing pipeline instances.
 
-        The detached failure map lets application bootstrap report a partial
-        wiring problem while ``CameraManager`` retains sole ownership of its
-        pipeline collection.
+        Persists the publisher so cameras started or restarted later also
+        receive it. The detached failure map lets application bootstrap report
+        a partial wiring problem while ``CameraManager`` retains sole
+        ownership of its pipeline collection.
         """
         with self._lock:
+            self._degradation_publisher = publisher
             pipelines = list(self._pipelines.items())
         failures: dict[str, str] = {}
         for camera_id, pipeline in pipelines:
@@ -1893,6 +1969,17 @@ class CameraManager:
             return None
         status = getter()
         return dict(status) if isinstance(status, dict) else None
+
+    def get_surface_status(self, camera_id: str) -> dict | None:
+        source = self.get_camera_source(camera_id)
+        tracker = getattr(source, "surface_tracker", None)
+        if tracker is None:
+            return None
+        token = source.source_token
+        status = tracker.snapshot(token)
+        if self.get_camera_source(camera_id) is not source or source.source_token != token:
+            return None
+        return status
 
     def get_raw_frame(self, camera_id: str) -> np.ndarray | None:
         """Get unmasked raw frame for baseline capture."""
@@ -2924,7 +3011,17 @@ class CameraManager:
         published = False
         try:
             self._bootstrap_task_identity(cam_config)
-            runtime_cam_config = self._resolve_source_config(cam_config)
+            try:
+                runtime_cam_config = self._resolve_source_config(cam_config)
+            except RuntimeError as exc:
+                with self._lock:
+                    self._legacy_task_errors[camera_id] = str(exc)
+                logger.error(
+                    "manager.camera_source_resolve_failed_closed",
+                    camera_id=camera_id,
+                    error=str(exc),
+                )
+                return False
             if not self._start_source(cam_config, runtime_config=runtime_cam_config,
                                       expected_generation=generation):
                 return False
@@ -2937,7 +3034,7 @@ class CameraManager:
                 runtime_cam_config,
             )
 
-            def _alert_handler(alert: Alert):
+            def _alert_handler(alert: Alert) -> bool:
                 source_token = None
                 with self._lock:
                     if (
@@ -2948,17 +3045,29 @@ class CameraManager:
                         or self._pipelines.get(camera_id) is not pipeline
                         or not self._legacy_task_enabled.get(camera_id, True)
                     ):
-                        return
+                        return False
                 if source_runtime is not None:
                     identity = pipeline.get_latest_frame_identity()
                     source_token = ((identity.source_session_id, identity.source_epoch)
                                     if identity is not None else None)
                     if source_token is None or source_runtime.source_token != source_token:
-                        return
+                        return False
                 # C3: Cross-camera correlation check before emitting
                 if self._correlator is not None:
-                    anomaly_map = pipeline.get_latest_anomaly_map()
-                    location = self._anomaly_peak_location(anomaly_map)
+                    anomaly_map = (
+                        alert.heatmap
+                        if getattr(alert, "heatmap", None) is not None
+                        else pipeline.get_latest_anomaly_map()
+                    )
+                    frame_size = self._resolve_correlation_frame_size(
+                        alert=alert,
+                        pipeline=pipeline,
+                        cam_config=runtime_cam_config,
+                    )
+                    location = self._anomaly_peak_location(
+                        anomaly_map,
+                        frame_size=frame_size,
+                    )
                     max_age = (
                         self._cross_camera_config.max_age_seconds
                         if self._cross_camera_config
@@ -2982,8 +3091,9 @@ class CameraManager:
                                 camera_id=alert.camera_id,
                                 zone_id=alert.zone_id,
                                 partner=result.partner_camera,
+                                status=getattr(result, "status", None),
                             )
-                            return
+                            return False
 
                         downgrade = (
                             self._cross_camera_config.uncorroborated_severity_downgrade
@@ -2999,6 +3109,7 @@ class CameraManager:
                             camera_id=alert.camera_id,
                             partner=result.partner_camera,
                             severity=alert.severity.value,
+                            status=getattr(result, "status", None),
                         )
 
                 accepted_alerts = []
@@ -3025,8 +3136,11 @@ class CameraManager:
                     source_runtime.commit_if_current(source_token, _commit_alert)
                 else:
                     _commit_alert()
-                if accepted_alerts and self._on_alert:
+                if not accepted_alerts:
+                    return False
+                if self._on_alert:
                     self._on_alert(accepted_alerts[0])
+                return True
 
             # B1-5: Use shared detector for dinomaly multi-class mode
             shared_detector = None
@@ -3093,6 +3207,22 @@ class CameraManager:
             bind_capture = getattr(pipeline, "bind_capture_runtime", None)
             if callable(bind_capture):
                 bind_capture(_share_capture)
+
+            # Attach persisted degradation publisher before runner.initialize()
+            # so startup fallback/degradation events are not missed.
+            with self._lock:
+                degradation_publisher = getattr(self, "_degradation_publisher", None)
+            if degradation_publisher is not None:
+                set_deg = getattr(pipeline, "set_degradation_publisher", None)
+                if callable(set_deg):
+                    try:
+                        set_deg(degradation_publisher)
+                    except Exception as exc:
+                        logger.warning(
+                            "manager.degradation_publisher_attach_failed",
+                            camera_id=camera_id,
+                            error=f"{type(exc).__name__}: {exc}",
+                        )
 
             # 5.1: Wrap pipeline in CameraInferenceRunner
             deg_config = runtime_cam_config.degradation
@@ -3243,7 +3373,8 @@ class CameraManager:
             getattr(getattr(pipeline._camera, "state", None), "connected", False)
         )
 
-        # Initialize backpressure counters
+        # Initialize backpressure and watchdog counters for this fresh pipeline
+        self._last_frame_counts[camera_id] = 0
         with self._bp_lock:
             self._pending_frames[camera_id] = 0
             self._frames_dropped[camera_id] = 0
@@ -3354,8 +3485,16 @@ class CameraManager:
                     if self._correlator is not None:
                         anomaly_map = pipeline.get_latest_anomaly_map()
                         if anomaly_map is not None:
+                            frame_size = self._resolve_correlation_frame_size(
+                                alert=None,
+                                pipeline=pipeline,
+                                cam_config=cam_config,
+                            )
                             self._correlator.update(
-                                camera_id, anomaly_map, time.time()
+                                camera_id,
+                                anomaly_map,
+                                time.time(),
+                                frame_size=frame_size,
                             )
 
                     # Update watchdog timer on successful frame processing
@@ -3429,13 +3568,62 @@ class CameraManager:
             # pipeline cleanup; dropping it here hides a dead live runtime.
 
     @staticmethod
-    def _anomaly_peak_location(anomaly_map: np.ndarray | None) -> tuple[int, int]:
-        """Find the peak anomaly location in a heatmap. Returns (x, y)."""
-        if anomaly_map is None or anomaly_map.size == 0:
+    def _resolve_correlation_frame_size(
+        *,
+        alert: Alert | None,
+        pipeline: object | None,
+        cam_config: CameraConfig | None,
+    ) -> tuple[int, int] | None:
+        """Resolve (width, height) in camera pixel space for homography scaling."""
+        snapshot = getattr(alert, "snapshot", None) if alert is not None else None
+        if snapshot is not None and getattr(snapshot, "ndim", 0) >= 2:
+            sh, sw = int(snapshot.shape[0]), int(snapshot.shape[1])
+            if sw > 0 and sh > 0:
+                return (sw, sh)
+        for cfg in (getattr(pipeline, "camera_config", None), cam_config):
+            res = getattr(cfg, "resolution", None)
+            if (
+                isinstance(res, (tuple, list))
+                and len(res) == 2
+                and all(isinstance(v, (int, float)) and v > 0 for v in res)
+            ):
+                return (int(res[0]), int(res[1]))
+        return None
+
+    @staticmethod
+    def _anomaly_peak_location(
+        anomaly_map: np.ndarray | None,
+        frame_size: tuple[int, int] | None = None,
+    ) -> tuple[int, int]:
+        """Find the peak anomaly location in a heatmap. Returns (x, y).
+
+        When ``frame_size=(width, height)`` is supplied and differs from the
+        anomaly map shape, rescales the peak into camera frame pixel space so
+        homography projection aligns with calibrated camera coordinates.
+        """
+        if anomaly_map is None or anomaly_map.size == 0 or anomaly_map.ndim < 2:
             return (0, 0)
-        idx = np.argmax(anomaly_map)
         h, w = anomaly_map.shape[:2]
-        y, x = divmod(int(idx), w)
+        if h <= 0 or w <= 0:
+            return (0, 0)
+        map_2d = (
+            anomaly_map
+            if anomaly_map.ndim == 2
+            else anomaly_map.max(axis=tuple(range(2, anomaly_map.ndim)))
+        )
+        idx = int(np.argmax(map_2d))
+        y, x = divmod(idx, w)
+        if (
+            frame_size is not None
+            and len(frame_size) == 2
+            and frame_size[0] > 0
+            and frame_size[1] > 0
+            and (w, h) != (int(frame_size[0]), int(frame_size[1]))
+        ):
+            fw, fh = int(frame_size[0]), int(frame_size[1])
+            sx = int(round((x + 0.5) * fw / w))
+            sy = int(round((y + 0.5) * fh / h))
+            return (max(0, min(fw - 1, sx)), max(0, min(fh - 1, sy)))
         return (x, y)
 
     _SEVERITY_ORDER = [
@@ -3458,16 +3646,23 @@ class CameraManager:
     def _zone_requires_corroboration(self, camera_id: str, zone_id: str) -> bool:
         """Return True when the zone's F4 ``require_corroboration`` flag is set.
 
-        Missing camera or zone (e.g. synthetic "default" zone_id) safely
-        returns False so we fall back to the existing downgrade behaviour.
+        Reads live zones from ``pipeline.camera_config.zones`` first so
+        hot-updated zones take effect immediately, falling back to configured
+        camera zones in ``self._cameras``.
         """
-        cam_config = next(
-            (c for c in self._cameras if c.camera_id == camera_id), None,
-        )
-        if cam_config is None:
+        pipeline = self._pipelines.get(camera_id)
+        live_zones = getattr(getattr(pipeline, "camera_config", None), "zones", None)
+        if isinstance(live_zones, (list, tuple)):
+            zones = live_zones
+        else:
+            cam_config = next(
+                (c for c in self._cameras if c.camera_id == camera_id), None,
+            )
+            zones = cam_config.zones if cam_config is not None else None
+        if not zones:
             return False
-        for zone in cam_config.zones:
-            if zone.zone_id == zone_id:
+        for zone in zones:
+            if getattr(zone, "zone_id", None) == zone_id:
                 return bool(getattr(zone, "require_corroboration", False))
         return False
 
@@ -3551,6 +3746,12 @@ class CameraManager:
                     grader = getattr(pipeline, "_alert_grader", None)
                     if grader and hasattr(grader, "prune_stale_trackers"):
                         grader.prune_stale_trackers()
+
+            if self._correlator is not None:
+                try:
+                    self._correlator.prune_stale()
+                except Exception:
+                    logger.debug("manager.correlator_prune_failed", exc_info=True)
 
             # Write heartbeat file for external process monitors
             try:

@@ -3,17 +3,30 @@
 from __future__ import annotations
 
 import asyncio
+import re
 
 import structlog
 from fastapi import APIRouter, Request
 
-from argus.dashboard.api_response import api_success, api_error, api_forbidden, api_unavailable
+from argus.dashboard.api_response import (
+    api_error,
+    api_forbidden,
+    api_not_found,
+    api_success,
+    api_unavailable,
+)
 from argus.dashboard.auth import require_human_permission, require_role
 from argus.dashboard.forms import parse_request_form
 
 logger = structlog.get_logger()
 
 router = APIRouter()
+
+_BACKUP_NAME_RE = re.compile(r"argus_backup_\d{8}_\d{6}")
+
+
+def _is_valid_backup_name(backup_name: str) -> bool:
+    return bool(isinstance(backup_name, str) and _BACKUP_NAME_RE.fullmatch(backup_name))
 
 
 def _deny_non_admin(request: Request):
@@ -24,12 +37,16 @@ def _deny_non_admin(request: Request):
 
 @router.get("/list/json")
 async def backup_list_json(request: Request):
-    """List backups as JSON for Vue frontend."""
+    """List backups as JSON for Vue frontend (admin only)."""
+    denied = _deny_non_admin(request)
+    if denied:
+        return denied
+
     backup_manager = getattr(request.app.state, "backup_manager", None)
     if not backup_manager:
         return api_unavailable("备份管理器不可用")
 
-    backups = backup_manager.list_backups()
+    backups = await asyncio.to_thread(backup_manager.list_backups)
     return api_success({"backups": backups})
 
 
@@ -68,13 +85,16 @@ async def create_backup(request: Request):
         except RuntimeError as e:
             return api_error(42900, str(e), status_code=429)
     else:
-        # Fallback: run synchronously
+        # Fallback: run in worker thread
         try:
-            result = backup_manager.create_backup(include_models=include_models)
+            result = await asyncio.to_thread(
+                backup_manager.create_backup,
+                include_models=include_models,
+            )
             return api_success(result)
         except Exception as e:
             logger.error("backup.create_failed", error=str(e))
-            return api_error(50000, f"备份失败: {e}", status_code=500)
+            return api_error(50000, "备份失败，请查看服务端日志", status_code=500)
 
 
 @router.post("/restore")
@@ -82,7 +102,7 @@ async def restore_backup(request: Request):
     """Restore database from a named backup."""
     # A whole-database restore can reinstate passwords and user privileges.
     # Shared automation credentials must not mint a personal approval identity.
-    if not require_human_permission(request, "manage_users"):
+    if not await asyncio.to_thread(require_human_permission, request, "manage_users"):
         return api_forbidden("恢复数据库需要启用认证并使用有效的个人管理员账号登录")
 
     backup_manager = getattr(request.app.state, "backup_manager", None)
@@ -94,8 +114,7 @@ async def restore_backup(request: Request):
     if not backup_name:
         return api_error(40000, "未指定备份名称")
 
-    # Validate name is a plain directory name (no path traversal)
-    if "/" in backup_name or "\\" in backup_name or ".." in backup_name:
+    if not _is_valid_backup_name(backup_name):
         return api_error(40000, "备份名称无效")
 
     success = await asyncio.to_thread(backup_manager.restore_database, backup_name)
@@ -117,13 +136,11 @@ def delete_backup(request: Request, backup_name: str):
     if not backup_manager:
         return api_unavailable("备份管理器不可用")
 
-    # Validate name
-    if "/" in backup_name or "\\" in backup_name or ".." in backup_name:
+    if not _is_valid_backup_name(backup_name):
         return api_error(40000, "备份名称无效")
 
     success = backup_manager.delete_backup(backup_name)
     if success:
         return api_success({"backup_name": backup_name, "deleted": True})
-    from argus.dashboard.api_response import api_not_found
     return api_not_found("备份不存在")
 

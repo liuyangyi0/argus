@@ -210,7 +210,21 @@ def test_unknown_classifier_label_is_filtered_before_early_warning():
 
 
 def test_invalid_classifier_does_not_remove_independent_detector_corroboration():
-    assert _corroborated(None, None, objects=[{"class_name": "fast_projectile"}]) is True
+    assert _corroborated(None, None, objects=[{"class_name": "foreign_object"}]) is True
+    assert (
+        _corroborated(
+            None,
+            None,
+            objects=[
+                {
+                    "class_name": "fast_projectile",
+                    "trajectory_points": [{"x": 10, "y": 10}, {"x": 20, "y": 10}],
+                }
+            ],
+        )
+        is True
+    )
+    assert _corroborated(None, None, objects=[{"class_name": "fast_projectile"}]) is False
     assert _corroborated(None, None, detection_type="hybrid") is True
     assert _corroborated(None, None, objects=[{"class_name": "person"}]) is False
 

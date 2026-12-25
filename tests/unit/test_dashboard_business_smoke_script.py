@@ -1554,7 +1554,7 @@ def test_release_smoke_treats_missing_production_evidence_as_no_go():
             legacy_calls.append("rollback")
             return httpx.Response(
                 409,
-                json={"code": 409, "msg": "回滚入口已安全关闭", "data": None},
+                json={"code": 409, "msg": "旧回滚命令已禁用；请先检查目标版本并提交受控两阶段回滚", "data": None},
             )
         if path == "/api/config/reload-model":
             legacy_calls.append("reload")

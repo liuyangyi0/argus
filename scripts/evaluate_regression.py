@@ -48,19 +48,24 @@ def _tabulate_pr_curve(curve: dict, n_points: int = 10) -> str:
 def build_report(
     model_path: Path,
     positive_dir: Path,
-    negative_dir: Path,
+    negative_dir: Path | list[Path],
     metrics: dict,
     pr_curve: dict,
     threshold: float,
     optimal_threshold: float | None = None,
 ) -> str:
     cm = metrics["confusion_matrix"]
+    negative_display = (
+        ", ".join(str(d) for d in negative_dir)
+        if isinstance(negative_dir, list)
+        else str(negative_dir)
+    )
     lines = [
         "# Regression Evaluation Report",
         "",
         f"- **Model**: `{model_path}`",
         f"- **Positive dir**: `{positive_dir}` ({metrics['n_positive']} images)",
-        f"- **Negative dir**: `{negative_dir}` ({metrics['n_negative']} images)",
+        f"- **Negative dir**: `{negative_display}` ({metrics['n_negative']} images)",
         f"- **Threshold**: {threshold:.4f}",
     ]
     if optimal_threshold is not None:
@@ -97,6 +102,12 @@ def main() -> int:
     parser.add_argument("--positive-dir", type=Path, help="Directory of anomaly images (label=1)")
     parser.add_argument("--negative-dir", type=Path, help="Directory of normal images (label=0)")
     parser.add_argument("--camera-id", type=str, help="Resolve pos/neg from standard project layout")
+    parser.add_argument(
+        "--zone-id",
+        type=str,
+        default=None,
+        help="Optional zone ID under baselines/{camera_id}/{zone_id}/false_positives (default: all zones + legacy)",
+    )
     parser.add_argument("--data-root", type=Path, default=Path("data"),
                         help="Data root for --camera-id layout (default: data)")
     parser.add_argument("--threshold", type=float, default=0.7)
@@ -110,26 +121,40 @@ def main() -> int:
                         help="Also dump metrics + scores as JSON here")
     args = parser.parse_args()
 
+    from argus.validation.recall_test import evaluate_metrics, resolve_false_positive_dirs
+
     # Resolve dirs
     if args.camera_id:
         positive_dir = args.data_root / "validation" / args.camera_id / "confirmed"
-        negative_dir = args.data_root / "baselines" / args.camera_id / "false_positives"
+        negative_dirs = resolve_false_positive_dirs(
+            args.data_root, args.camera_id, zone_id=args.zone_id,
+        )
+        if not positive_dir.is_dir():
+            print(f"ERROR: positive_dir does not exist: {positive_dir}", file=sys.stderr)
+            return 2
+        if not negative_dirs:
+            expected_neg = (
+                args.data_root / "baselines" / args.camera_id / args.zone_id / "false_positives"
+                if args.zone_id is not None
+                else args.data_root / "baselines" / args.camera_id / "*/false_positives"
+            )
+            print(f"ERROR: no false_positives directory found at: {expected_neg}", file=sys.stderr)
+            return 2
+        negative_target: Path | list[Path] = negative_dirs
     else:
         if args.positive_dir is None or args.negative_dir is None:
             parser.error("Must provide --camera-id OR both --positive-dir and --negative-dir")
         positive_dir = args.positive_dir
-        negative_dir = args.negative_dir
-
-    if not positive_dir.is_dir():
-        print(f"ERROR: positive_dir does not exist: {positive_dir}", file=sys.stderr)
-        return 2
-    if not negative_dir.is_dir():
-        print(f"ERROR: negative_dir does not exist: {negative_dir}", file=sys.stderr)
-        return 2
+        if not positive_dir.is_dir():
+            print(f"ERROR: positive_dir does not exist: {positive_dir}", file=sys.stderr)
+            return 2
+        if not args.negative_dir.is_dir():
+            print(f"ERROR: negative_dir does not exist: {args.negative_dir}", file=sys.stderr)
+            return 2
+        negative_target = args.negative_dir
 
     from argus.anomaly.detector import AnomalibDetector
     from argus.anomaly.metrics import compute_pr_curve, find_optimal_threshold
-    from argus.validation.recall_test import evaluate_metrics
 
     detector = AnomalibDetector(
         model_path=args.model,
@@ -143,7 +168,7 @@ def main() -> int:
     metrics = evaluate_metrics(
         detector,
         positive_dir=positive_dir,
-        negative_dir=negative_dir,
+        negative_dir=negative_target,
         threshold=args.threshold,
     )
     if metrics is None:
@@ -162,7 +187,7 @@ def main() -> int:
     report = build_report(
         model_path=args.model,
         positive_dir=positive_dir,
-        negative_dir=negative_dir,
+        negative_dir=negative_target,
         metrics=metrics,
         pr_curve=pr_curve,
         threshold=args.threshold,

@@ -100,6 +100,9 @@ class CameraCapture:
         self._stream_id = stream_id
 
         self._cap: cv2.VideoCapture | None = None
+        self._cap_lock = threading.RLock()
+        self._active_readers = 0
+        self._release_pending = False
         self._state = CameraState()
         self._stop_event = Event()
         self._frame_interval = 1.0 / fps_target if fps_target > 0 else 0
@@ -108,9 +111,11 @@ class CameraCapture:
         # Non-blocking reconnection state
         self._reconnecting = False
         self._reconnect_lock = threading.Lock()
+        self._reconnect_thread: threading.Thread | None = None
 
         # Async capture thread buffer (initialised by start_capture_thread)
         self._frame_buffer: LatestFrameBuffer | None = None
+        self._capture_thread: threading.Thread | None = None
 
     @property
     def state(self) -> CameraState:
@@ -206,13 +211,13 @@ class CameraCapture:
 
         try:
             warmup_deadline = time.perf_counter() + max(0.0, warmup_seconds)
-            while time.perf_counter() < warmup_deadline:
+            while time.perf_counter() < warmup_deadline and not self._stop_event.is_set():
                 cap.read()
 
             frames = 0
             start = time.perf_counter()
             deadline = start + sample_seconds
-            while time.perf_counter() < deadline:
+            while time.perf_counter() < deadline and not self._stop_event.is_set():
                 ok, frame = cap.read()
                 if ok and frame is not None:
                     frames += 1
@@ -293,12 +298,15 @@ class CameraCapture:
     def _open_capture(self) -> tuple[cv2.VideoCapture | None, str | None]:
         """Open a VideoCapture with protocol-appropriate backend fallbacks."""
         if self.protocol == "usb":
-            source_index = int(self.source)
+            source_text = str(self.source).strip()
+            usb_source: int | str = (
+                int(source_text) if source_text.isdigit() else source_text
+            )
             for backend, backend_name in self._usb_backend_candidates():
                 cap = (
-                    cv2.VideoCapture(source_index)
+                    cv2.VideoCapture(usb_source)
                     if backend is None
-                    else cv2.VideoCapture(source_index, backend)
+                    else cv2.VideoCapture(usb_source, backend)
                 )
                 if cap is not None and cap.isOpened():
                     return cap, backend_name
@@ -315,14 +323,29 @@ class CameraCapture:
         if self.protocol == "file":
             return cv2.VideoCapture(self.source), "default"
 
+        timeout_params: list[int] = []
+        if hasattr(cv2, "CAP_PROP_OPEN_TIMEOUT_MSEC"):
+            timeout_params.extend([cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, 10000])
+        if hasattr(cv2, "CAP_PROP_READ_TIMEOUT_MSEC"):
+            timeout_params.extend([cv2.CAP_PROP_READ_TIMEOUT_MSEC, 5000])
+        if timeout_params:
+            try:
+                return cv2.VideoCapture(self.source, cv2.CAP_FFMPEG, timeout_params), "ffmpeg"
+            except TypeError:
+                pass
         return cv2.VideoCapture(self.source, cv2.CAP_FFMPEG), "ffmpeg"
 
     def connect(self) -> bool:
         """Establish connection to the camera source."""
+        cap: cv2.VideoCapture | None = None
         try:
-            self._cap, backend_name = self._open_capture()
+            if self._stop_event.is_set():
+                return False
+            cap, backend_name = self._open_capture()
 
-            if self._cap is None or not self._cap.isOpened():
+            if cap is None or not cap.isOpened():
+                if cap is not None:
+                    cap.release()
                 self._state.connected = False
                 self._state.error = f"Failed to open source: {self.source}"
                 logger.error(
@@ -334,31 +357,47 @@ class CameraCapture:
                 return False
 
             # Set timeouts to prevent frozen streams from blocking threads
-            self._cap.set(cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, 10000)
-            self._cap.set(cv2.CAP_PROP_READ_TIMEOUT_MSEC, 5000)
+            cap.set(cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, 10000)
+            cap.set(cv2.CAP_PROP_READ_TIMEOUT_MSEC, 5000)
 
             # Minimise internal OpenCV buffer to reduce stale-frame accumulation
-            self._cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+            cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
 
             if self.protocol == "usb":
                 fourcc = self._normalise_fourcc(self.usb_pixel_format)
                 if fourcc:
-                    self._cap.set(
+                    cap.set(
                         cv2.CAP_PROP_FOURCC,
                         cv2.VideoWriter_fourcc(*fourcc),
                     )
 
             # Set resolution for live sources
             if self.protocol != "file":
-                self._cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.resolution[0])
-                self._cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.resolution[1])
+                cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.resolution[0])
+                cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.resolution[1])
                 if self.protocol == "usb":
-                    self._cap.set(cv2.CAP_PROP_FPS, float(self.fps_target))
+                    cap.set(cv2.CAP_PROP_FPS, float(self.fps_target))
+
+            with self._cap_lock:
+                if self._stop_event.is_set():
+                    cap.release()
+                    self._state.connected = False
+                    return False
+                old_cap = self._cap
+                self._cap = cap
+                self._release_pending = False
+                if old_cap is not None and old_cap is not cap and self._active_readers == 0:
+                    old_cap.release()
 
             self._refresh_runtime_state(backend_name)
 
-            self._state.connected = True
-            self._state.error = None
+            with self._cap_lock:
+                if self._stop_event.is_set() or self._cap is not cap:
+                    if self._cap is cap and self._active_readers == 0:
+                        self._release_locked()
+                    return False
+                self._state.connected = True
+                self._state.error = None
             logger.info(
                 "camera.connected",
                 camera_id=self.camera_id,
@@ -369,6 +408,11 @@ class CameraCapture:
             return True
 
         except Exception as e:
+            if cap is not None and self._cap is not cap:
+                try:
+                    cap.release()
+                except Exception:
+                    pass
             self._state.connected = False
             self._state.error = str(e)
             logger.error("camera.connect_error", camera_id=self.camera_id, error=str(e))
@@ -380,7 +424,7 @@ class CameraCapture:
         Returns None if the frame should be skipped (fps decimation)
         or if the camera is disconnected.
         """
-        if self._cap is None or not self._state.connected:
+        if self._cap is None or not self._state.connected or self._stop_event.is_set():
             return None
 
         # FPS throttle: sleep until next frame interval to avoid busy-read loop.
@@ -396,32 +440,39 @@ class CameraCapture:
                     return None
                 now = time.monotonic()
 
-        cap = self._cap
-        if cap is None or not self._state.connected:
-            return None
-
-        ret, frame = cap.read()
-        # CRIT-05: Copy immediately to decouple from VideoCapture's internal buffer
-        if ret and frame is not None:
-            frame = frame.copy()
-        if not ret or frame is None:
-            # For video files: loop back to beginning instead of disconnecting
+        with self._cap_lock:
             cap = self._cap
-            if self.protocol == "file" and cap is not None and not self._stop_event.is_set():
-                cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
-                ret, frame = cap.read()
-                if ret and frame is not None:
-                    frame = frame.copy()
-                    logger.debug("camera.file_loop", camera_id=self.camera_id)
-                    # Fall through to normal processing
+            if cap is None or not self._state.connected or self._stop_event.is_set():
+                return None
+            self._active_readers += 1
+
+        try:
+            ret, frame = cap.read()
+            # CRIT-05: Copy immediately to decouple from VideoCapture's internal buffer
+            if ret and frame is not None:
+                frame = frame.copy()
+            if not ret or frame is None:
+                # For video files: loop back to beginning instead of disconnecting
+                if self.protocol == "file" and not self._stop_event.is_set():
+                    cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                    ret, frame = cap.read()
+                    if ret and frame is not None:
+                        frame = frame.copy()
+                        logger.debug("camera.file_loop", camera_id=self.camera_id)
+                        # Fall through to normal processing
+                    else:
+                        self._state.connected = False
+                        self._state.error = "Read failed"
+                        return None
                 else:
                     self._state.connected = False
                     self._state.error = "Read failed"
                     return None
-            else:
-                self._state.connected = False
-                self._state.error = "Read failed"
-                return None
+        finally:
+            with self._cap_lock:
+                self._active_readers -= 1
+                if self._active_readers == 0 and self._release_pending:
+                    self._release_locked()
 
         capture_monotonic_ts = time.monotonic()
         capture_wall_ts = time.time()
@@ -471,6 +522,7 @@ class CameraCapture:
             name=f"capture-{self.camera_id}",
             daemon=True,
         )
+        self._capture_thread = t
         t.start()
         logger.info("camera.capture_thread_started", camera_id=self.camera_id)
 
@@ -505,15 +557,15 @@ class CameraCapture:
             owner()
             return
         with self._reconnect_lock:
-            if self._reconnecting:
-                return  # already trying
+            if self._reconnecting or self._stop_event.is_set():
+                return  # already trying or stopping
             self._reconnecting = True
-
-        thread = threading.Thread(
-            target=self._reconnect_background,
-            name=f"reconnect-{self.camera_id}",
-            daemon=True,
-        )
+            thread = threading.Thread(
+                target=self._reconnect_background,
+                name=f"reconnect-{self.camera_id}",
+                daemon=True,
+            )
+            self._reconnect_thread = thread
         thread.start()
 
     def set_reconnect_handler(self, handler) -> None:
@@ -554,6 +606,9 @@ class CameraCapture:
                     break
 
                 if self.connect():
+                    if self._stop_event.is_set():
+                        self.release()
+                        break
                     logger.info(
                         "camera.reconnected",
                         camera_id=self.camera_id,
@@ -564,8 +619,12 @@ class CameraCapture:
                 # Exponential backoff, max 60 seconds
                 delay = min(delay * 2, 60.0)
         finally:
+            if self._stop_event.is_set():
+                self.release()
             with self._reconnect_lock:
                 self._reconnecting = False
+                if self._reconnect_thread is threading.current_thread():
+                    self._reconnect_thread = None
 
     def reconnect(self) -> bool:
         """Attempt to reconnect with exponential backoff (blocking).
@@ -608,16 +667,36 @@ class CameraCapture:
 
         return False
 
-    def release(self) -> None:
-        """Release the camera resource."""
+    def _release_locked(self) -> None:
+        """Release capture handle; caller must hold ``_cap_lock`` with 0 readers."""
+        self._release_pending = False
         if self._cap is not None:
             self._cap.release()
             self._cap = None
         self._state.connected = False
 
+    def release(self) -> None:
+        """Release the camera resource, deferring if a native read is in flight."""
+        with self._cap_lock:
+            self._state.connected = False
+            if self._active_readers > 0:
+                self._release_pending = True
+                return
+            self._release_locked()
+
     def stop(self) -> None:
         """Signal the camera to stop (used to break reconnection loops)."""
         self._stop_event.set()
+        for attr in ("_capture_thread", "_reconnect_thread"):
+            thread = getattr(self, attr, None)
+            if (
+                thread is not None
+                and thread.is_alive()
+                and thread is not threading.current_thread()
+            ):
+                thread.join(timeout=5.0)
+            if thread is None or not thread.is_alive():
+                setattr(self, attr, None)
         self.release()
 
     def __enter__(self):

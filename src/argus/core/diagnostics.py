@@ -7,6 +7,7 @@ threshold preview (DET-005).
 
 from __future__ import annotations
 
+import math
 import threading
 from collections import deque
 from dataclasses import dataclass, field
@@ -200,13 +201,19 @@ class DiagnosticsBuffer:
                 "new_threshold": new_threshold,
             }
 
-        would_alert = sum(1 for s in scores if s.anomaly_score >= new_threshold)
+        would_alert = sum(
+            1
+            for s in scores
+            if math.isfinite(s.anomaly_score) and s.anomaly_score >= new_threshold
+        )
         current_alerts = sum(1 for s in scores if s.was_alert)
 
         # Histogram: 10 buckets from 0.0-0.1, 0.1-0.2, ..., 0.9-1.0
         buckets = [0] * 10
         for s in scores:
-            idx = min(int(s.anomaly_score * 10), 9)
+            if not math.isfinite(s.anomaly_score):
+                continue
+            idx = max(0, min(int(s.anomaly_score * 10), 9))
             buckets[idx] += 1
 
         return {
