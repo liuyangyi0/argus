@@ -92,28 +92,37 @@ def _simulate(cmd, *, cwd, env, stdout, stderr, check, corrupt=None):
             result["isolation"] = dict(fast_pid=101, ai_pid=102)
         stress = dict(cores=int(env["LAB_CORES"]), duty=1.0)
         profile = cmd[cmd.index("--profile") + 1]
-        if profile in ("sustained", "focused"):
+        if profile in ("sustained", "focused", "partitioned"):
             stress["workload"] = "numpy-sin-f64"
-        if profile == "focused":
+        if profile in ("focused", "partitioned"):
             stress["pid"] = 103
+            stress["mask"] = "0xfff"
         if corrupt:
             corrupt(result, stress)
         folder = cwd / tag
         folder.mkdir()
         (folder / "result.json").write_text(json.dumps(result), encoding="utf8")
         (folder / "stress-plan.json").write_text(json.dumps(stress), encoding="utf8")
-        if profile == "focused" and job.startswith("S"):
+        if profile in ("focused", "partitioned") and job.startswith("S"):
             evidence = dict(fast_pid=101, load_pid=103, active_verified=True, gc_restored=True,
                             normal_restored=True, complete=True)
             (folder / "focus.json").write_text(json.dumps(evidence), encoding="utf8")
+        if profile == "partitioned" and job.startswith("S"):
+            parts = dict(fast_pid=101, ai_pid=102, fast_mask="0x3f000", ai_mask="0xc0000",
+                         camera_mask="0xff000", active_verified=True, restored=True,
+                         ai_restored=True, complete=True)
+            (folder / "partition.json").write_text(json.dumps(parts), encoding="utf8")
 
 
-@pytest.mark.parametrize("profile,cores", [("standard", 6), ("sustained", 5), ("focused", 6)])
+@pytest.mark.parametrize("profile,cores", [
+    ("standard", 6), ("sustained", 5), ("focused", 6), ("partitioned", 6),
+])
 def test_each_child_follows_its_own_preparation_and_manifest(lab, runner, profile, cores):
     args = []
-    if profile in ("sustained", "focused"):
+    if profile != "standard":
         (lab / "perf6_sustained.py").touch()
         (lab / "perf6_focus.py").touch()
+        (lab / "perf6_partition.py").touch()
         args = ["--profile", profile, "--cores", str(cores)]
     runner.side_effect = _simulate
     bench.main([*args, "C1", "S2"])
@@ -231,3 +240,39 @@ def test_focus_requires_restoration_evidence(lab, runner, key):
     with pytest.raises(RuntimeError, match="restoration"):
         bench.main(["--profile", "focused", "S1"])
     assert runner.call_count == 2
+
+
+@pytest.mark.parametrize("key,value", [
+    ("ai_pid", 101), ("fast_pid", 102), ("ai_mask", "0x30000"), ("camera_mask", "0xf"),
+    ("ai_restored", False), ("restored", False), ("fast_mask", "0x3f"),
+])
+def test_partition_check_rejects_wrong_ids_or_masks(lab, runner, key, value):
+    for filename in ("perf6_focus.py", "perf6_sustained.py", "perf6_partition.py"):
+        (lab / filename).touch()
+
+    def simulate(*args, **kwargs):
+        _simulate(*args, **kwargs)
+        evidence = lab / "postnextS1_0" / "partition.json"
+        if evidence.exists():
+            report = json.loads(evidence.read_bytes())
+            report[key] = value
+            evidence.write_text(json.dumps(report), encoding="utf8")
+
+    runner.side_effect = simulate
+    with pytest.raises(RuntimeError, match="partition"):
+        bench.main(["--profile", "partitioned", "S1"])
+    assert runner.call_count == 2
+
+
+def test_partitioned_worker_uses_importable_target(lab, monkeypatch):
+    launch = SimpleNamespace(ai_worker=None)
+    part = object()
+    monkeypatch.setitem(sys.modules, "launch6", launch)
+    monkeypatch.setitem(sys.modules, "run_perf6_benchmark", bench)
+    monkeypatch.setitem(sys.modules, "perf6_load", object())
+    monkeypatch.setitem(sys.modules, "perf6_partition", part)
+    monkeypatch.setattr(sys, "argv", [bench.__file__])
+    bench.runpy.run_path.side_effect = None
+    bench.main(["--profile", "partitioned", "--child", "S7-p", "postnextS7_0"])
+    assert launch.ai_worker is bench._pinned_ai
+    assert sys.modules["perf6_load"] is part

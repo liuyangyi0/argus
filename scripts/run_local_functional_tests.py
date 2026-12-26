@@ -28,7 +28,7 @@ UNIT_SUITES = {
         perf5_affinity perf5_motion perf5_orb perf5_resize perf5_schedule audit_scheduled_replay
         perf5_features perf5_graph perf5_priority perf5_reference
         perf6_ai perf6_frames perf6_load perf6_process perf6_scene audit_perf6
-        compare_perf6 perf6_sustained perf6_focus run_perf6_benchmark
+        compare_perf6 perf6_sustained perf6_focus perf6_partition run_perf6_benchmark
     """.split(),
     "platform": """
         analysis_task_storage analysis_tasks_api analysis_task_runtime frame_hub task_guidance
