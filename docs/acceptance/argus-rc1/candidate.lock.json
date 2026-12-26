@@ -1,0 +1,42 @@
+{
+  "archive": ".local-validation/candidates/ARGUS-RC1-20261225",
+  "candidate": "ARGUS-RC1-20261225",
+  "excluded_camera_ids": [
+    "new-camera-20261025",
+    "cam_01"
+  ],
+  "excluded_sessions": [
+    "01-train-3fe56cebc0ef49b1af3a444e1fc25f3c",
+    "02-calibration-2312246a2ce04697b7cd1b17ac421df5",
+    "02-calibration-d1925cc3e3cd457c9637138da8f2706b",
+    "02-calibration-e844de07b1584037b7b3d6cdcd70e287",
+    "03-heldout-normal-b9d372a793054cfca89a629d4afbb7d2",
+    "03-heldout-normal-c716395bb94e425aa49b4eca48b0a10a"
+  ],
+  "excluded_video_sha256": [
+    "042f7744d0a1bb47eeab94336412e0c3409d3eb4a637ffab1eadcd11a63bd3e8",
+    "8b0537e80c3be318d858716d192373a1ac218db07302135c455d54ec44d1617a",
+    "8e1884e456bb6ee19fdf9a193f154b79239d5f4772bda89a5254cfdb65eeccee",
+    "8e4ee8e0256281c631d15f3cc7f43411f05e7f575b7a4900af14abb493ebe285",
+    "be510680ea615ef84f151162b7d01169b8d779fe1bfd9a4e43a3687acd9f9129",
+    "c64bccb68fc1c64193ed0ed2d366fd988cc46e9a1ae5c8139248c751ea00d188",
+    "dab017cb494bb30318a4fad19bd5d983851515c6aa6cfaffbefd7d47d449631d",
+    "ffc253092bc4fa833cbfae98d2f7b70b166e3a51c685a025ae0abc8f6772fea5"
+  ],
+  "files": 850,
+  "model_file_sha256": "29fbd7bcd5edcbf98061359bf5cfae9e33ad4d401a69a2d3ea2ca4d7ef9d14ee",
+  "old_snapshot": {
+    "SHA256SUMS": "505ddfd761e5107f44b32b906be3c1ad8e01a40d37391e637fab87a4b2ba08cf",
+    "inference.zip": "a1605add3a05eed6ded6c6ef75cf4109e6eddfb9d2b3efe6b3a091639ebfa0a6",
+    "manifest.json": "8e601812c94cc68f5eb8e57462f0965478a1bd8d8c630df5d8aee405065ce49b",
+    "source.zip": "d46be253ba10553b9dc7f8fd9fc288711c9685e1c5c6544b713ea8f8ae78f567"
+  },
+  "release_approved": false,
+  "remote_files": 369,
+  "runtime_sha256": "bd99acfd27a3d3b71fb2c1ef64cadf0fd0d57ed0f26d2c1018f3a1ad7c377c12",
+  "sha256": {
+    "candidate.zip": "84b02b702423354a6c5cfe9c4653466dc4a5d52d3b2465c561c31971f49622f0",
+    "manifest.json": "68fc8f1432d625435265d7a2111ed29d957d1db86e69467361a797e5488f0b27"
+  },
+  "status": "FROZEN_OFFLINE_CANDIDATE"
+}
