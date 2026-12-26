@@ -74,7 +74,11 @@ class PersistentChangeCandidate:
 
 @dataclass
 class PersistentChangeResult:
-    """Per-frame persistent-change scorer output."""
+    """Per-frame persistent-change scorer output.
+
+    Candidates are qualified observations from this frame. Active tracks
+    also include pending changes and tracks retained across brief misses.
+    """
 
     ready: bool
     has_detection: bool = False
@@ -232,7 +236,8 @@ class PersistentChangeScorer:
         active_tracks = self._update_tracks(regions, ts)
         candidates = [
             track for track in active_tracks
-            if track.persistence_seconds >= self._min_persistence_seconds
+            if track.observed_this_frame
+            and track.persistence_seconds >= self._min_persistence_seconds
             and track.seen_frames >= self._min_persistence_frames
         ]
         candidates.sort(key=lambda item: item.score, reverse=True)
