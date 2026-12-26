@@ -55,8 +55,11 @@ def replay(tmp_path):
 
 
 def test_repeat_gate_preserves_report_and_requires_each_source(replay, capsys):
-    write, meta, *_ = replay
-    a, b = str(write("a")), str(write("b"))
+    write, meta, fast, slow, _ = replay
+    a = str(write("a"))
+    fast[0]["end"] += 0.001
+    slow[0]["end"] += 0.001
+    b = str(write("b"))
     assert main([a, b, "--require-stable"]) == 0
     assert json.loads(capsys.readouterr().out)["failures"] == []
     assert main([a, b, "--normal-regression"]) == 1
@@ -70,13 +73,45 @@ def test_repeat_gate_preserves_report_and_requires_each_source(replay, capsys):
     assert err.value.code == 2
 
 
+@pytest.mark.parametrize("flag", ["--require-stable", "--normal-regression"])
+@pytest.mark.parametrize("copied", ["fast", "slow", "both", "tag", "legacy"])
+def test_strict_gate_rejects_copied_evidence(replay, capsys, flag, copied):
+    write, meta, fast, slow, _ = replay
+    if copied != "legacy":
+        meta["args"] = {"tag": "trial-1"}
+    first = str(write("first"))
+    if copied not in ("legacy", "tag"):
+        meta["args"]["tag"] = "trial-2"
+    if copied in ("slow", "tag"):
+        fast[0]["end"] += 0.001
+    if copied in ("fast", "tag"):
+        slow[0]["end"] += 0.001
+    # Copying clocks with regenerated notification IDs still counts as a
+    # duplicate. A non-strict comparison remains available for inspection.
+    fast[3]["alerts"][0]["alert_id"] = "renamed"
+    slow[0]["alerts"][0]["alert_id"] = "also-renamed"
+    second = str(write("other"))
+    assert main([first, second]) == 0
+    capsys.readouterr()
+    assert main([first, second, flag]) == 1
+    failures = json.loads(capsys.readouterr().out)["failures"]
+    assert any("duplicate fast timings" in f for f in failures) == (copied in ("fast", "both", "legacy"))
+    assert any("duplicate slow timings" in f for f in failures) == (copied in ("slow", "both", "legacy"))
+    assert any("duplicate replay tag" in f for f in failures) == (copied == "tag")
+
+
 @pytest.mark.parametrize("key", ["slow_indices", "cuda_indices", "dropped", "period_s",
                                  "missing_ticks", "overflow", "groups", "notifications",
                                  "fast_notifications", "slow_notifications"])
 def test_regression_must_not_be_offset_by_other_runs(replay, key):
-    write, *_ = replay
-    a, b = audit(write("a")), audit(write("b"))
-    base = dict(a, run="control", schedule=None)
+    write, _, fast, slow, _ = replay
+    base = dict(audit(write("control")), schedule=None)
+    fast[0]["end"] += 0.001
+    slow[0]["end"] += 0.001
+    a = audit(write("a"))
+    fast[0]["end"] += 0.001
+    slow[0]["end"] += 0.001
+    b = audit(write("b"))
     assert not _repeat_failures([base, a, b], require_baseline=True)
     if key.endswith("_indices"):
         b[key] = b[key][1:]

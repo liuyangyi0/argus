@@ -7,8 +7,10 @@ source and model identities are paired. Notification rates assume normal footage
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
+import struct
 from bisect import bisect_left, bisect_right
 from dataclasses import dataclass
 from itertools import combinations
@@ -121,6 +123,8 @@ class _Trace:
 
     def __init__(self, policy: split._SlowPolicy):
         self.policy = policy
+        self.fast_clock = hashlib.sha256()
+        self.slow_clock = hashlib.sha256()
         self.slow_indices = []
         self.cuda_indices = []
         self.call_ms = []
@@ -146,10 +150,14 @@ class _Trace:
         if "slow_enqueued" in row:
             _require(isinstance(self.policy, _Scheduled), "missing schedule")
         self.policy.on_fast(row)
+        # Hash the measured clocks, not deterministic PTS or alert IDs. A
+        # renamed folder or reserialized JSON is still the same observation.
+        self.fast_clock.update(struct.pack(">Qdd", row["i"], row["start"], row["end"]))
         self._notifications(row)
 
     def on_slow(self, row: dict, previous_end: float) -> None:
         self.policy.on_slow(row, previous_end)
+        self.slow_clock.update(struct.pack(">Qdd", row["i"], row["start"], row["end"]))
         self._notifications(row)
         self.slow_indices.append(row["i"])
         self.wait_ms.append(1000 * (row["start"] - row["pts"]))
@@ -170,6 +178,9 @@ def audit(folder: Path, timelines: dict[str, bytes] | None = None) -> dict:
     elapsed = meta["elapsed"]
     span = json.loads((folder / "published.json").read_bytes())[-1][1]
     out.update(
+        run_tag=meta.get("args", {}).get("tag"),
+        fast_clock_sha256=trace.fast_clock.hexdigest(),
+        slow_clock_sha256=trace.slow_clock.hexdigest(),
         schedule=meta.get("schedule"), elapsed_s=elapsed, source_span_s=span,
         slow_indices=trace.slow_indices, cuda_indices=trace.cuda_indices,
         slow_wait_p95_ms=split._p95(trace.wait_ms),
@@ -213,6 +224,23 @@ def _repeat_failures(runs: list[dict], *, require_baseline: bool) -> list[str]:
     for group in groups.values():
         scheduled = [r for r in group if r["schedule"] is not None]
         baselines = [r for r in group if r["schedule"] is None]
+        seen = {}
+        for r in group:
+            fields = [("fast timings", r["fast_clock_sha256"]), ("slow timings", r["slow_clock_sha256"])]
+            # Legacy traces may predate args.tag. Their measured clocks still
+            # have to be independent in both lanes.
+            tag = r["run_tag"]
+            if tag is not None:
+                if isinstance(tag, str) and tag.strip():
+                    fields.append(("replay tag", tag.strip()))
+                else:
+                    errors.append(f"{r['run']}: invalid replay tag")
+            for field, value in fields:
+                key = field, value
+                if key in seen:
+                    errors.append(f"{r['run']}: duplicate {field} from {seen[key]}")
+                else:
+                    seen[key] = r["run"]
         if len(scheduled) < 2:
             errors.append(f"{group[0]['run']}: need two scheduled replays per source and model")
             continue
@@ -243,7 +271,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--fail-on-drop", action="store_true",
                         help="Return 1 for fast drops or scheduled FIFO overflows, keeping JSON.")
     parser.add_argument("--require-stable", action="store_true",
-                        help="Check repeated scheduled runs for complete coverage and identical "
+                        help="Check independent scheduled runs for complete coverage and identical "
                              "slow and CUDA frame selections per recording and model.")
     parser.add_argument("--normal-regression", action="store_true",
                         help="Also require an unscheduled reference for each known-negative "
