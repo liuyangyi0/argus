@@ -17,6 +17,15 @@ from pathlib import Path, PureWindowsPath
 
 ROOT = Path(__file__).resolve().parents[1]
 UNIT_SUITES = {
+    # Pure synthetic frames, simulated camera/notification services and trace
+    # validation. No recorded media, active model, GPU or network is required.
+    "continuity": """
+        source_runtime_read_recovery source_view_frame_accounting camera_watchdog_lifecycle
+        managed_scene_capture grayscale_translation fast_motion_pixel_support
+        temporal_foreground_equivalence persistent_observations
+        webhook_halfopen_dispatch alert_disposition_consistency labeling_training_scope
+        smoke_validation_isolation rc1_acceptance audit_split_replay audit_fast_pressure
+    """.split(),
     "platform": """
         analysis_task_storage analysis_tasks_api analysis_task_runtime frame_hub task_guidance
         analysis_task_manager analysis_task_adversarial task_platform_storage

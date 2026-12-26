@@ -178,12 +178,22 @@ def audit(folder: Path, *, fps: float = 60) -> dict:
     }
 
 
-if __name__ == "__main__":
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("runs", nargs="+", type=Path)
     parser.add_argument("--fps", type=float, default=60)
-    args = parser.parse_args()
+    parser.add_argument(
+        "--fail-on-drop", action="store_true",
+        help="Keep the JSON report but return status 1 if any run lost frames.",
+    )
+    args = parser.parse_args(argv)
     try:
-        print(json.dumps([audit(d, fps=args.fps) for d in args.runs], indent=2, allow_nan=False))
+        results = [audit(d, fps=args.fps) for d in args.runs]
+        print(json.dumps(results, indent=2, allow_nan=False))
     except (OSError, TypeError, ValueError, KeyError, IndexError) as exc:
         parser.error(str(exc))
+    return int(args.fail_on_drop and any(row["loss_count"] for row in results))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

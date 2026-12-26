@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from scripts.audit_fast_pressure import audit
+from scripts.audit_fast_pressure import audit, main
 
 
 @pytest.fixture
@@ -61,6 +61,24 @@ def test_time_partition_and_resource_weighting(sample):
     assert out["host"]["cpu_pct"] == 48
     assert out["prediction_coverage_pct"] == 78.571
     assert out["max_prediction_gap_ms"] == 90
+
+
+def test_explicit_zero_loss_gate_preserves_report(sample, tmp_path, capsys):
+    data, write = sample
+    write()
+    args = [str(tmp_path), "--fps", "10"]
+    assert main(args) == 0
+    before = json.loads(capsys.readouterr().out)
+    assert main([*args, "--fail-on-drop"]) == 1
+    assert json.loads(capsys.readouterr().out) == before
+    data["result.json"].update(dropped=[], fast_frames=4)
+    data["timings.jsonl"].insert(2, dict(
+        i=2, pts=0.2, prep_start=0.22, prep_end=0.27, start=0.32, end=0.33,
+        fast_called=False, q=1, alerts=[], stages={},
+    ))
+    write()
+    assert main([*args, "--fail-on-drop"]) == 0
+    assert json.loads(capsys.readouterr().out)[0]["loss_count"] == 0
 
 
 @pytest.mark.parametrize("file,index,field,value", [
