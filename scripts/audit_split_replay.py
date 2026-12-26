@@ -3,15 +3,21 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
+import struct
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
 
-def _lines(path: Path) -> list[dict[str, Any]]:
+def _lines(path: Path) -> Iterator[dict[str, Any]]:
     with path.open(encoding="utf-8-sig") as stream:
-        return [json.loads(line) for line in stream]
+        for line_number, line in enumerate(stream, 1):
+            row = json.loads(line)
+            _require(isinstance(row, dict), f"invalid row {path.name}:{line_number}")
+            yield row
 
 
 def _require(ok: bool, message: str) -> None:
@@ -20,101 +26,199 @@ def _require(ok: bool, message: str) -> None:
 
 
 def _p95(values: list[float]) -> float:
-    return round(sorted(values)[math.ceil(len(values) * 0.95) - 1], 3)
+    values.sort()
+    return round(values[math.ceil(len(values) * 0.95) - 1], 3)
+
+
+def _number(value: Any) -> bool:
+    return type(value) in (int, float) and math.isfinite(value)
+
+
+def _check_row(name: str, row: dict[str, Any], pub: list, previous_end: float) -> int:
+    i = row["i"]
+    _require(type(i) is int and 0 <= i < len(pub), f"invalid {name} frame ID")
+    _require(
+        all(_number(row[k]) for k in ("pts", "start", "end"))
+        and row["pts"] == pub[i][1]
+        and max(previous_end, pub[i][2]) <= row["start"] <= row["end"],
+        f"{name} clock mismatch at {i}",
+    )
+    if "ms" in row:
+        _require(
+            _number(row["ms"])
+            and math.isclose(row["ms"], 1000 * (row["end"] - row["start"]), abs_tol=1e-3),
+            f"{name} duration mismatch at {i}",
+        )
+    _require(isinstance(row["alerts"], list), f"invalid {name} alerts at {i}")
+    for event in row["alerts"]:
+        _require(
+            isinstance(event, dict)
+            and type(event["frame_number"]) is int and event["frame_number"] == i
+            and isinstance(event["detection_type"], str) and bool(event["detection_type"])
+            and (event["detection_type"] == "projectile") == (name == "fast"),
+            f"misattributed {name} notification at {i}",
+        )
+    return i
 
 
 def audit(folder: Path) -> dict[str, Any]:
     """Check conservation of frames and work, including skipped and coalesced inputs."""
+    return _audit(folder, {})
+
+
+def _audit(folder: Path, timelines: dict[str, bytes]) -> dict[str, Any]:
     meta = json.loads((folder / "result.json").read_bytes())
+    _require(isinstance(meta, dict), "invalid replay metadata")
     _require(meta["complete"] is True and meta["eof"] is True, "incomplete replay")
+    for key in ("video_sha256", "model_sha256"):
+        digest = meta[key]
+        _require(
+            isinstance(digest, str) and len(digest) == 64
+            and all(c in "0123456789abcdef" for c in digest.lower()),
+            f"invalid {key}",
+        )
+    _require(isinstance(meta["gpu"], str) and bool(meta["gpu"].strip()), "missing GPU")
+    for key in (
+        "input_frames", "fast_frames", "fast_called", "slow_frames", "slow_offered",
+        "slow_replaced", "fast_alerts", "slow_alerts", "peak_q", "capacity", "cuda_views",
+    ):
+        _require(type(meta[key]) is int and meta[key] >= 0, f"invalid count: {key}")
     _require(
         meta["backend"] == {"expected": "torch-cuda", "actual": "torch-cuda"},
         "expected a verified torch-cuda run",
     )
     pub = json.loads((folder / "published.json").read_bytes())
+    _require(isinstance(pub, list), "invalid publication log")
     n = len(pub)
     _require(n > 0 and n == meta["input_frames"], "input count mismatch")
-    last_pts = 0.0
-    for i, (index, pts, published) in enumerate(pub):
+    timeline = hashlib.sha256()
+    for i, item in enumerate(pub):
+        _require(isinstance(item, list) and len(item) == 3, f"invalid publication at {i}")
+        index, pts, published = item
         _require(
-            i == index and math.isfinite(pts) and pts >= last_pts and math.isfinite(published),
+            type(index) is int and i == index and _number(pts) and _number(published)
+            and (pts == 0 if i == 0 else pts > pub[i - 1][1])
+            and published >= pts and (i == 0 or published >= pub[i - 1][2]),
             f"invalid publication at {i}",
         )
-        last_pts = pts
-    fast = _lines(folder / "timings.jsonl")
-    slow = _lines(folder / "slow.jsonl")
+        timeline.update(struct.pack(">d", pts))
+    # Same source must retain its original variable-rate timestamps across runs.
+    expected = timelines.setdefault(meta["video_sha256"].lower(), timeline.digest())
+    _require(timeline.digest() == expected, f"source PTS changed in {folder.name}")
     lost = meta["dropped"]
-    _require(lost == sorted(set(lost)) and all(0 <= i < n for i in lost), "invalid dropped IDs")
-    missing = set(lost)
     _require(
-        [r["i"] for r in fast] == [i for i in range(n) if i not in missing]
-        and len(fast) == meta["fast_frames"] > 0,
+        isinstance(lost, list) and all(type(i) is int and 0 <= i < n for i in lost)
+        and lost == sorted(set(lost)),
+        "invalid dropped IDs",
+    )
+    missing = set(lost)
+    _require(0 < meta["peak_q"] <= meta["capacity"], "invalid queue watermark")
+    expected_frames = (i for i in range(n) if i not in missing)
+    # Bounds on when each frame could have left the one-slot slow queue.
+    offered: dict[int, tuple[float, float]] = {}
+    last_offer = superseded = None
+    fast_ms, wait_ms, slow_ms = [], [], []
+    fast_end = 0.0
+    called = fast_alerts = 0
+    for row in _lines(folder / "timings.jsonl"):
+        i = _check_row("fast", row, pub, fast_end)
+        _require(i == next(expected_frames, None), "fast frame accounting mismatch")
+        _require(type(row["q"]) is int and 0 <= row["q"] <= meta["peak_q"], "invalid queue depth")
+        _require(
+            type(row["fast_called"]) is bool and type(row["pass_slow"]) is bool,
+            f"invalid fast routing at {i}",
+        )
+        if "decode_start" in row or "decoded" in row:
+            _require(
+                _number(row.get("decode_start")) and _number(row.get("decoded"))
+                and pub[i][2] <= row["decode_start"] <= row["decoded"] <= row["start"],
+                f"decode clock mismatch at {i}",
+            )
+        # An offer occurs after its fast end and before the next fast start.
+        # Only that next start proves the previous pending frame was displaced
+        # if the slow worker was still busy. Its actual dequeue time is unknown.
+        if superseded is not None:
+            offered[superseded] = (offered[superseded][0], row["start"])
+            superseded = None
+        if row["pass_slow"]:
+            superseded, last_offer = last_offer, i
+            offered[i] = (row["end"], math.inf)
+        fast_end = row["end"]
+        called += row["fast_called"]
+        fast_alerts += len(row["alerts"])
+        fast_ms.append(1000 * (fast_end - row["pts"]))
+        wait_ms.append(1000 * (row["start"] - row["pts"]))
+    _require(
+        next(expected_frames, None) is None and len(fast_ms) == meta["fast_frames"] > 0,
         "fast frame accounting mismatch",
     )
-    _require(0 < meta["peak_q"] <= meta["capacity"], "invalid queue watermark")
-    _require(all(0 <= r["q"] <= meta["peak_q"] for r in fast), "invalid queue depth")
-    offered = {r["i"] for r in fast if r["pass_slow"]}
-    chosen = [r["i"] for r in slow]
+    _require(fast_alerts == meta["fast_alerts"], "fast notification count mismatch")
+    _require(
+        _number(meta["fast_elapsed"]) and fast_end == meta["fast_elapsed"] > 0
+        and called == meta["fast_called"] > 0,
+        "fast totals",
+    )
+
+    slow_end = 0.0
+    chosen = -1
+    views = slow_alerts = 0
+    for row in _lines(folder / "slow.jsonl"):
+        i = _check_row("slow", row, pub, slow_end)
+        _require(i > chosen and i in offered, f"unexpected slow frame at {i}")
+        earliest_offer, latest_dequeue = offered[i]
+        _require(row["start"] >= earliest_offer, f"slow frame started before fast completion at {i}")
+        _require(slow_end <= latest_dequeue, f"slow frame already replaced at {i}")
+        chosen = i
+        slow_end = row["end"]
+        slow_ms.append(1000 * (slow_end - row["pts"]))
+        slow_alerts += len(row["alerts"])
+        # The RC1 pyramid uses 28 views per inference. Some frames skip the model.
+        calls = row["calls"]
+        _require(
+            isinstance(calls, list) and type(row["views"]) is int and row["views"] == 28 * len(calls)
+            and all(
+                isinstance(c, list) and len(c) == 3 and _number(c[0]) and c[0] >= 0
+                and c[1] is False and _number(c[2]) for c in calls
+            )
+            and sum(c[0] for c in calls) <= 1000 * (slow_end - row["start"]) + 1e-3,
+            f"incomplete CUDA inference at {i}",
+        )
+        views += row["views"]
+    # The single pending slot is drained at EOF. No later frame can replace
+    # the last offer, even when the final source frame was dropped or bypassed.
     _require(
         len(offered) == meta["slow_offered"]
-        and chosen == sorted(set(chosen))
-        and set(chosen) <= offered
-        and len(chosen) == meta["slow_frames"] > 0
-        and len(offered) - len(chosen) == meta["slow_replaced"],
+        and len(slow_ms) == meta["slow_frames"] > 0
+        and len(offered) - len(slow_ms) == meta["slow_replaced"]
+        and chosen == last_offer,
         "slow frame accounting mismatch",
     )
-    for name, rows in (("fast", fast), ("slow", slow)):
-        previous = 0.0
-        alerts = 0
-        for r in rows:
-            i = r["i"]
-            _require(
-                r["pts"] == pub[i][1]
-                and max(previous, pub[i][2]) <= r["start"] <= r["end"]
-                and math.isfinite(r["end"]),
-                f"{name} clock mismatch at {i}",
-            )
-            previous = r["end"]
-            for event in r["alerts"]:
-                _require(
-                    event["frame_number"] == i
-                    and (event["detection_type"] == "projectile") == (name == "fast"),
-                    f"misattributed {name} notification at {i}",
-                )
-                alerts += 1
-        _require(alerts == meta[f"{name}_alerts"], f"{name} notification count mismatch")
-
-    elapsed = fast[-1]["end"]
-    called = sum(r["fast_called"] for r in fast)
-    _require(elapsed == meta["fast_elapsed"] > 0 and called == meta["fast_called"], "fast totals")
-    views = sum(r["views"] for r in slow)
+    _require(slow_alerts == meta["slow_alerts"], "slow notification count mismatch")
     _require(views == meta["cuda_views"] > 0, "CUDA view total mismatch")
-    for r in slow:
-        # RC1 pyramid of 28 views per inference. Calibration frames may have zero calls.
-        _require(
-            r["views"] == 28 * len(r["calls"]) and all(c[1] is False for c in r["calls"]),
-            f"incomplete CUDA inference at {r['i']}",
-        )
+    _require(
+        _number(meta.get("elapsed")) and meta["elapsed"] >= max(fast_end, slow_end, pub[-1][2]),
+        "replay ended before all work finished",
+    )
     return {
         "run": folder.name,
         "source_sha256": meta["video_sha256"],
         "model_sha256": meta["model_sha256"],
         "gpu": meta["gpu"],
         "input": n,
-        "received": len(fast),
-        "guard_skipped": len(fast) - called,
+        "received": len(fast_ms),
+        "guard_skipped": len(fast_ms) - called,
         "fast_called": called,
-        "fast_fps": round(called / elapsed, 4),
+        "fast_fps": round(called / fast_end, 4),
         "dropped": len(lost),
         "drop_pct": round(len(lost) * 100 / n, 5),
         "peak_queue": meta["peak_q"],
         "capacity": meta["capacity"],
-        "fast_p95_ms": _p95([(r["end"] - r["pts"]) * 1000 for r in fast]),
-        "wait_p95_ms": _p95([(r["start"] - r["pts"]) * 1000 for r in fast]),
+        "fast_p95_ms": _p95(fast_ms),
+        "wait_p95_ms": _p95(wait_ms),
         "slow_offered": len(offered),
-        "slow_consumed": len(slow),
+        "slow_consumed": len(slow_ms),
         "slow_replaced": meta["slow_replaced"],
-        "slow_p95_ms": _p95([(r["end"] - r["pts"]) * 1000 for r in slow]),
+        "slow_p95_ms": _p95(slow_ms),
         "cuda_calls": views // 28,
         "fast_notifications": meta["fast_alerts"],
         "slow_notifications": meta["slow_alerts"],
@@ -126,10 +230,12 @@ def main() -> None:
     parser.add_argument("runs", type=Path, nargs="+")
     args = parser.parse_args()
     try:
-        result = [audit(folder) for folder in args.runs]
-    except (OSError, ValueError, IndexError, KeyError, TypeError) as error:
+        timelines: dict[str, bytes] = {}
+        result = [_audit(folder, timelines) for folder in args.runs]
+        output = json.dumps(result, indent=2, allow_nan=False)
+    except (OSError, ValueError, OverflowError, IndexError, KeyError, TypeError) as error:
         parser.error(str(error))
-    print(json.dumps(result, indent=2, allow_nan=False))
+    print(output)
 
 
 if __name__ == "__main__":
