@@ -22,6 +22,8 @@ import cv2
 import numpy as np
 import structlog
 
+from argus.preprocessing.translation import translate_frame
+
 logger = structlog.get_logger()
 
 
@@ -51,6 +53,8 @@ class PhaseCorrelator:
         max_shift_px: float = 5.0,
         downsample: int = 4,
         ref_update_interval_s: float = 60.0,
+        *,
+        fast_gray: bool = False,
     ) -> None:
         if max_shift_px <= 0:
             raise ValueError(f"max_shift_px must be positive, got {max_shift_px}")
@@ -64,6 +68,7 @@ class PhaseCorrelator:
         self.max_shift_px = float(max_shift_px)
         self.downsample = int(downsample)
         self.ref_update_interval_s = float(ref_update_interval_s)
+        self.fast_gray = fast_gray
 
         self._ref_small: np.ndarray | None = None
         self._hanning: np.ndarray | None = None
@@ -165,13 +170,7 @@ class PhaseCorrelator:
             )
             return frame, (dx, dy)
 
-        h, w = frame.shape[:2]
-        translation = np.float64([[1.0, 0.0, -dx], [0.0, 1.0, -dy]])
-        aligned = cv2.warpAffine(
-            frame, translation, (w, h),
-            flags=cv2.INTER_LINEAR,
-            borderMode=cv2.BORDER_REPLICATE,
-        )
+        aligned = translate_frame(frame, dx, dy, fast_gray=self.fast_gray)
         return aligned, (dx, dy)
 
     def _downsample_gray(self, frame: np.ndarray) -> np.ndarray:
