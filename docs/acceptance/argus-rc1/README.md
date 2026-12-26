@@ -4,7 +4,8 @@
 
 | 需要回答的问题 | 入口 |
 |---|---|
-| 最新压力测试能否保持零丢帧、按期首报和误报不增加 | [PERF4 连续检测复验](continuity.md) · [6 轮逐段结果](continuity34.csv) |
+| 加入可控 CPU 压力后，快速检测与慢通道能否反复保持稳定 | [PERF5 压力和取帧复验](perf5.md) · [12 轮快速物品](pressure5.csv) · [22 次正常回放](office5.csv) · [34 段首报](performance34.csv) |
+| 上一轮能否保持零丢帧、按期首报和误报不增加 | [PERF4 连续检测复验](continuity.md) · [6 轮逐段结果](continuity34.csv) |
 | 快速通道此前怎样验证 | [GPU 回放、丢帧与误报复核](split-replay.md) · [34 段逐项结果](comparison34.csv) |
 | 哪些算法实际工作，服务和实验有什么差别 | [技术架构、模块分工与已知风险](architecture.md) |
 | 各阶段改了什么，哪些数字可比较 | [测试证据、原始记录与限制](evidence.md) |
