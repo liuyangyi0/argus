@@ -9,7 +9,7 @@ import math
 import struct
 from collections.abc import Iterator
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 
 def _lines(path: Path) -> Iterator[dict[str, Any]]:
@@ -66,8 +66,59 @@ def audit(folder: Path) -> dict[str, Any]:
     return _audit(folder, {})
 
 
+class _SlowPolicy(Protocol):
+    """Only the handoff policy differs between split-lane replay formats."""
+
+    def on_fast(self, row: dict) -> None: ...
+    def on_slow(self, row: dict, previous_end: float) -> None: ...
+    def verify(self, meta: dict) -> None: ...
+
+
+class _LatestOnly:
+    """Bounds on when each frame could have left a single pending slot."""
+
+    def __init__(self):
+        self.offered: dict[int, tuple[float, float]] = {}
+        self.last_offer = self.superseded = None
+        self.chosen = -1
+
+    def on_fast(self, row: dict) -> None:
+        # An offer occurs after its fast end and before the next fast start.
+        # Only that next start proves the previous pending frame was displaced
+        # if the slow worker was still busy. Its actual dequeue time is unknown.
+        if self.superseded is not None:
+            first, _ = self.offered[self.superseded]
+            self.offered[self.superseded] = (first, row["start"])
+            self.superseded = None
+        if row["pass_slow"]:
+            self.superseded, self.last_offer = self.last_offer, row["i"]
+            self.offered[row["i"]] = (row["end"], math.inf)
+
+    def on_slow(self, row: dict, previous_end: float) -> None:
+        i = row["i"]
+        _require(i in self.offered, f"unexpected slow frame at {i}")
+        earliest_offer, latest_dequeue = self.offered[i]
+        _require(row["start"] >= earliest_offer, f"slow frame started before fast completion at {i}")
+        _require(previous_end <= latest_dequeue, f"slow frame already replaced at {i}")
+        self.chosen = i
+
+    def verify(self, meta: dict) -> None:
+        # No later offer can replace the last pending slot before EOF.
+        _require(
+            len(self.offered) - meta["slow_frames"] == meta["slow_replaced"]
+            and self.chosen == self.last_offer,
+            "slow frame accounting mismatch",
+        )
+
+
 def _audit(folder: Path, timelines: dict[str, bytes]) -> dict[str, Any]:
     meta = json.loads((folder / "result.json").read_bytes())
+    return _audit_lanes(folder, timelines, meta, _LatestOnly())
+
+
+def _audit_lanes(
+    folder: Path, timelines: dict[str, bytes], meta: dict, policy: _SlowPolicy,
+) -> dict[str, Any]:
     _require(isinstance(meta, dict), "invalid replay metadata")
     _require(meta["complete"] is True and meta["eof"] is True, "incomplete replay")
     # Early split runners omitted 'sampled' but recorded the source stride.
@@ -120,9 +171,7 @@ def _audit(folder: Path, timelines: dict[str, bytes]) -> dict[str, Any]:
     missing = set(lost)
     _require(0 < meta["peak_q"] <= meta["capacity"], "invalid queue watermark")
     expected_frames = (i for i in range(n) if i not in missing)
-    # Bounds on when each frame could have left the one-slot slow queue.
-    offered: dict[int, tuple[float, float]] = {}
-    last_offer = superseded = None
+    offered = 0
     fast_ms, wait_ms, slow_ms = [], [], []
     fast_end = 0.0
     called = fast_alerts = 0
@@ -152,15 +201,8 @@ def _audit(folder: Path, timelines: dict[str, bytes]) -> dict[str, Any]:
                 and pub[i][2] <= row["decode_start"] <= row["decoded"] <= row["start"],
                 f"decode clock mismatch at {i}",
             )
-        # An offer occurs after its fast end and before the next fast start.
-        # Only that next start proves the previous pending frame was displaced
-        # if the slow worker was still busy. Its actual dequeue time is unknown.
-        if superseded is not None:
-            offered[superseded] = (offered[superseded][0], row["start"])
-            superseded = None
-        if row["pass_slow"]:
-            superseded, last_offer = last_offer, i
-            offered[i] = (row["end"], math.inf)
+        policy.on_fast(row)
+        offered += row["pass_slow"]
         fast_end = row["end"]
         called += row["fast_called"]
         fast_alerts += len(row["alerts"])
@@ -182,10 +224,8 @@ def _audit(folder: Path, timelines: dict[str, bytes]) -> dict[str, Any]:
     views = slow_alerts = 0
     for row in _lines(folder / "slow.jsonl"):
         i = _check_row("slow", row, pub, slow_end)
-        _require(i > chosen and i in offered, f"unexpected slow frame at {i}")
-        earliest_offer, latest_dequeue = offered[i]
-        _require(row["start"] >= earliest_offer, f"slow frame started before fast completion at {i}")
-        _require(slow_end <= latest_dequeue, f"slow frame already replaced at {i}")
+        _require(i > chosen, f"unexpected slow frame at {i}")
+        policy.on_slow(row, slow_end)
         chosen = i
         slow_end = row["end"]
         slow_ms.append(1000 * (slow_end - row["pts"]))
@@ -202,15 +242,11 @@ def _audit(folder: Path, timelines: dict[str, bytes]) -> dict[str, Any]:
             f"incomplete CUDA inference at {i}",
         )
         views += row["views"]
-    # The single pending slot is drained at EOF. No later frame can replace
-    # the last offer, even when the final source frame was dropped or bypassed.
     _require(
-        len(offered) == meta["slow_offered"]
-        and len(slow_ms) == meta["slow_frames"] > 0
-        and len(offered) - len(slow_ms) == meta["slow_replaced"]
-        and chosen == last_offer,
+        offered == meta["slow_offered"] and len(slow_ms) == meta["slow_frames"] > 0,
         "slow frame accounting mismatch",
     )
+    policy.verify(meta)
     _require(slow_alerts == meta["slow_alerts"], "slow notification count mismatch")
     _require(views == meta["cuda_views"] > 0, "CUDA view total mismatch")
     _require(
@@ -233,7 +269,7 @@ def _audit(folder: Path, timelines: dict[str, bytes]) -> dict[str, Any]:
         "capacity": meta["capacity"],
         "fast_p95_ms": _p95(fast_ms),
         "wait_p95_ms": _p95(wait_ms),
-        "slow_offered": len(offered),
+        "slow_offered": offered,
         "slow_consumed": len(slow_ms),
         "slow_replaced": meta["slow_replaced"],
         "slow_p95_ms": _p95(slow_ms),
