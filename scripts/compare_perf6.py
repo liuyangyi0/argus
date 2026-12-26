@@ -99,7 +99,8 @@ def _summary(tag, clip, result):
     return row
 
 
-def compare(root: Path, control: str, *candidates: str) -> dict:
+def compare(root: Path, control: str, *candidates: str, details: dict | None = None) -> dict:
+    """Compare repeats, optionally retaining audited lane results for CSV export."""
     tags = (control, *candidates)
     _require(len(candidates) >= 2 and len(set(tags)) == len(tags)
              and all(re.fullmatch(r"[A-Za-z0-9]+", t) for t in tags),
@@ -178,6 +179,8 @@ def compare(root: Path, control: str, *candidates: str) -> dict:
             seen_fast.add(fast)
             seen_ai.add(ai)
             row = _summary(tag, clip, result)
+            if details is not None:
+                details[name] = result
             runs.append(row)
             if j == 0:
                 baseline = row

@@ -1,11 +1,13 @@
 """End-to-end comparisons with synthetic PERF5S and PERF6 traces."""
 
+import csv
+import hashlib
 import json
 
 import pytest
 from test_audit_perf6 import _case, _partitioned_case, _write
 
-from scripts import check_fast_pass_regression, compare_perf6
+from scripts import check_fast_pass_regression, compare_perf6, export_perf6
 
 
 def _event(row, kind, group):
@@ -182,3 +184,95 @@ def test_sustained_load_profile_and_invalid_isolation(tmp_path, trials):
     with pytest.raises(SystemExit) as err:
         compare_perf6.main([str(tmp_path), "C1", "S1", "S2"])
     assert err.value.code == 2
+
+
+def _csv_rows(path):
+    with path.open(encoding="utf8", newline="") as source:
+        return list(csv.DictReader(source))
+
+
+@pytest.fixture
+def export_trials(trials):
+    cases, update = trials
+    # The basic fixture reuses the same simulated clock for A and B.
+    for tag in ("C1", "S1", "S2"):
+        cases[tag, "B"]["timings.jsonl"][0]["end"] += 0.0004
+        cases[tag, "B"]["slow.jsonl"][0]["end"] -= 0.0004
+        update(tag, "B")
+    return cases, update
+
+
+def test_export_retains_failed_runs_and_raw_evidence(tmp_path, export_trials):
+    cases, update = export_trials
+    fast = cases["S2", "pressure"]["timings.jsonl"]
+    fast[2]["alerts"] = []
+    fast[3]["alerts"] = [_event(fast[3], "projectile", "0")]
+    update("S2", "pressure")
+
+    dest = tmp_path / "reports"
+    assert export_perf6.export(tmp_path, dest, [["C1", "S1", "S2"]]) is False
+    pressure = _csv_rows(dest / "pressure6.csv")
+    assert {(r["tag"], int(r["matched"]), int(r["on_time"])) for r in pressure} == {
+        ("C1", 0, 0), ("S1", 34, 34), ("S2", 34, 33),
+    }
+    assert all(int(r["drops"]) == 0 and float(r["source_fps"]) >= 60
+               and float(r["input_late_p95_ms"]) == 0 for r in pressure)
+    normal = _csv_rows(dest / "normal6.csv")
+    assert len(normal) == 6
+    assert {(r["tag"], r["clip"]) for r in normal} == set(cases) - {
+        (t, "pressure") for t in ("C1", "S1", "S2")
+    }
+    assert all(r["alert_frames"] == "2|121" and r["alert_groups"] == "1|1"
+               and r["alert_types"] == "persistent_change|persistent_change" for r in normal)
+
+    rows = _csv_rows(dest / "passes6.csv")
+    passes = {(r["tag"], r["event"]): r for r in rows}
+    assert len(passes) == len(rows) == 3 * 34
+    assert sum(int(r["annotated"]) for r in rows) == 3 * 336
+    assert all(int(r["dropped"]) == 0 for r in rows)
+    lost, hit, late = (passes[t, "0"] for t in ("C1", "S1", "S2"))
+    assert lost["status"] == "lost" and lost["first_match"] == lost["delay_ms"] == ""
+    assert hit["status"] == "retained" and hit["first_match"] == hit["deadline"] == "2"
+    assert late["status"] == "late" and late["first_match"] == "3" and late["deadline"] == "2"
+    assert float(late["delay_ms"]) == pytest.approx(21.667, abs=0.001)
+
+    runs = json.loads((dest / "evidence-6.json").read_bytes())["runs"]
+    assert len(runs) == len(cases)
+    for key in cases:
+        path = compare_perf6._directory(tmp_path, *key)
+        for name in ("result.json", "timings.jsonl"):
+            assert runs[path.name][name] == hashlib.sha256((path / name).read_bytes()).hexdigest()
+
+
+def test_export_invalid_last_run_leaves_no_partial_report(tmp_path, export_trials):
+    cases, update = export_trials
+    cases["S2", "B"]["slow.jsonl"][-1]["pid"] = 11
+    update("S2", "B")
+    dest = tmp_path / "reports"
+    with pytest.raises(ValueError):
+        export_perf6.export(tmp_path, dest, [["C1", "S1", "S2"]])
+    assert not dest.exists()
+
+
+def test_export_rejects_duplicate_timing_files_between_clips(tmp_path, trials):
+    dest = tmp_path / "reports"
+    with pytest.raises(ValueError, match="repeated timing"):
+        export_perf6.export(tmp_path, dest, [["C1", "S1", "S2"]])
+    assert not dest.exists()
+
+
+def test_export_rejects_reused_trial_labels_across_groups(tmp_path, export_trials):
+    dest = tmp_path / "reports"
+    with pytest.raises(ValueError):
+        export_perf6.export(tmp_path, dest, [["C1", "S1", "S2"], ["C1", "S2", "S1"]])
+    assert not dest.exists()
+
+
+def test_export_refuses_to_overwrite_existing_directory(tmp_path, export_trials):
+    dest = tmp_path / "reports"
+    dest.mkdir()
+    existing = dest / "normal6.csv"
+    existing.write_bytes(b"earlier report")
+    with pytest.raises(FileExistsError):
+        export_perf6.export(tmp_path, dest, [["C1", "S1", "S2"]])
+    assert list(dest.iterdir()) == [existing] and existing.read_bytes() == b"earlier report"
