@@ -271,6 +271,11 @@ class FastMotionDetector:
         scale: float,
         timestamp: float,
     ) -> tuple[list[FastMotionCandidate], np.ndarray, list[dict] | None]:
+        if not cv2.countNonZero(mask):
+            # Preserve the distinction between a valid miss and a scene break.
+            self._prune_inactive_track_histories([])
+            return [], np.zeros_like(mask), [] if self._review_floor is not None else None
+
         frame_h, frame_w = frame_shape
         inv_scale = 1.0 / max(scale, 1e-6)
         # The connected-component area limits and morphological kernel already
@@ -283,7 +288,7 @@ class FastMotionDetector:
         num_labels, labels, stats, centroids = cv2.connectedComponentsWithStats(
             mask, connectivity=8,
         )
-        _raw_count, raw_labels = cv2.connectedComponents(raw_mask, connectivity=8)
+        raw_labels = None
         accepted_with_labels: list[tuple[FastMotionCandidate, int]] = []
         weaker: list[FastMotionCandidate] = []
 
@@ -310,12 +315,13 @@ class FastMotionDetector:
             if score_streak < self._min_streak_length_px and score_area < self._min_area_px * 4:
                 continue
 
-            label_mask = labels == label
-            raw_support = label_mask & (raw_mask > 0)
+            # Keep global connectivity and label order. Only visit pixels inside
+            # the component's bounding rectangle for per-candidate reductions.
+            roi = (slice(y, y + h), slice(x, x + w))
+            label_mask = labels[roi] == label
+            raw_support = label_mask & (raw_mask[roi] > 0)
             motion_support = raw_support if np.any(raw_support) else label_mask
-            mean_motion = float(motion[motion_support].mean()) / 255.0
-            raw_components = np.unique(raw_labels[raw_support])
-            fragment_count = int(np.count_nonzero(raw_components))
+            mean_motion = float(motion[roi][motion_support].mean()) / 255.0
             streak_score = min(1.0, score_streak / max(self._min_streak_length_px, 1))
             area_score = min(1.0, score_area / max(self._min_area_px * 16, 1))
             confidence = min(
@@ -327,6 +333,10 @@ class FastMotionDetector:
             ):
                 continue
 
+            if raw_labels is None:
+                _, raw_labels = cv2.connectedComponents(raw_mask, connectivity=8)
+            raw_components = np.unique(raw_labels[roi][raw_support])
+            fragment_count = int(np.count_nonzero(raw_components))
             cx_small, cy_small = centroids[label]
             x1 = max(0, int(math.floor(x * inv_scale)))
             y1 = max(0, int(math.floor(y * inv_scale)))
@@ -353,7 +363,9 @@ class FastMotionDetector:
             accepted_with_labels = accepted_with_labels[: self._max_candidates]
         accepted_mask = np.zeros_like(mask)
         for _candidate, cand_label in accepted_with_labels:
-            accepted_mask[labels == cand_label] = 255
+            x, y, w, h, _ = stats[cand_label]
+            roi = (slice(y, y + h), slice(x, x + w))
+            accepted_mask[roi][labels[roi] == cand_label] = 255
         accepted = [candidate for candidate, _label in accepted_with_labels]
         self._assign_tracks(accepted, timestamp, factors=factors)
         review = [] if self._review_floor is not None else None
