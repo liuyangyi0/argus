@@ -200,8 +200,28 @@ const streamFallbackReason = _go2rtc.fallbackReason
 const streamFallbackDetail = computed(() => streamFallbackReasonLabel(streamFallbackReason.value))
 const startStream = _go2rtc.start
 const stopStream = _go2rtc.stop
-const mjpegUrl = computed(() => `/api/cameras/${encodeURIComponent(cameraId.value)}/stream`)
-const snapshotUrl = computed(() => `/api/cameras/${encodeURIComponent(cameraId.value)}/snapshot`)
+const mjpegUrl = computed(() => (
+  _go2rtc.mjpegUrl?.value ?? `/api/cameras/${encodeURIComponent(cameraId.value)}/stream`
+))
+const mjpegExhausted = computed(() => _go2rtc.mjpegExhausted?.value === true)
+const snapshotUrl = computed(() => `/api/cameras/${encodeURIComponent(cameraId.value)}/snapshot?raw=1`)
+
+function handleMjpegLoad() {
+  _go2rtc.handleMjpegLoad?.()
+  markFrontendFrameUpdate()
+}
+
+function handleMjpegError() {
+  _go2rtc.handleMjpegError?.()
+}
+
+function retryMjpegStream() {
+  if (_go2rtc.retryMjpeg) {
+    _go2rtc.retryMjpeg()
+  } else {
+    startStream()
+  }
+}
 
 function markFrontendFrameUpdate() {
   frontendFrameUpdatedAt.value = Date.now() / 1000
@@ -269,6 +289,9 @@ async function saveZones() {
       })),
     }))
     await updateZones(cameraId.value, sanitizedZones)
+    if (camera.value) {
+      camera.value = { ...camera.value, zones: sanitizedZones }
+    }
     message.success('区域配置已保存')
   } catch (error) {
     message.error(extractErrorMessage(error, '保存区域配置失败'))
@@ -573,11 +596,37 @@ const modeOptions = [
   { label: '维护', value: 'maintenance' },
 ]
 const currentPipelineMode = computed(() => camera.value?.runtime?.pipeline_mode || null)
-const canSwitchMode = computed(() => (
-  Boolean(camera.value?.running) && canOperateCamera.value
+const isLockedPipelineMode = computed(() => (
+  currentPipelineMode.value === 'collection' || currentPipelineMode.value === 'training'
 ))
+const isSourceOnlyMode = computed(() => (
+  camera.value?.lifecycle?.state === 'source_only'
+  || (Boolean(camera.value?.connected) && !camera.value?.running && !currentPipelineMode.value)
+  || (Boolean(camera.value?.connected) && !currentPipelineMode.value)
+))
+const canSwitchMode = computed(() => (
+  Boolean(camera.value?.running)
+  && Boolean(currentPipelineMode.value)
+  && !isSourceOnlyMode.value
+  && !isLockedPipelineMode.value
+  && canOperateCamera.value
+))
+const modeDisplayValue = computed(() => {
+  if (currentPipelineMode.value && ['active', 'learning', 'maintenance'].includes(currentPipelineMode.value)) {
+    return currentPipelineMode.value
+  }
+  return ''
+})
+const modeLockedHint = computed(() => {
+  if (currentPipelineMode.value === 'collection') return '基线采集中（模式已锁定）'
+  if (currentPipelineMode.value === 'training') return '模型训练中（模式已锁定）'
+  if (isSourceOnlyMode.value) return '仅视频源模式（检测未启动）'
+  if (!camera.value?.running || !currentPipelineMode.value) return '检测流水线未运行'
+  return ''
+})
 
 async function handleModeChange(value: string | number) {
+  if (!canSwitchMode.value) return
   const mode = String(value) as PipelineMode
   if (!camera.value?.camera_id || mode === currentPipelineMode.value) return
   try {
@@ -615,10 +664,13 @@ async function handleModeChange(value: string | number) {
             <Steps.Step title="推理" />
           </Steps>
         </div>
+        <span v-if="canOperateCamera && modeLockedHint" class="mode-locked-pill" data-test="camera-mode-status">
+          {{ modeLockedHint }}
+        </span>
         <Segmented
           v-if="canOperateCamera"
           size="small"
-          :value="currentPipelineMode || 'learning'"
+          :value="modeDisplayValue"
           :options="modeOptions"
           :disabled="!canSwitchMode"
           @change="handleModeChange"
@@ -704,8 +756,13 @@ async function handleModeChange(value: string | number) {
                   :src="mjpegUrl"
                   class="player-vid"
                   alt="实时"
-                  @load="markFrontendFrameUpdate"
+                  @load="handleMjpegLoad"
+                  @error="handleMjpegError"
                 />
+                <div v-if="streamStatus === 'fallback' && mjpegExhausted" class="overlay-msg" data-test="mjpeg-retry-overlay">
+                  <span>MJPEG 视频流已断开</span>
+                  <Button size="small" type="primary" style="margin-left: 8px" @click="retryMjpegStream">重新连接</Button>
+                </div>
                 <SurfaceOverlay
                   v-if="streamStatus === 'playing' || streamStatus === 'fallback'"
                   :camera-id="cameraId"
@@ -809,6 +866,7 @@ async function handleModeChange(value: string | number) {
 
       <!-- Calibration section (below main content area) -->
       <AnalysisTaskPanel :camera-id="cameraId" :can-manage="auth.hasRole(['admin', 'engineer'])"
+        :can-manage-source="canOperateCamera"
         :navigation-invalid="taskNavigationInvalid"
         :requested-task-id="typeof route.query.analysis_task === 'string' ? route.query.analysis_task : undefined"
         :requested-section="typeof route.query.task_section === 'string' ? route.query.task_section : undefined" @clear-task-navigation="clearTaskNavigation" />
@@ -922,6 +980,16 @@ main { flex:1; display:flex; flex-direction:column; min-width:0; gap:12px; heigh
 .topbar h1 { font-size:18px; font-weight:700; color:var(--ink); letter-spacing:-0.028em; margin:0; }
 .crumb { font-size:12px; color:var(--ink-5); font-weight:500; }
 .refreshing-label { font-size: 11px; color: var(--text-muted); white-space: nowrap; }
+.mode-locked-pill {
+  font-size: 11px;
+  font-weight: 600;
+  color: #92400e;
+  background: rgba(217, 119, 6, 0.1);
+  border: 1px solid rgba(217, 119, 6, 0.25);
+  border-radius: 999px;
+  padding: 2px 8px;
+  white-space: nowrap;
+}
 .sep { width:1px; height:14px; background:var(--line-2); }
 .d { width: 8px; height: 8px; border-radius: 50%; }
 .d-green { background: var(--green); box-shadow: 0 0 0 3px rgba(21,163,74,.18); animation: breathe 2s infinite; }

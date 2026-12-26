@@ -708,6 +708,13 @@ class ModelTrainer:
         ):
             self._baseline_manager._lifecycle = lifecycle
 
+    def bind_training_validator(self, validator) -> None:
+        """Attach a TrainingValidator instance when not already configured."""
+        if validator is None:
+            return
+        if self._training_validator is None:
+            self._training_validator = validator
+
     @property
     def exports_dir(self) -> Path:
         return self._exports_dir

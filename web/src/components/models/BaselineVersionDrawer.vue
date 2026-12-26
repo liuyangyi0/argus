@@ -6,6 +6,7 @@ import {
 } from 'ant-design-vue'
 
 import { useBaselineStore } from '../../stores/useBaselineStore'
+import { useOptionalAuthStore } from '../../stores/useAuthStore'
 import { BASELINE_STATE_MAP } from '../../composables/useModelState'
 import { extractErrorMessage } from '../../utils/error'
 import BaselineImagesPanel from './BaselineImagesPanel.vue'
@@ -13,6 +14,7 @@ import BaselineImagesPanel from './BaselineImagesPanel.vue'
 defineOptions({ name: 'BaselineVersionDrawer' })
 
 const store = useBaselineStore()
+const auth = useOptionalAuthStore()
 const {
   baselineVersions,
   versionsLoading,
@@ -56,23 +58,35 @@ async function onImagesChanged() {
 }
 
 function handleVerify(record: any) {
-  const verifiedByRef = ref('')
+  const verifiedBySecondaryRef = ref('')
+  const currentActor = auth?.currentUser?.username || ''
   Modal.confirm({
     title: '审核基线版本',
     content: () => h('div', [
       h('p', `确认审核通过 ${record.version}？`),
+      h(
+        'p',
+        { style: 'color: #8890a0; font-size: 12px; margin-bottom: 8px' },
+        currentActor
+          ? `主审批人将自动记录为当前登录用户：${currentActor}`
+          : '主审批人将由服务端根据当前登录会话自动记录',
+      ),
       h(Input, {
-        placeholder: '请输入审核人姓名',
-        value: verifiedByRef.value,
-        'onUpdate:value': (v: string) => { verifiedByRef.value = v },
+        placeholder: '可选：第二复核人用户名（双人复核）',
+        value: verifiedBySecondaryRef.value,
+        'onUpdate:value': (v: string) => { verifiedBySecondaryRef.value = v },
       }),
     ]),
     okText: '确认审核',
     cancelText: '取消',
     async onOk() {
-      const verifiedBy = verifiedByRef.value.trim() || 'operator'
+      const secondary = verifiedBySecondaryRef.value.trim()
+      if (secondary && currentActor && secondary === currentActor) {
+        message.error('双人复核人不能与当前主审批人相同')
+        return Promise.reject(new Error('dual_signoff_self_approval'))
+      }
       try {
-        await store.verifyBaselineVersion(record.camera_id, record.version, verifiedBy)
+        await store.verifyBaselineVersion(record.camera_id, record.version, secondary || undefined)
         message.success(`${record.version} 已审核通过`)
       } catch (e) {
         message.error(extractErrorMessage(e, '审核失败'))
@@ -170,6 +184,12 @@ function handleDelete(record: any) {
           <Tag :color="(BASELINE_STATE_MAP[record.state] || {}).color || 'default'">
             {{ (BASELINE_STATE_MAP[record.state] || {}).text || record.state }}
           </Tag>
+        </template>
+        <template v-if="column.key === 'verified_by'">
+          <span v-if="record.verified_by">
+            {{ record.verified_by_secondary ? `${record.verified_by} / ${record.verified_by_secondary}` : record.verified_by }}
+          </span>
+          <span v-else style="color: #999">-</span>
         </template>
         <template v-if="column.key === 'verified_at'">
           <span v-if="record.verified_at">{{ record.verified_at.replace('T', ' ').slice(0, 19) }}</span>

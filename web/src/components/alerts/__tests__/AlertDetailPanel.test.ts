@@ -9,6 +9,9 @@ import type { AlertSummary } from '../../../types/api'
 
 const routerPush = vi.hoisted(() => vi.fn())
 const downloadEvidencePackage = vi.hoisted(() => vi.fn())
+const getAnnotations = vi.hoisted(() => vi.fn())
+const updateAlertWorkflow = vi.hoisted(() => vi.fn())
+const modalConfirm = vi.hoisted(() => vi.fn())
 let pinia: ReturnType<typeof createPinia>
 
 vi.mock('vue-router', () => ({
@@ -19,6 +22,8 @@ vi.mock('vue-router', () => ({
 
 vi.mock('../../../api/alerts', () => ({
   downloadEvidencePackage,
+  getAnnotations,
+  updateAlertWorkflow,
 }))
 
 vi.mock('../../../api', () => ({
@@ -76,7 +81,7 @@ vi.mock('ant-design-vue', () => ({
     success: vi.fn(),
   },
   Modal: {
-    confirm: vi.fn(),
+    confirm: modalConfirm,
   },
 }))
 
@@ -141,6 +146,9 @@ describe('AlertDetailPanel replay entry', () => {
     setActivePinia(pinia)
     routerPush.mockReset()
     downloadEvidencePackage.mockReset()
+    getAnnotations.mockReset().mockResolvedValue({ alert_id: 'live-with-evidence', annotations: [] })
+    updateAlertWorkflow.mockReset().mockResolvedValue({ severity: 'medium', handling_policy: 'confirm' })
+    modalConfirm.mockReset()
   })
 
   it('keeps replay available but defaults to the trigger frame', async () => {
@@ -570,5 +578,85 @@ describe('AlertDetailPanel replay entry', () => {
     const overlay = wrapper.get('[data-test="annotation-overlay"]')
     expect(overlay.attributes('data-width')).toBe('1920')
     expect(overlay.attributes('data-height')).toBe('1080')
+  })
+
+  it('fetches and displays saved bbox annotations from GET /api/alerts/{id}/annotations', async () => {
+    const { flushPromises } = await import('@vue/test-utils')
+    getAnnotations.mockResolvedValueOnce({
+      alert_id: 'live-with-evidence',
+      annotations: [
+        { x: 120, y: 80, width: 200, height: 150, label: 'anomaly' },
+      ],
+    })
+    const store = useAlertStore()
+    store.selectedAlert = alertWithRecording()
+    const auth = useAuthStore()
+    auth.currentUser = { username: 'operator', role: 'operator' }
+
+    const wrapper = mount(AlertDetailPanel, {
+      global: { plugins: [pinia] },
+    })
+    await flushPromises()
+
+    expect(getAnnotations).toHaveBeenCalledWith('live-with-evidence')
+    expect(wrapper.find('[data-test="saved-annotations-overlay"]').exists()).toBe(true)
+    expect(wrapper.get('[data-test="saved-annotations-count"]').text()).toContain('1')
+    expect(wrapper.get('[data-test="saved-annotations-list"]').text()).toContain('异物 (120, 80, 200×150)')
+    wrapper.unmount()
+  })
+
+  it('wires UX v2 POST /workflow with notes, FP category, and MEDIUM/HIGH confirmation policy', async () => {
+    const { flushPromises } = await import('@vue/test-utils')
+    const { getAlerts, acknowledgeAlert, markFalsePositive } = await import('../../../api')
+    vi.mocked(getAlerts).mockResolvedValue({ alerts: [], total: 0 } as any)
+    modalConfirm.mockImplementation(({ onOk }) => onOk())
+
+    const store = useAlertStore()
+    store.selectedAlert = alertWithRecording() // severity: 'medium', workflow_status: 'new'
+    const auth = useAuthStore()
+    auth.currentUser = { username: 'operator', role: 'operator' }
+
+    const wrapper = mount(AlertDetailPanel, {
+      global: { plugins: [pinia] },
+    })
+    await flushPromises()
+
+    expect(wrapper.get('[data-test="workflow-policy-hint"]').text()).toContain('中危告警策略')
+
+    await wrapper.get('[data-test="workflow-notes-input"]').setValue('摄像头镜头出现水汽')
+    await wrapper.get('[data-test="workflow-fp-category"]').setValue('condensation')
+    await wrapper.get('[data-test="workflow-fp-btn"]').trigger('click')
+    await flushPromises()
+
+    expect(modalConfirm).toHaveBeenCalledTimes(1)
+    expect(updateAlertWorkflow).toHaveBeenCalledWith('live-with-evidence', {
+      status: 'false_positive',
+      notes: '摄像头镜头出现水汽',
+      category: 'condensation',
+      confirmed: true,
+      from_detail_view: true,
+    })
+    expect(acknowledgeAlert).not.toHaveBeenCalled()
+    expect(markFalsePositive).not.toHaveBeenCalled()
+
+    // Test resolve -> close transitions on an acknowledged alert
+    store.selectedAlert = { ...alertWithRecording(), severity: 'high', workflow_status: 'acknowledged' }
+    await flushPromises()
+    await wrapper.get('[data-test="workflow-resolve-btn"]').trigger('click')
+    await flushPromises()
+    expect(updateAlertWorkflow).toHaveBeenCalledWith('live-with-evidence', expect.objectContaining({
+      status: 'resolved',
+      confirmed: true,
+      from_detail_view: true,
+    }))
+
+    await wrapper.get('[data-test="workflow-close-btn"]').trigger('click')
+    await flushPromises()
+    expect(updateAlertWorkflow).toHaveBeenCalledWith('live-with-evidence', expect.objectContaining({
+      status: 'closed',
+      confirmed: true,
+      from_detail_view: true,
+    }))
+    wrapper.unmount()
   })
 })

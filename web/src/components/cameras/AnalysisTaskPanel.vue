@@ -8,7 +8,7 @@ import CameraSourceControls from './CameraSourceControls.vue'
 import TaskLifecyclePanel from './TaskLifecyclePanel.vue'
 import TaskGuidanceCard from './TaskGuidanceCard.vue'
 
-const props = defineProps<{ cameraId: string; canManage?: boolean; requestedTaskId?: string; requestedSection?: string; navigationInvalid?: boolean }>()
+const props = defineProps<{ cameraId: string; canManage?: boolean; canManageSource?: boolean; requestedTaskId?: string; requestedSection?: string; navigationInvalid?: boolean }>()
 const emit = defineEmits<{ clearTaskNavigation: [] }>()
 const tasks = ref<AnalysisTask[]>([])
 const loading = ref(false)
@@ -156,7 +156,7 @@ onUnmounted(() => {
       <button type="button" :disabled="loading" @click="load">{{ loading ? '刷新中…' : '刷新任务' }}</button>
     </header>
     <p class="scope-note">保留现有异物检测与发布安全门。新任务仅支持旁路运行；生产发布保持 NO-GO。legacy 导入快照不是当前生效配置，managed 配置需冻结为执行包后启动。</p>
-    <div ref="sourceSection" tabindex="-1" data-test="task-section-source"><CameraSourceControls :camera-id="cameraId" :can-manage="canManage" @refresh="load" /></div>
+    <div ref="sourceSection" tabindex="-1" data-test="task-section-source"><CameraSourceControls :camera-id="cameraId" :can-manage="canManageSource ?? canManage" @refresh="load" /></div>
     <p v-if="missingRequestedTask" role="alert">指定任务不存在或不属于当前摄像头；未自动选择其它任务。</p>
     <p v-if="navigationInvalid" role="alert">任务定位参数无效，未自动选择其它任务。<button @click="emit('clearTaskNavigation')">清除无效定位</button></p>
     <TaskWorkbench v-if="canManage && !taskAccessDenied" :key="authenticationIdentity" :camera-id="cameraId" :tasks="tasks" :initial-task-id="requestedTaskId" :initial-section="requestedSection" :navigation-invalid="navigationInvalid" :task-list-ready="loaded" :stale="!!error" @refresh="load" @open-source="focusSource" @clear-navigation="emit('clearTaskNavigation')" />

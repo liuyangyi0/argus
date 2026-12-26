@@ -6,14 +6,19 @@ import { message } from 'ant-design-vue'
 import SystemConfigPanel from '../SystemConfigPanel.vue'
 import { useAuthStore } from '../../../stores/useAuthStore'
 import {
+  createBackup,
   getAudioAlerts,
   getDetectionParams,
   getNotifications,
   listBackups,
+  restoreBackup,
   updateDetectionParams,
   updateNotifications,
 } from '../../../api'
+import { getTasks } from '../../../api/tasks'
 import { getCameras } from '../../../api/cameras'
+
+const modalConfirm = vi.hoisted(() => vi.fn())
 
 const antStubs = vi.hoisted(() => ({
   card: {
@@ -94,6 +99,10 @@ vi.mock('../../../api/cameras', () => ({
   getCameras: vi.fn(),
 }))
 
+vi.mock('../../../api/tasks', () => ({
+  getTasks: vi.fn(),
+}))
+
 vi.mock('ant-design-vue', () => ({
   Card: antStubs.card,
   Space: antStubs.space,
@@ -108,6 +117,7 @@ vi.mock('ant-design-vue', () => ({
   Tag: antStubs.tag,
   Popconfirm: antStubs.popconfirm,
   Tooltip: antStubs.tooltip,
+  Modal: { confirm: modalConfirm },
   message: {
     success: vi.fn(),
     warning: vi.fn(),
@@ -135,6 +145,10 @@ describe('SystemConfigPanel detection params', () => {
     vi.mocked(getDetectionParams).mockReset()
     vi.mocked(getNotifications).mockReset()
     vi.mocked(listBackups).mockReset()
+    vi.mocked(createBackup).mockReset()
+    vi.mocked(restoreBackup).mockReset()
+    vi.mocked(getTasks).mockReset().mockResolvedValue({ tasks: [] })
+    modalConfirm.mockReset()
     vi.mocked(updateDetectionParams).mockReset()
     vi.mocked(updateNotifications).mockReset()
     vi.mocked(message.success).mockReset()
@@ -308,5 +322,70 @@ describe('SystemConfigPanel detection params', () => {
     await saveWebhookBtn.trigger('click')
     await flushPromises()
     expect(message.error).toHaveBeenCalledWith('webhook_url 目标地址被安全策略拒绝')
+  })
+
+  it('polls async backup task_id until completion or failure instead of toasting immediately', async () => {
+    vi.useFakeTimers()
+    vi.mocked(createBackup).mockResolvedValueOnce({ task_id: 'backup-task-1' })
+    vi.mocked(getTasks)
+      .mockResolvedValueOnce({
+        tasks: [{ task_id: 'backup-task-1', task_type: 'backup_create', camera_id: null, status: 'running', progress: 40, message: 'running', error: null, result: null }],
+      })
+      .mockResolvedValueOnce({
+        tasks: [{ task_id: 'backup-task-1', task_type: 'backup_create', camera_id: null, status: 'failed', progress: 100, message: 'failed', error: 'disk full', result: null }],
+      })
+
+    const wrapper = mount(SystemConfigPanel, { global: { plugins: [pinia] } })
+    try {
+      await flushPromises()
+      const backupBtn = wrapper.findAll('button').find(b => b.text().includes('立即备份'))!
+      await backupBtn.trigger('click')
+      await flushPromises()
+
+      // Must NOT toast success immediately when task is still running
+      expect(message.success).not.toHaveBeenCalledWith('备份已创建')
+      expect(message.error).not.toHaveBeenCalled()
+
+      await vi.advanceTimersByTimeAsync(500)
+      await flushPromises()
+
+      expect(message.error).toHaveBeenCalledWith('disk full')
+      expect(message.success).not.toHaveBeenCalledWith('备份已创建')
+    } finally {
+      wrapper.unmount()
+      vi.useRealTimers()
+    }
+  })
+
+  it('requires explicit pre-confirm warning modal before live database restore', async () => {
+    useAuthStore().currentUser = { username: 'admin', role: 'admin', auth_enabled: false }
+    vi.mocked(listBackups).mockResolvedValueOnce({
+      backups: [
+        { name: 'argus_backup_20260601_120000_001', created: '2026-06-01', size_mb: 2.5, has_db: true, has_configs: true, has_models: false },
+      ],
+    })
+    vi.mocked(restoreBackup).mockResolvedValueOnce({})
+
+    const wrapper = mount(SystemConfigPanel, { global: { plugins: [pinia] } })
+    await flushPromises()
+
+    expect(wrapper.find('[data-test="backup-auth-disabled-hint"]').exists()).toBe(true)
+
+    const restoreBtn = wrapper.get('[data-test="backup-restore-btn"]')
+    await restoreBtn.trigger('click')
+    expect(restoreBackup).not.toHaveBeenCalled()
+    expect(modalConfirm).toHaveBeenCalledTimes(1)
+
+    const confirmOpts = modalConfirm.mock.calls[0]![0]
+    expect(confirmOpts.title).toContain('确认恢复实时数据库')
+    const contentWrapper = mount({ render: () => confirmOpts.content() })
+    expect(contentWrapper.text()).toContain('直接覆盖当前运行中的数据库')
+    expect(contentWrapper.text()).toContain('auth.enabled=false')
+
+    await confirmOpts.onOk()
+    await flushPromises()
+    expect(restoreBackup).toHaveBeenCalledWith('argus_backup_20260601_120000_001')
+    contentWrapper.unmount()
+    wrapper.unmount()
   })
 })

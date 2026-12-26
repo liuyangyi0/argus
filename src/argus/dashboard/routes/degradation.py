@@ -54,7 +54,7 @@ def degradation_history(
 def degradation_summary(request: Request):
     """Return a summary suitable for the global degradation bar.
 
-    Response: {active_count, max_level, events: [...top 3...]}
+    Response: {active_count, max_level, events: [...all active events...]}
     """
     manager = _get_degradation_manager(request)
     if manager is None:
@@ -65,5 +65,5 @@ def degradation_summary(request: Request):
     return api_success({
         "active_count": len(active),
         "max_level": max_level.value if max_level else None,
-        "events": active[:3],  # Bar shows max 3, rest collapse to "+N"
+        "events": active,
     })

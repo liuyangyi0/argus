@@ -19,6 +19,7 @@ import {
 } from '../../api'
 import { STAGE_MAP, VALID_TRANSITIONS, STAGE_LABELS } from '../../composables/useModelState'
 import { useWebSocket } from '../../composables/useWebSocket'
+import { useOptionalAuthStore } from '../../stores/useAuthStore'
 import { extractErrorMessage } from '../../utils/error'
 import { ApiError } from '../../types/api'
 import type {
@@ -30,7 +31,7 @@ import type {
   ReleaseReadiness,
   ShadowReportResponse,
 } from '../../types/api'
-import type { ModelReleaseRequest, RollbackReadiness } from '../../api/models'
+import type { ModelReleaseRequest, ReleaseEvidenceSources, RollbackReadiness } from '../../api/models'
 import ResponsiveTable from '../common/ResponsiveTable.vue'
 
 // ── Release pipeline stage stepper config ──
@@ -71,11 +72,30 @@ const emit = defineEmits<{
 }>()
 
 const router = useRouter()
+const auth = useOptionalAuthStore()
+const authDisabledHint = computed(() => auth?.authEnabled === false)
+
+const emptyEvidenceSources = (): ReleaseEvidenceSources => ({
+  regression_report_path: '',
+  config_path: '',
+  scene_profile_path: '',
+  baseline_path: '',
+  corpus_path: '',
+  soak_report_path: '',
+  soak_telemetry_path: '',
+})
 
 // ── State ──
 const promotingModel = ref<string | null>(null)
 const promoteModalVisible = ref(false)
-const promoteForm = ref({ version_id: '', target_stage: '', triggered_by: '', reason: '', canary_camera_id: '' })
+const promoteForm = ref({
+  version_id: '',
+  target_stage: '',
+  triggered_by: '',
+  reason: '',
+  canary_camera_id: '',
+  evidence: emptyEvidenceSources(),
+})
 const shadowReport = ref<ShadowReportResponse | null>(null)
 const shadowReportVisible = ref(false)
 const shadowReportLoading = ref(false)
@@ -443,8 +463,16 @@ function isProductionTransition(record: Record<string, any>): boolean {
   return (VALID_TRANSITIONS[String(record.stage)] || [])[0] === 'production'
 }
 
-function productionReadiness(record: Record<string, any>): ReleaseReadiness | null {
+function productionReadiness(record: Record<string, any> | null): ReleaseReadiness | null {
+  if (!record) return null
   return props.releaseReadiness?.[String(record.model_version_id)] ?? null
+}
+
+function isProductionReady(record: Record<string, any> | null): boolean {
+  const readiness = productionReadiness(record)
+  return Boolean(readiness?.production_ready)
+    && readiness?.status !== 'pending'
+    && readiness?.status !== 'failed'
 }
 
 function productionReadinessReason(record: Record<string, any>): string {
@@ -455,6 +483,9 @@ function productionReadinessReason(record: Record<string, any>): string {
   if (readiness.reasons.length > 0) return readiness.reasons.join('；')
   if (readiness.status === 'pending') return '生产发布操作正在处理，禁止重复提交'
   if (readiness.status === 'failed') return '最近一次生产发布失败，请先处理失败原因'
+  if (readiness.production_ready) {
+    return '所有服务端发布安全门已通过，点击打开生产晋级指引并提交受控证据路径'
+  }
   return '生产发布必须通过服务端 baseline v3、回归指标与可信 72 小时 soak 证据校验'
 }
 
@@ -462,6 +493,7 @@ function productionReadinessLabel(record: Record<string, any>): string {
   const readiness = productionReadiness(record)
   if (readiness?.status === 'pending') return '生产发布处理中'
   if (readiness?.status === 'failed') return '生产发布失败'
+  if (readiness?.production_ready) return '可晋级生产'
   return '生产 NO-GO'
 }
 
@@ -486,6 +518,26 @@ function productionReadinessMeta(record: Record<string, any>): string | null {
 const promoteModelRecord = computed(() =>
   props.models.find(m => m.model_version_id === promoteForm.value.version_id) || null
 )
+
+const promoteTargetProductionReady = computed(() => isProductionReady(promoteModelRecord.value))
+
+const hasCompleteProductionEvidence = computed(() => {
+  const ev = promoteForm.value.evidence
+  return Boolean(
+    ev.regression_report_path.trim()
+    && ev.config_path.trim()
+    && ev.scene_profile_path.trim()
+    && ev.baseline_path.trim()
+    && ev.corpus_path.trim()
+    && ev.soak_report_path.trim()
+    && ev.soak_telemetry_path.trim(),
+  )
+})
+
+const canConfirmPromote = computed(() => {
+  if (promoteForm.value.target_stage !== 'production') return true
+  return promoteTargetProductionReady.value && hasCompleteProductionEvidence.value
+})
 
 function promoteOwnCameraId(): string {
   return promoteModelRecord.value?.camera_id || ''
@@ -556,24 +608,40 @@ function handleDeleteModel(record: any) {
 
 // ── Actions: promote / retire ──
 
-function handlePromote(record: any) {
+function handlePromote(record: any, preferredStage?: string) {
   const transitions = VALID_TRANSITIONS[record.stage] || []
   if (transitions.length === 0) {
     message.warning('该模型当前阶段不支持推进')
     return
   }
-  const defaultTarget = transitions.find(stage => stage !== 'production') ?? transitions[0]
+  const canSelectPreferred = preferredStage
+    && transitions.includes(preferredStage)
+    && (preferredStage !== 'production' || isProductionReady(record))
+  const defaultTarget = canSelectPreferred
+    ? preferredStage
+    : (transitions.find(stage => stage !== 'production') ?? transitions[0])
   promoteForm.value = {
     version_id: record.model_version_id,
     target_stage: defaultTarget,
     triggered_by: '',
     reason: '',
     canary_camera_id: defaultTarget === 'canary' ? record.camera_id : '',
+    evidence: emptyEvidenceSources(),
   }
   promoteModalVisible.value = true
 }
 
 async function submitPromote() {
+  if (promoteForm.value.target_stage === 'production') {
+    if (!promoteTargetProductionReady.value) {
+      message.warning('服务端发布安全门尚未通过，禁止推进到生产')
+      return
+    }
+    if (!hasCompleteProductionEvidence.value) {
+      message.warning('请填写完整的 7 项服务端受控证据路径后再提交生产晋级')
+      return
+    }
+  }
   if (promoteForm.value.target_stage === 'canary') {
     const ownCameraId = promoteOwnCameraId()
     if (!ownCameraId) {
@@ -590,6 +658,18 @@ async function submitPromote() {
     if (promoteForm.value.triggered_by) payload.triggered_by = promoteForm.value.triggered_by
     if (promoteForm.value.reason) payload.reason = promoteForm.value.reason
     if (promoteForm.value.canary_camera_id) payload.canary_camera_id = promoteForm.value.canary_camera_id
+    if (promoteForm.value.target_stage === 'production') {
+      const ev = promoteForm.value.evidence
+      payload.release_evidence_sources = {
+        regression_report_path: ev.regression_report_path.trim(),
+        config_path: ev.config_path.trim(),
+        scene_profile_path: ev.scene_profile_path.trim(),
+        baseline_path: ev.baseline_path.trim(),
+        corpus_path: ev.corpus_path.trim(),
+        soak_report_path: ev.soak_report_path.trim(),
+        soak_telemetry_path: ev.soak_telemetry_path.trim(),
+      }
+    }
     const currentRevision = promoteModelRecord.value?.release_revision
     if (typeof currentRevision === 'number') payload.expected_revision = currentRevision
 
@@ -895,19 +975,19 @@ const columns = [
                 size="small"
                 type="primary"
                 ghost
-                :disabled="isProductionTransition(record)"
+                :disabled="isProductionTransition(record) && !isProductionReady(record)"
                 :title="isProductionTransition(record) ? productionReadinessReason(record) : '推进阶段'"
                 :aria-label="isProductionTransition(record)
                   ? `${productionReadinessLabel(record)}：${productionReadinessReason(record)}`
                   : `推进模型 ${record.model_version_id}`"
                 :loading="promotingModel === record.model_version_id"
-                @click="handlePromote(record)"
+                @click="handlePromote(record, isProductionTransition(record) ? 'production' : undefined)"
               >
                 {{ isProductionTransition(record) ? productionReadinessLabel(record) : '推进' }}
               </Button>
             </Tooltip>
             <Tooltip v-if="record.stage === 'canary'" title="回退到影子阶段">
-              <Button size="small" @click="handlePromote(record)">回退</Button>
+              <Button size="small" @click="handlePromote(record, 'shadow')">回退</Button>
             </Tooltip>
             <Tooltip title="检查此历史生产版本是否可通过两阶段事务恢复">
               <Button
@@ -982,6 +1062,9 @@ const columns = [
     <p>目标版本：{{ rollbackTarget }}</p>
     <p>只恢复已验证的历史生产模型；请先选择其已批准场景。系统不会自动切换场景。</p>
     <p>模型应用成功后仍需 SceneGuard 重新确认机位，确认前检测与告警保持暂停。</p>
+    <p v-if="authDisabledHint" role="note" data-test="rollback-auth-hint" style="color: #d97706; font-size: 12px">
+      提示：当前处于无认证模式（auth.enabled=false）；受控模型回滚需启用认证并以个人账号登录后执行。
+    </p>
     <p v-if="rollbackChecking" role="status">正在复核历史发布证据与运行版本…</p>
     <p v-if="rollbackError" role="alert">{{ rollbackError }}</p>
     <template v-if="rollbackReadiness">
@@ -1001,8 +1084,9 @@ const columns = [
   <!-- Promote Modal -->
   <Modal
     v-model:open="promoteModalVisible"
-    title="推进模型阶段"
+    :title="promoteForm.target_stage === 'production' ? '生产晋级指引与受控提交' : '推进模型阶段'"
     :confirmLoading="promotingModel !== null"
+    :okButtonProps="{ disabled: !canConfirmPromote }"
     @ok="submitPromote"
     okText="确认推进"
     cancelText="取消"
@@ -1014,7 +1098,7 @@ const columns = [
             v-for="stage in (VALID_TRANSITIONS[models.find(m => m.model_version_id === promoteForm.version_id)?.stage ?? ''] || [])"
             :key="stage"
             :value="stage"
-            :disabled="stage === 'production'"
+            :disabled="stage === 'production' && !promoteTargetProductionReady"
           >
             {{ STAGE_LABELS[stage] || stage }}
           </Select.Option>
@@ -1026,6 +1110,42 @@ const columns = [
       <div v-else-if="promoteForm.target_stage === 'canary'" class="stage-hint">
         金丝雀阶段会成为该摄像头的主模型。
       </div>
+      <div v-else-if="promoteForm.target_stage === 'production'" class="stage-hint" data-test="production-promote-guidance">
+        <div><strong>生产晋级受控指引：</strong>服务端安全门已通过。请提供以下 7 项服务端受控证据路径由后端校验后执行晋级：</div>
+        <div v-if="promoteModelRecord && productionReadiness(promoteModelRecord)?.gates?.length" style="margin-top: 6px">
+          <Tag
+            v-for="gate in productionReadiness(promoteModelRecord)!.gates"
+            :key="gate.key"
+            :color="gate.passed ? 'green' : 'red'"
+            style="margin-bottom: 4px"
+          >
+            {{ gate.label }}: {{ gate.passed ? '通过' : '未通过' }}
+          </Tag>
+        </div>
+      </div>
+      <template v-if="promoteForm.target_stage === 'production'">
+        <Form.Item label="回归报告路径 (regression_report_path)" required>
+          <Input v-model:value="promoteForm.evidence.regression_report_path" placeholder="data/regression/report.json" />
+        </Form.Item>
+        <Form.Item label="运行配置路径 (config_path)" required>
+          <Input v-model:value="promoteForm.evidence.config_path" placeholder="configs/default.yaml" />
+        </Form.Item>
+        <Form.Item label="场景 Profile 路径 (scene_profile_path)" required>
+          <Input v-model:value="promoteForm.evidence.scene_profile_path" placeholder="data/scenes/profile.json" />
+        </Form.Item>
+        <Form.Item label="基线目录路径 (baseline_path)" required>
+          <Input v-model:value="promoteForm.evidence.baseline_path" placeholder="data/baselines/cam_01/default/v001" />
+        </Form.Item>
+        <Form.Item label="回归样本集路径 (corpus_path)" required>
+          <Input v-model:value="promoteForm.evidence.corpus_path" placeholder="data/regression/corpus.json" />
+        </Form.Item>
+        <Form.Item label="72h Soak 报告路径 (soak_report_path)" required>
+          <Input v-model:value="promoteForm.evidence.soak_report_path" placeholder="data/soak/report.json" />
+        </Form.Item>
+        <Form.Item label="72h Soak 遥测路径 (soak_telemetry_path)" required>
+          <Input v-model:value="promoteForm.evidence.soak_telemetry_path" placeholder="data/soak/telemetry.jsonl" />
+        </Form.Item>
+      </template>
       <Form.Item label="操作人">
         <Input v-model:value="promoteForm.triggered_by" placeholder="留空则使用当前登录用户" />
       </Form.Item>

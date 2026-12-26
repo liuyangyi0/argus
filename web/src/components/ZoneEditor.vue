@@ -3,14 +3,17 @@
     <div class="editor-canvas-wrapper" :style="{ aspectRatio: `${canvasWidth} / ${canvasHeight}` }">
       <!-- Background image -->
       <img
-        v-if="imageSrc"
+        v-if="imageSrc && !imageError"
         ref="preview"
         :src="imageSrc"
         class="editor-bg"
         draggable="false"
         @load="onImageLoad"
+        @error="onImageError"
       />
-      <div v-else class="editor-placeholder">摄像头快照加载中...</div>
+      <div v-else class="editor-placeholder" data-test="zone-editor-placeholder">
+        {{ imageError ? '暂无实时快照（摄像头已停止或离线），仍可直接编辑并保存区域' : '摄像头快照加载中...' }}
+      </div>
 
       <!-- SVG overlay for zones -->
       <svg
@@ -168,6 +171,7 @@ const emit = defineEmits<{
 }>()
 
 const naturalSize = ref<{ width: number; height: number } | null>(null)
+const imageError = ref(false)
 const canvasWidth = computed(() => naturalSize.value?.width || props.width || 640)
 const canvasHeight = computed(() => naturalSize.value?.height || props.height || 480)
 
@@ -223,6 +227,7 @@ let dragScaleX = 1
 let dragScaleY = 1
 
 function onImageLoad() {
+  imageError.value = false
   const img = preview.value
   if (img && img.naturalWidth > 0 && img.naturalHeight > 0) {
     const size = { width: img.naturalWidth, height: img.naturalHeight }
@@ -231,8 +236,13 @@ function onImageLoad() {
   }
 }
 
+function onImageError() {
+  imageError.value = true
+}
+
 watch(() => props.imageSrc, () => {
   naturalSize.value = null
+  imageError.value = false
 })
 
 onMounted(() => {

@@ -15,6 +15,7 @@ export interface LabelingStats {
   total: number
   pending: number
   labeled: number
+  untrained_labeled?: number
   skipped: number
   by_label: Record<string, number>
   [key: string]: unknown

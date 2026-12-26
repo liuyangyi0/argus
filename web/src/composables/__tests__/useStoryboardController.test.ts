@@ -138,4 +138,29 @@ describe('useStoryboardController', () => {
 
     wrapper.unmount()
   })
+
+  it('incorporates per-clip pre-trigger offsets so masterTime=0 aligns cameras at trigger instant', async () => {
+    vi.mocked(getStoryboard).mockResolvedValue({
+      primary_alert_id: 'cam-a',
+      cameras: [
+        { ...camera('cam-a', 'cam_01'), trigger_offset_s: 0 },
+        { ...camera('cam-b', 'cam_02'), trigger_offset_s: 0.5 },
+      ],
+      count: 2,
+    })
+    vi.mocked(getReplayMetadata).mockImplementation(async (id: string) => {
+      if (id === 'cam-a') return { fps: 10, frame_count: 120, trigger_frame_index: 50 } as any // preTrigger=5s, dur=12s -> [-5, +7]
+      return { fps: 10, frame_count: 100, trigger_frame_index: 20 } as any // preTrigger=2s, dur=10s -> [-1.5, +8.5]
+    })
+
+    const { wrapper, ctrl } = mountHarness('cam-a')
+    await ctrl.load()
+    await flushPromises()
+
+    expect(ctrl.preTriggerOffsets.value).toEqual({ 'cam-a': 5, 'cam-b': 2 })
+    expect(ctrl.timelineStart.value).toBe(-5)
+    expect(ctrl.timelineEnd.value).toBe(8.5)
+    expect(ctrl.masterTime.value).toBe(0)
+    wrapper.unmount()
+  })
 })

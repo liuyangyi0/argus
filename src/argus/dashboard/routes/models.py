@@ -525,9 +525,17 @@ def _run_batch_inference(
                 continue
 
             prediction = detector.predict(frame)
+            if prediction is None or getattr(prediction, "detection_failed", False) is True:
+                entry["error"] = "Inference failed (detection_failed)"
+                results.append(entry)
+                continue
             score = float(prediction.anomaly_score) if hasattr(prediction, "anomaly_score") else (
                 float(prediction.get("score", 0.0)) if isinstance(prediction, dict) else float(prediction)
             )
+            if not math.isfinite(score):
+                entry["error"] = "Inference returned non-finite score"
+                results.append(entry)
+                continue
             entry["score"] = round(score, 4)
             entry["is_anomalous"] = score >= threshold
             scored += 1
@@ -1621,8 +1629,12 @@ async def ab_compare_distribution(
 
 
 # ── Shadow detector cache (LRU, max 3 entries) ──
-_shadow_detector_cache: OrderedDict[tuple[str, str], object] = OrderedDict()
+_shadow_detector_cache: OrderedDict[tuple[str, str, str], object] = OrderedDict()
 _shadow_cache_lock = threading.Lock()
+
+
+class _ShadowDetectorLoadError(RuntimeError):
+    """Raised when the requested shadow detector artifact fails to load."""
 
 
 def _get_or_load_shadow_detector(
@@ -1631,8 +1643,13 @@ def _get_or_load_shadow_detector(
     threshold: float,
     inference_backend: str = "auto",
 ):
-    """Get cached shadow detector or load it. Thread-safe, LRU eviction (max 3)."""
-    cache_key = (shadow_version_id, inference_backend)
+    """Get cached shadow detector or load it. Thread-safe, LRU eviction (max 3).
+
+    Explicitly calls ``det.load()`` and fails closed without caching when loading
+    fails so live A/B comparison never runs an unloaded detector or falls back
+    silently to SSIM.
+    """
+    cache_key = (shadow_version_id, inference_backend, str(shadow_model_path))
     with _shadow_cache_lock:
         cached = _shadow_detector_cache.get(cache_key)
         if cached is not None:
@@ -1646,6 +1663,24 @@ def _get_or_load_shadow_detector(
         threshold=threshold,
         inference_backend=inference_backend,
     )
+    try:
+        loaded = det.load()
+    except Exception as exc:
+        logger.warning(
+            "ab_compare.shadow_load_failed",
+            version_id=shadow_version_id,
+            inference_backend=inference_backend,
+            error=str(exc),
+        )
+        raise _ShadowDetectorLoadError("影子模型加载失败，无法执行实时对比") from exc
+
+    if not loaded:
+        logger.warning(
+            "ab_compare.shadow_load_returned_false",
+            version_id=shadow_version_id,
+            inference_backend=inference_backend,
+        )
+        raise _ShadowDetectorLoadError("影子模型加载失败，无法执行实时对比")
 
     with _shadow_cache_lock:
         if len(_shadow_detector_cache) >= 3:
@@ -1676,36 +1711,50 @@ def _run_ab_heatmap(
     t0 = time.perf_counter()
     try:
         prod_pred = production_detector.predict(frame)
-        result["production_score"] = round(float(prod_pred.anomaly_score), 4)
-        result["production_latency_ms"] = round((time.perf_counter() - t0) * 1000, 1)
-
-        if prod_pred.anomaly_map is not None:
-            heatmap = _anomaly_map_to_jpeg(prod_pred.anomaly_map, frame.shape[:2])
-            result["production_heatmap"] = base64.b64encode(heatmap).decode()
+        if prod_pred is None or getattr(prod_pred, "detection_failed", False) is True:
+            result["production_error"] = "生产模型推理失败 (detection_failed)"
         else:
-            result["production_heatmap"] = None
+            prod_score = float(prod_pred.anomaly_score)
+            if not math.isfinite(prod_score):
+                result["production_error"] = "生产模型返回无效分数"
+            else:
+                result["production_score"] = round(prod_score, 4)
+                result["production_latency_ms"] = round((time.perf_counter() - t0) * 1000, 1)
+
+                if prod_pred.anomaly_map is not None:
+                    heatmap = _anomaly_map_to_jpeg(prod_pred.anomaly_map, frame.shape[:2])
+                    result["production_heatmap"] = base64.b64encode(heatmap).decode()
+                else:
+                    result["production_heatmap"] = None
     except Exception as e:
         logger.warning("ab_compare.production_failed", error=str(e))
         result["production_error"] = "生产模型推理失败"
 
-    # --- Shadow model (cached) ---
+    # --- Shadow model (loaded + cached, fails closed on load error) ---
+    shadow_det = _get_or_load_shadow_detector(
+        shadow_model_path,
+        shadow_version_id,
+        shadow_threshold,
+        inference_backend=inference_backend,
+    )
     t1 = time.perf_counter()
     try:
-        shadow_det = _get_or_load_shadow_detector(
-            shadow_model_path,
-            shadow_version_id,
-            shadow_threshold,
-            inference_backend=inference_backend,
-        )
         shadow_pred = shadow_det.predict(frame)
-        result["shadow_score"] = round(float(shadow_pred.anomaly_score), 4)
-        result["shadow_latency_ms"] = round((time.perf_counter() - t1) * 1000, 1)
-
-        if shadow_pred.anomaly_map is not None:
-            heatmap = _anomaly_map_to_jpeg(shadow_pred.anomaly_map, frame.shape[:2])
-            result["shadow_heatmap"] = base64.b64encode(heatmap).decode()
+        if shadow_pred is None or getattr(shadow_pred, "detection_failed", False) is True:
+            result["shadow_error"] = "影子模型推理失败 (detection_failed)"
         else:
-            result["shadow_heatmap"] = None
+            shadow_score = float(shadow_pred.anomaly_score)
+            if not math.isfinite(shadow_score):
+                result["shadow_error"] = "影子模型返回无效分数"
+            else:
+                result["shadow_score"] = round(shadow_score, 4)
+                result["shadow_latency_ms"] = round((time.perf_counter() - t1) * 1000, 1)
+
+                if shadow_pred.anomaly_map is not None:
+                    heatmap = _anomaly_map_to_jpeg(shadow_pred.anomaly_map, frame.shape[:2])
+                    result["shadow_heatmap"] = base64.b64encode(heatmap).decode()
+                else:
+                    result["shadow_heatmap"] = None
     except Exception as e:
         logger.warning(
             "ab_compare.shadow_failed",
@@ -1810,16 +1859,32 @@ async def ab_live_compare(request: Request, body: ModelAbLiveCompareRequest):
     )
 
     loop = asyncio.get_running_loop()
-    result = await loop.run_in_executor(
-        _AB_EXECUTOR,
-        _run_ab_heatmap,
-        frame,
-        production_detector,
-        shadow_model_path,
-        shadow_version_id,
-        shadow_threshold,
-        inference_backend,
-    )
+    try:
+        result = await loop.run_in_executor(
+            _AB_EXECUTOR,
+            _run_ab_heatmap,
+            frame,
+            production_detector,
+            shadow_model_path,
+            shadow_version_id,
+            shadow_threshold,
+            inference_backend,
+        )
+    except _ShadowDetectorLoadError as exc:
+        return api_unavailable(str(exc))
+
+    if result.get("shadow_error") or result.get("production_error"):
+        error_parts = [
+            msg
+            for msg in (result.get("production_error"), result.get("shadow_error"))
+            if isinstance(msg, str) and msg
+        ]
+        return api_error(
+            ErrorCode.SERVICE_UNAVAILABLE,
+            "；".join(error_parts) or "实时对比推理失败",
+            status_code=503,
+            data=result,
+        )
 
     return api_success(result)
 

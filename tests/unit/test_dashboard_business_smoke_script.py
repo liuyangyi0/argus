@@ -1490,17 +1490,27 @@ def test_seed_training_baselines_creates_current_version(tmp_path):
 
 def test_release_smoke_treats_missing_production_evidence_as_no_go():
     legacy_calls: list[str] = []
+    retired_versions: list[str] = []
     operations: dict[str, dict] = {}
-    stages = {"trained": "candidate", "seed-canary": "canary"}
+    stages = {
+        "trained": "candidate",
+        "seed-shadow": "shadow",
+        "seed-canary": "canary",
+    }
 
     def handler(request: httpx.Request) -> httpx.Response:
         path = request.url.path
-        if path == "/api/models/seed-canary/retire":
+        if path in {"/api/models/seed-shadow/retire", "/api/models/seed-canary/retire"}:
+            version = path.split("/")[3]
+            retired_versions.append(version)
+            op_id = f"release-retire-{version}"
             operation = {
-                "operation_id": "release-retire", "status": "pending",
-                "model_version_id": "seed-canary", "target_stage": "retired",
+                "operation_id": op_id,
+                "status": "pending",
+                "model_version_id": version,
+                "target_stage": "retired",
             }
-            operations["release-retire"] = operation
+            operations[op_id] = operation
             return httpx.Response(
                 202,
                 json={"code": 0, "data": {"operation": operation}},
@@ -1521,7 +1531,11 @@ def test_release_smoke_treats_missing_production_evidence_as_no_go():
                 "primary_model_version": (
                     "trained" if stage == "canary" else None
                 ),
-                "primary_model_stage": stage if stage == "canary" else None,
+                "identity": {
+                    "camera_id": "cam_a",
+                    "model_version_id": "trained",
+                    "target_stage": stage,
+                },
             }
             operation = {
                 "operation_id": f"release-{stage}", "status": "pending",
@@ -1601,6 +1615,7 @@ def test_release_smoke_treats_missing_production_evidence_as_no_go():
     finally:
         client.close()
 
+    assert retired_versions == ["seed-shadow", "seed-canary"]
     assert [item["stage"] for item in result["transitions"]] == [
         "shadow",
         "canary",

@@ -176,4 +176,23 @@ describe('CollectionsView role-gated actions', () => {
     expect(retireCollection).not.toHaveBeenCalled()
     expect(deleteCollection).not.toHaveBeenCalled()
   })
+
+  it('shows Retire button only when collection state is active', async () => {
+    vi.mocked(getBaselineCollections).mockResolvedValue({
+      collections: [
+        collection({ version: 'v-draft', state: 'draft' }),
+        collection({ version: 'v-verified', state: 'verified' }),
+        collection({ version: 'v-active', state: 'active' }),
+        collection({ version: 'v-retired', state: 'retired' }),
+      ],
+    } as any)
+    const wrapper = mountCollections('engineer')
+    await flushPromises()
+
+    expect(wrapper.get('[data-version="v-draft"]').text()).not.toContain('Retire')
+    expect(wrapper.get('[data-version="v-verified"]').text()).not.toContain('Retire')
+    expect(wrapper.get('[data-version="v-active"]').text()).toContain('Retire')
+    expect(wrapper.get('[data-version="v-retired"]').text()).not.toContain('Retire')
+    wrapper.unmount()
+  })
 })

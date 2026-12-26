@@ -701,14 +701,14 @@ class TestP06AndP12RbacAndRedaction:
         assert op.get(f"/api/labeling/{rec_out.id}/image").status_code == 403
         assert op.get(f"/api/labeling/{rec_in.id}/image").status_code == 200
 
-        # Labeled_by is derived from auth and copies into configured baselines_dir
+        # Labeled_by is derived from auth and copies into a versioned DRAFT dir under baselines_dir
         lbl = op.post(
             f"/api/labeling/{rec_in.id}/label",
             json={"label": "normal", "labeled_by": "spoofed_name"},
         )
         assert lbl.status_code == 200
         assert lbl.json()["data"]["labeled_by"] == "real_op"
-        assert (config.storage.baselines_dir / "cam_01" / "default" / "al_frame_1.jpg").exists()
+        assert (config.storage.baselines_dir / "cam_01" / "default" / "v001" / "al_frame_1.jpg").exists()
 
     def test_calibration_rbac_validation_size_limit_and_no_path_leak(self, tmp_path, db):
         app, _ = _make_auth_app(tmp_path, db)

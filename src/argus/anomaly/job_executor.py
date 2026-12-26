@@ -40,6 +40,7 @@ from argus.storage.models import (
     ReleaseOperationStatus,
     TrainingJobStatus,
     TrainingJobType,
+    TrainingRecord,
 )
 
 if TYPE_CHECKING:
@@ -190,6 +191,8 @@ class TrainingJobExecutor:
             # Register while a temporary merged dataset still exists inside
             # trainer.train(), so its data hash describes what was consumed.
             trainer.bind_model_registry(model_registry)
+        if issubclass(type(trainer), ModelTrainer) and training_validator is not None:
+            trainer.bind_training_validator(training_validator)
         bm = getattr(trainer, "_baseline_manager", None)
         if lifecycle is None:
             trainer_lc = (
@@ -345,6 +348,19 @@ class TrainingJobExecutor:
             if not failed:
                 logger.warning("job_executor.late_failure_ignored", job_id=job_id, error=str(e))
                 return True
+            if job.job_type == TrainingJobType.ANOMALY_HEAD.value and getattr(job, "camera_id", None):
+                self._save_training_record(
+                    job=job,
+                    result=getattr(e, "_argus_training_result", None),
+                    status="failed",
+                    error=str(e),
+                    duration_seconds=duration,
+                    export_format=getattr(e, "_argus_export_format", None),
+                    model_type=getattr(e, "_argus_model_type", None),
+                    zone_id=getattr(e, "_argus_zone_id", None) or job.zone_id or "default",
+                    selection=getattr(e, "_argus_selection", None),
+                    scene_input=getattr(e, "_argus_scene_input", None),
+                )
             logger.error("job_executor.failed", job_id=job_id, error=str(e))
             get_error_channel().emit(
                 severity=SEVERITY_ERROR,
@@ -452,6 +468,12 @@ class TrainingJobExecutor:
             # immutable report to the outer conditional failure write.
             exc._argus_baseline_quality = evidence.get("baseline_quality")
             exc._argus_training_metrics = evidence.get("failure_metrics")
+            exc._argus_training_result = evidence.get("training_result")
+            exc._argus_export_format = evidence.get("export_format")
+            exc._argus_model_type = evidence.get("model_type")
+            exc._argus_zone_id = evidence.get("zone_id")
+            exc._argus_selection = evidence.get("selection")
+            exc._argus_scene_input = evidence.get("scene_input")
             raise
 
     def _execute_head_with_evidence(self, job, evidence: dict) -> None:
@@ -547,9 +569,15 @@ class TrainingJobExecutor:
             )
 
         def train_with_evidence(**kwargs):
+            evidence["export_format"] = export_format
+            evidence["model_type"] = model_type
+            evidence["zone_id"] = zone_id
+            evidence["selection"] = selection
+            evidence["scene_input"] = scene_input
             result = self._trainer.train(**kwargs)
             # Capture before context-manager cleanup: a restore/temporary-data
             # cleanup failure must not erase an already produced report.
+            evidence["training_result"] = result
             evidence["baseline_quality"] = _baseline_quality_evidence(getattr(result, "pre_validation", None))
             if scene_input is not None:
                 evidence["failure_metrics"] = {
@@ -839,6 +867,19 @@ class TrainingJobExecutor:
         if not completed:
             raise RuntimeError("Training job state changed before model completion; reconciliation required")
 
+        self._save_training_record(
+            job=job,
+            result=result,
+            status=TrainingJobStatus.COMPLETE.value,
+            error=None,
+            duration_seconds=float(getattr(result, "duration_seconds", 0.0) or 0.0),
+            export_format=getattr(result, "actual_export_format", None) or export_format,
+            model_type=model_type,
+            zone_id=zone_id,
+            selection=selection,
+            scene_input=scene_input,
+            model_path=str(runtime_artifact),
+        )
         self._mark_labeling_entries_trained(job, params, model_version_id)
 
         logger.info(
@@ -849,6 +890,136 @@ class TrainingJobExecutor:
             grade=result.quality_report.grade if result.quality_report else "?",
             version=model_version_id,
         )
+
+    def _save_training_record(
+        self,
+        *,
+        job,
+        result,
+        status: str,
+        error: str | None,
+        duration_seconds: float,
+        export_format: str | None = None,
+        model_type: str | None = None,
+        zone_id: str = "default",
+        selection=None,
+        scene_input=None,
+        model_path: str | None = None,
+    ) -> None:
+        """Persist a TrainingRecord so history, metrics chart, and retraining stay in sync."""
+        save_fn = getattr(self._db, "save_training_record", None)
+        if not callable(save_fn):
+            return
+        camera_id = getattr(job, "camera_id", None)
+        if not camera_id:
+            return
+
+        baseline_version = "default"
+        baseline_versions_json: str | None = None
+        if scene_input is not None:
+            baseline_version = f"scene-{scene_input.lineage['workflow_id']}"
+        elif selection is not None and getattr(selection, "items", None):
+            baseline_version = str(selection.items[-1].version)
+            try:
+                baseline_versions_json = selection.to_json()
+            except Exception:
+                baseline_versions_json = None
+        elif getattr(job, "dataset_version", None):
+            baseline_version = str(job.dataset_version)
+        else:
+            bm = getattr(self._trainer, "_baseline_manager", None)
+            if isinstance(bm, BaselineManager):
+                try:
+                    baseline_version = bm.get_baseline_dir(camera_id, zone_id).name
+                except Exception:
+                    baseline_version = "default"
+
+        pre_val = (
+            result.pre_validation
+            if result is not None and isinstance(getattr(result, "pre_validation", None), dict)
+            else {}
+        )
+        output_val = (
+            result.output_validation
+            if result is not None and isinstance(getattr(result, "output_validation", None), dict)
+            else {}
+        )
+        val_stats = (
+            result.val_stats
+            if result is not None and isinstance(getattr(result, "val_stats", None), dict)
+            else {}
+        )
+        quality = getattr(result, "quality_report", None) if result is not None else None
+        vr = getattr(result, "validation_report", None) if result is not None else None
+
+        val_cm_json = None
+        val_scores_json = None
+        val_labels_json = None
+        if vr is not None:
+            if getattr(vr, "real_confusion_matrix", None):
+                val_cm_json = json.dumps(vr.real_confusion_matrix)
+            if getattr(vr, "real_scores", None) is not None:
+                val_scores_json = json.dumps([round(float(s), 6) for s in vr.real_scores])
+            if getattr(vr, "real_labels", None) is not None:
+                val_labels_json = json.dumps([int(label) for label in vr.real_labels])
+
+        resolved_model_path = model_path or (
+            getattr(result, "model_path", None) if result is not None else None
+        )
+        resolved_export_path = getattr(result, "export_dir", None) if result is not None else None
+        resolved_model_type = model_type or getattr(job, "model_type", None) or "patchcore"
+
+        record = TrainingRecord(
+            camera_id=str(camera_id)[:50],
+            zone_id=str(zone_id or "default")[:50],
+            model_type=str(resolved_model_type)[:30],
+            export_format=str(export_format)[:30] if export_format else None,
+            baseline_version=str(baseline_version)[:20],
+            baseline_versions=baseline_versions_json,
+            baseline_count=int(getattr(result, "image_count", 0) or 0) if result is not None else 0,
+            train_count=int(getattr(result, "train_count", 0) or 0) if result is not None else 0,
+            val_count=int(getattr(result, "val_count", 0) or 0) if result is not None else 0,
+            pre_validation_passed=pre_val.get("passed") is True,
+            corruption_rate=pre_val.get("corruption_rate"),
+            near_duplicate_rate=pre_val.get("near_duplicate_rate"),
+            brightness_std=pre_val.get("brightness_std"),
+            val_score_mean=val_stats.get("mean"),
+            val_score_std=val_stats.get("std"),
+            val_score_max=val_stats.get("max"),
+            val_score_p95=val_stats.get("p95"),
+            quality_grade=getattr(quality, "grade", None) if quality is not None else None,
+            threshold_recommended=(
+                getattr(result, "threshold_recommended", None) if result is not None else None
+            ),
+            val_precision=getattr(vr, "real_precision", None) if vr is not None else None,
+            val_recall=getattr(vr, "real_recall", None) if vr is not None else None,
+            val_f1=getattr(vr, "real_f1", None) if vr is not None else None,
+            val_auroc=getattr(vr, "real_auroc", None) if vr is not None else None,
+            val_pr_auc=getattr(vr, "real_pr_auc", None) if vr is not None else None,
+            val_confusion_matrix=val_cm_json,
+            val_real_sample_count=getattr(vr, "real_sample_count", None) if vr is not None else None,
+            val_scores_json=val_scores_json,
+            val_labels_json=val_labels_json,
+            model_path=str(resolved_model_path)[:500] if resolved_model_path else None,
+            export_path=str(resolved_export_path)[:500] if resolved_export_path else None,
+            checkpoint_valid=output_val.get("checkpoint_valid"),
+            export_valid=output_val.get("export_valid"),
+            smoke_test_passed=output_val.get("smoke_test_passed"),
+            inference_latency_ms=output_val.get("inference_latency_ms"),
+            status=str(status)[:20],
+            error=error,
+            duration_seconds=float(duration_seconds or 0.0),
+            trained_at=datetime.now(timezone.utc),
+        )
+        try:
+            save_fn(record)
+        except Exception as exc:
+            logger.warning(
+                "job_executor.training_record_save_failed",
+                job_id=getattr(job, "job_id", None),
+                camera_id=camera_id,
+                error=str(exc),
+            )
 
     def _mark_labeling_entries_trained(
         self,

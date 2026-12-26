@@ -40,14 +40,13 @@ function goToTrainingTab() {
   router.push({ path: '/models/training', query: { tab: 'pending' } })
 }
 
-// Anomaly head degradation banner — shown red when ANY camera's anomaly
-// detector has fallen back to simplex-only mode. Initial state comes from a
-// one-shot fetch on mount; live updates arrive via the system_degradation
-// WebSocket topic. Failure to load is silently treated as "not degraded" so
-// the banner never appears spuriously.
+// Anomaly & SceneGuard degradation banners — initial anomaly state comes from a
+// one-shot fetch on mount, initial SceneGuard state comes from health/wall snapshots,
+// and live updates for both arrive via the `system_degradation` WebSocket topic.
 const anomalyDegradation = ref<AnomalyDegradationStatus['anomaly'] | null>(null)
-interface AnomalyDegradationWsPayload {
-  type?: 'entered' | 'recovered' | string
+const liveSceneGuardDegradations = ref<Record<string, { camera_id: string; reason: string | null }>>({})
+interface SystemDegradationWsPayload {
+  type?: 'entered' | 'recovered' | 'resolved' | string
   component?: string
   camera_id?: string
   reason?: string | null
@@ -62,33 +61,50 @@ async function fetchAnomalyDegradation() {
   }
 }
 
-useWebSocket<AnomalyDegradationWsPayload>({
+useWebSocket<SystemDegradationWsPayload>({
   topics: ['system_degradation'],
   onMessage: (_topic, data) => {
     // Backend payload shape: {type, component, camera_id, reason, started_at, ...}
     if (!data || typeof data !== 'object') return
-    if (data.type === 'entered' && data.component === 'anomaly') {
-      const existing = anomalyDegradation.value?.cameras ?? []
+    if (data.component === 'anomaly') {
+      if (data.type === 'entered') {
+        const existing = anomalyDegradation.value?.cameras ?? []
+        const camId = data.camera_id ?? ''
+        const nextCamera = {
+          camera_id: camId,
+          degraded: true,
+          reason: data.reason ?? null,
+          since: data.started_at ?? null,
+        }
+        const mergedCameras = camId
+          ? [...existing.filter((c) => c.camera_id !== camId), nextCamera]
+          : [...existing, nextCamera]
+        anomalyDegradation.value = {
+          degraded: true,
+          reason: data.reason ?? anomalyDegradation.value?.reason ?? null,
+          since: anomalyDegradation.value?.since ?? data.started_at ?? null,
+          cameras: mergedCameras,
+        }
+      } else if (data.type === 'recovered' || data.type === 'resolved') {
+        // Re-query to pick up other cameras still degraded; recovery for one
+        // camera does not necessarily mean the whole system is nominal again.
+        fetchAnomalyDegradation()
+      }
+      return
+    }
+    if (data.component === 'scene_guard') {
       const camId = data.camera_id ?? ''
-      const nextCamera = {
-        camera_id: camId,
-        degraded: true,
-        reason: data.reason ?? null,
-        since: data.started_at ?? null,
+      if (!camId) return
+      if (data.type === 'entered' || data.type === 'blocked') {
+        liveSceneGuardDegradations.value = {
+          ...liveSceneGuardDegradations.value,
+          [camId]: { camera_id: camId, reason: data.reason ?? null },
+        }
+      } else if (data.type === 'recovered' || data.type === 'resolved') {
+        const next = { ...liveSceneGuardDegradations.value }
+        delete next[camId]
+        liveSceneGuardDegradations.value = next
       }
-      const mergedCameras = camId
-        ? [...existing.filter((c) => c.camera_id !== camId), nextCamera]
-        : [...existing, nextCamera]
-      anomalyDegradation.value = {
-        degraded: true,
-        reason: data.reason ?? anomalyDegradation.value?.reason ?? null,
-        since: anomalyDegradation.value?.since ?? data.started_at ?? null,
-        cameras: mergedCameras,
-      }
-    } else if (data.type === 'recovered' && data.component === 'anomaly') {
-      // Re-query to pick up other cameras still degraded; recovery for one
-      // camera does not necessarily mean the whole system is nominal again.
-      fetchAnomalyDegradation()
     }
   },
   fallbackPoll: fetchAnomalyDegradation,
@@ -98,6 +114,31 @@ const anomalyDegradedReason = computed(() => anomalyDegradation.value?.reason ??
 const anomalyDegradedCameras = computed(() => {
   const cams = anomalyDegradation.value?.cameras ?? []
   return cams.filter((c) => c.degraded).map((c) => c.camera_id).join('、')
+})
+
+const sceneGuardBlockedMap = computed<Record<string, string>>(() => {
+  const map: Record<string, string> = {}
+  for (const cam of health.value?.cameras ?? []) {
+    if (cam.scene_guard_usable === false || cam.detection_reason === 'scene_guard_blocked') {
+      map[cam.camera_id] = cam.scene_guard_reason || '机位校验未通过'
+    }
+  }
+  for (const cam of cameras.value) {
+    if (cam.degradation === 'scene_guard' || cam.degradation === 'scene_guard_blocked') {
+      map[cam.camera_id] = map[cam.camera_id] || '场景安全门未放行'
+    }
+  }
+  for (const entry of Object.values(liveSceneGuardDegradations.value)) {
+    map[entry.camera_id] = entry.reason || map[entry.camera_id] || '机位校验未通过'
+  }
+  return map
+})
+
+const sceneGuardDegradedCameraList = computed(() => Object.keys(sceneGuardBlockedMap.value))
+const sceneGuardDegradedCameras = computed(() => sceneGuardDegradedCameraList.value.join('、'))
+const sceneGuardDegradedReason = computed(() => {
+  const firstId = sceneGuardDegradedCameraList.value[0]
+  return firstId ? sceneGuardBlockedMap.value[firstId] : '机位校验未通过'
 })
 
 // True until the very first wall-status fetch completes — used to swap the
@@ -384,6 +425,22 @@ function sparklineFill(values: number[]): string {
       </a-alert>
 
       <a-alert
+        v-if="sceneGuardDegradedCameraList.length > 0"
+        type="warning"
+        show-icon
+        data-test="scene-guard-degradation-banner"
+        style="margin: 0 18px 4px"
+      >
+        <template #message>
+          场景安全门阻断：检测与告警已暂停
+          <span v-if="sceneGuardDegradedCameras"> ({{ sceneGuardDegradedCameras }})</span>
+        </template>
+        <template #description>
+          原因：{{ sceneGuardDegradedReason }}。视频预览保持可用；请检查机位或重新确认已批准场景。
+        </template>
+      </a-alert>
+
+      <a-alert
         v-if="canManageTraining && pendingCount > 0"
         type="warning"
         show-icon
@@ -433,7 +490,12 @@ function sparklineFill(values: number[]): string {
                   <div style="display:flex;gap:6px">
                     <span class="chip green" v-if="isCameraConnected(cam.camera_id)">视频在线</span>
                     <span class="chip red" v-else>OFFLINE</span>
-                    <span class="chip amber">AI</span>
+                    <span
+                      v-if="sceneGuardBlockedMap[cam.camera_id]"
+                      class="chip red"
+                      :title="sceneGuardBlockedMap[cam.camera_id]"
+                    >场景阻断</span>
+                    <span v-else class="chip amber">AI</span>
                   </div>
                 </div>
                 

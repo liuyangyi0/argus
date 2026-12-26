@@ -104,10 +104,19 @@ export const useBaselineStore = defineStore('baselineStore', () => {
   const optimizingBaseline = ref<string | null>(null)
 
   // ── Version workflow actions ──
-  async function verifyBaselineVersion(cameraId: string, version: string, verifiedBy: string) {
+  async function verifyBaselineVersion(
+    cameraId: string,
+    version: string,
+    verifiedBySecondary?: string,
+  ) {
     verifyingVersion.value = version
     try {
-      await apiVerifyBaseline({ camera_id: cameraId, version, verified_by: verifiedBy })
+      const secondary = verifiedBySecondary?.trim() || undefined
+      await apiVerifyBaseline({
+        camera_id: cameraId,
+        version,
+        ...(secondary ? { verified_by_secondary: secondary } : {}),
+      })
       await loadBaselineVersions(cameraId)
       await loadBaselines()
     } finally {
@@ -169,14 +178,24 @@ export const useBaselineStore = defineStore('baselineStore', () => {
   }
 
   // ── Optimize (two-step: preview then execute) ──
-  async function previewOptimize(cameraId: string, zoneId = 'default', targetRatio = 0.2) {
-    return apiPreviewOptimize({ camera_id: cameraId, zone_id: zoneId, target_ratio: targetRatio })
+  async function previewOptimize(cameraId: string, version?: string, zoneId = 'default', targetRatio = 0.2) {
+    return apiPreviewOptimize({
+      camera_id: cameraId,
+      zone_id: zoneId,
+      ...(version ? { version } : {}),
+      target_ratio: targetRatio,
+    })
   }
 
   async function executeOptimize(cameraId: string, version: string, zoneId = 'default', targetRatio = 0.2) {
     optimizingBaseline.value = `${cameraId}-${version}`
     try {
-      const res = await apiOptimizeBaseline({ camera_id: cameraId, zone_id: zoneId, target_ratio: targetRatio })
+      const res = await apiOptimizeBaseline({
+        camera_id: cameraId,
+        zone_id: zoneId,
+        version,
+        target_ratio: targetRatio,
+      })
       await loadBaselines()
       return res
     } finally {

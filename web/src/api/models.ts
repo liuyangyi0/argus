@@ -48,6 +48,16 @@ export const recalibrateModel = (versionId: string) =>
     .then(unwrap)
 
 // ── Release Pipeline ──
+export interface ReleaseEvidenceSources {
+  regression_report_path: string
+  config_path: string
+  scene_profile_path: string
+  baseline_path: string
+  corpus_path: string
+  soak_report_path: string
+  soak_telemetry_path: string
+}
+
 export interface ModelReleaseRequest {
   target_stage: string
   triggered_by?: string
@@ -55,6 +65,7 @@ export interface ModelReleaseRequest {
   canary_camera_id?: string
   expected_revision?: number
   idempotency_key?: string
+  release_evidence_sources?: ReleaseEvidenceSources
 }
 
 export interface ModelRollbackRequest {

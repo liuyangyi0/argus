@@ -492,6 +492,63 @@ describe('ModelTable release actions', () => {
     expect(row.text()).toContain('Readiness · NO-GO · 1 项未通过')
   })
 
+  it('shows 可晋级生产 and opens controlled production promotion guidance when production_ready is true', async () => {
+    const canary = {
+      model_version_id: 'canary-ready',
+      camera_id: 'dev_cam',
+      model_type: 'patchcore',
+      stage: 'canary',
+      is_active: true,
+      runtime_state: 'applied',
+      created_at: '2026-07-14T00:00:00Z',
+    }
+    const wrapper = mountTable({
+      models: [...models(), canary],
+      releaseReadiness: {
+        'canary-ready': {
+          model_version_id: 'canary-ready',
+          camera_id: 'dev_cam',
+          target_stage: 'production',
+          status: 'ready',
+          production_ready: true,
+          promotion_allowed: true,
+          operation_id: null,
+          desired_stage: null,
+          desired_status: null,
+          applied_stage: 'canary',
+          applied_revision: 5,
+          runtime_state: { primary_model_version: 'canary-ready' },
+          gates: [
+            {
+              key: 'trusted_soak',
+              label: '可信 72 小时 soak',
+              passed: true,
+              blocking: true,
+              reason: null,
+            },
+          ],
+          reasons: [],
+          checked_at: '2026-07-15T00:00:00Z',
+        },
+      },
+    })
+
+    const row = wrapper.find('[data-vid="canary-ready"]')
+    const readyBtn = row.findAll('button').find(b => b.text().includes('可晋级生产'))
+    expect(readyBtn).toBeTruthy()
+    expect(readyBtn!.attributes('disabled')).toBeUndefined()
+    expect(row.text()).not.toContain('生产 NO-GO')
+
+    await readyBtn!.trigger('click')
+    await flushPromises()
+
+    expect(wrapper.find('[data-test="production-promote-guidance"]').exists()).toBe(true)
+    expect(wrapper.text()).toContain('生产晋级指引与受控提交')
+    // OK button stays disabled until all 7 server-side evidence source paths are supplied
+    expect(wrapper.find('[data-test="modal-ok"]').attributes('disabled')).toBeDefined()
+    wrapper.unmount()
+  })
+
   it('distinguishes an applied production model whose current safety gates failed', () => {
     const wrapper = mountTable({
       releaseReadiness: {

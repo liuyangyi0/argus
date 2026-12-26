@@ -924,6 +924,7 @@ class Database:
         workflow_status: str,
         notes: str | None = None,
         assigned_to: str | None = None,
+        acknowledged_by: str | None = None,
     ) -> bool:
         """Transition alert workflow status with optional notes/assignment."""
         valid_statuses = {s.value for s in AlertWorkflowStatus}
@@ -942,6 +943,10 @@ class Database:
                 record.assigned_to = assigned_to
             if workflow_status in ("resolved", "closed"):
                 record.resolved_at = datetime.now(timezone.utc)
+            if acknowledged_by and workflow_status in (
+                "acknowledged", "confirmed_anomaly", "false_positive", "resolved", "closed",
+            ):
+                record.acknowledged_by = acknowledged_by
             self._append_alert_outbox(session, record, "workflow_changed")
             session.commit()
             return True
@@ -1844,7 +1849,7 @@ class Database:
             stats["total"] += count
             stats[status_val] = count
 
-        # Count labels by type
+        # Count labels by type and untrained labeled entries
         with self.get_session() as session:
             label_stmt = (
                 select(LabelingQueueRecord.label, sa_func.count())
@@ -1855,6 +1860,21 @@ class Database:
                 label_stmt = label_stmt.where(LabelingQueueRecord.camera_id == camera_id)
             label_rows = session.execute(label_stmt).all()
 
+            untrained_stmt = (
+                select(sa_func.count())
+                .select_from(LabelingQueueRecord)
+                .where(
+                    LabelingQueueRecord.status == LabelingQueueStatus.LABELED,
+                    LabelingQueueRecord.trained_into.is_(None),
+                )
+            )
+            if camera_id:
+                untrained_stmt = untrained_stmt.where(
+                    LabelingQueueRecord.camera_id == camera_id
+                )
+            untrained_labeled = int(session.scalar(untrained_stmt) or 0)
+
+        stats["untrained_labeled"] = untrained_labeled
         stats["by_label"] = {label: count for label, count in label_rows if label}
         return stats
 

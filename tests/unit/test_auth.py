@@ -493,7 +493,14 @@ class TestMeEndpoint:
         resp = client.get("/api/me")
         assert resp.status_code == 200
         body = resp.json()["data"]
-        assert body == {"username": "bob", "role": "viewer"}
+        assert "display_name" not in body
+        assert body == {
+            "username": "bob",
+            "role": "viewer",
+            "auth_enabled": True,
+            "auth_method": "session",
+            "requires_password_change": False,
+        }
 
     def test_session_uses_current_database_role_and_fails_closed_when_disabled(
         self,

@@ -77,6 +77,17 @@ def _get_fusion(request: Request):
     return getattr(request.app.state, "sensor_fusion", None)
 
 
+def _is_fusion_enabled(request: Request, fusion: object) -> bool:
+    """Return True only when sensor fusion is enabled in both runtime and config."""
+    if not bool(getattr(fusion, "enabled", False)):
+        return False
+    config = getattr(request.app.state, "config", None)
+    sf_cfg = getattr(config, "sensor_fusion", None)
+    if sf_cfg is not None and not bool(getattr(sf_cfg, "enabled", False)):
+        return False
+    return True
+
+
 @router.post("/signal")
 async def set_signal(request: Request, payload: SensorSignalRequest) -> JSONResponse:
     """Upsert an external sensor signal.
@@ -90,6 +101,9 @@ async def set_signal(request: Request, payload: SensorSignalRequest) -> JSONResp
     fusion = _get_fusion(request)
     if fusion is None:
         return api_unavailable("传感器融合未配置")
+
+    if not _is_fusion_enabled(request, fusion):
+        return api_success({"applied": False, "reason": "sensors_disabled"})
 
     try:
         fusion.set_signal(
@@ -120,6 +134,13 @@ async def set_reading(request: Request, payload: SensorReadingRequest) -> JSONRe
     fusion = _get_fusion(request)
     if fusion is None:
         return api_unavailable("传感器融合未配置")
+
+    if not _is_fusion_enabled(request, fusion):
+        return api_success({
+            "applied": False,
+            "reason": "sensors_disabled",
+            "decision": None,
+        })
 
     try:
         decision = fusion.set_reading(

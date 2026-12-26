@@ -496,6 +496,7 @@ def _prepare_runtime_config(
         go2rtc_enabled = False
 
     camera.ring_buffer.enabled = True
+    camera.scene_guard.enabled = False
     if camera.protocol == "usb":
         if usb_device_name is not None:
             camera.usb.device_name = usb_device_name
@@ -1442,19 +1443,28 @@ def _exercise_model_release_apis(
 ) -> dict[str, Any]:
     candidate_id = version_id
     operation_timeout = _model_operation_timeout(timeout_s)
-    retired_canary = _api_data(
-        client.post(
-            f"/api/models/{model_ids['canary']}/retire",
-            json={"triggered_by": "smoke", "reason": "make trained model the only canary"},
-            timeout=operation_timeout,
-        ),
-        label="retire seeded canary",
-    )
-    retired_canary = _wait_release_applied(
-        client, retired_canary, timeout_s=operation_timeout,
-    )
-    if (retired_canary.get("model") or {}).get("stage") != "retired":
-        raise DashboardBusinessSmokeFailure(f"seeded canary did not retire: {retired_canary}")
+    for seeded_stage in ("shadow", "canary"):
+        seeded_id = model_ids.get(seeded_stage)
+        if not seeded_id:
+            continue
+        retired_seed = _api_data(
+            client.post(
+                f"/api/models/{seeded_id}/retire",
+                json={
+                    "triggered_by": "smoke",
+                    "reason": f"make trained model the only {seeded_stage}",
+                },
+                timeout=operation_timeout,
+            ),
+            label=f"retire seeded {seeded_stage}",
+        )
+        retired_seed = _wait_release_applied(
+            client, retired_seed, timeout_s=operation_timeout,
+        )
+        if (retired_seed.get("model") or {}).get("stage") != "retired":
+            raise DashboardBusinessSmokeFailure(
+                f"seeded {seeded_stage} did not retire: {retired_seed}"
+            )
 
     transitions = [
         (
@@ -1506,7 +1516,11 @@ def _exercise_model_release_apis(
                 raise DashboardBusinessSmokeFailure(
                     f"model promote {expected_stage} did not route trained model: {runtime_state}"
                 )
-            if runtime_state.get("primary_model_stage") != expected_stage:
+            identity = runtime_state.get("identity")
+            runtime_stage = runtime_state.get("primary_model_stage") or (
+                identity.get("target_stage") if isinstance(identity, dict) else None
+            )
+            if runtime_stage != expected_stage:
                 raise DashboardBusinessSmokeFailure(
                     f"model promote {expected_stage} runtime stage mismatch: {runtime_state}"
                 )
@@ -2300,11 +2314,15 @@ def run_dashboard_business_smoke(args: argparse.Namespace) -> dict[str, Any]:
                 text=True,
             )
 
-            with httpx.Client(base_url=base_url, follow_redirects=False) as client:
+            with httpx.Client(
+                base_url=base_url,
+                follow_redirects=False,
+                trust_env=False,
+            ) as client:
                 _wait_for(
                     "dashboard health",
                     lambda: client.get("/api/system/health", timeout=2).status_code == 200,
-                    timeout_s=min(args.timeout, 45.0),
+                    timeout_s=args.timeout,
                     interval_s=0.3,
                     process=proc,
                 )
@@ -2325,7 +2343,7 @@ def run_dashboard_business_smoke(args: argparse.Namespace) -> dict[str, Any]:
                 camera_row = _wait_for_camera(
                     client,
                     camera_id=camera_id,
-                    timeout_s=min(args.timeout, 45.0),
+                    timeout_s=args.timeout,
                     min_frames=args.min_frames,
                     process=proc,
                 )

@@ -105,11 +105,41 @@ export type PipelineMode =
   | 'training'
 
 export interface CameraHealth {
+  camera_id?: string
+  connected?: boolean
+  frames_captured?: number
+  avg_latency_ms?: number
+  reconnect_count?: number
+  last_frame_time?: number
+  error?: string | null
+  observed_since?: number
+  capture_state?: string
+  is_stale?: boolean
+  consecutive_failures?: number
+  degraded?: boolean
+  scene_guard_usable?: boolean | null
+  scene_guard_state?: string | null
+  scene_guard_reason?: string | null
+  model_ready?: boolean | null
+  model_error?: string | null
+  pipeline_mode?: PipelineMode | null
+  detection_state?: string
+  detection_reason?: string | null
   status?: string
   last_heartbeat?: string | null
   recent_errors?: string[] | null
   fps?: number | null
   [k: string]: unknown
+}
+
+export interface CameraRuntimeLifecycle {
+  state: 'cleanup_failed' | 'stopping' | 'draining' | 'starting' | 'running' | 'source_only' | 'runtime_dead' | 'stopped' | string
+  generation?: number
+  reason?: string | null
+  starting?: boolean
+  stopping?: boolean
+  cleanup_pending?: boolean
+  legacy_error?: string | null
 }
 
 export interface CameraSummary {
@@ -119,6 +149,8 @@ export interface CameraSummary {
   region_name?: string | null
   connected: boolean
   running: boolean
+  error?: string | null
+  lifecycle?: CameraRuntimeLifecycle | null
   pipeline_mode?: PipelineMode | null
   health?: CameraHealth | null
   capture_status?: CameraCaptureStatus | null
@@ -295,6 +327,7 @@ export interface CameraDetailPayload {
   name: string
   connected: boolean
   running: boolean
+  lifecycle?: CameraRuntimeLifecycle | null
   model_backend?: string | null
   expected_model_backend?: string | null
   stats?: CameraStats | null
@@ -304,7 +337,7 @@ export interface CameraDetailPayload {
   runtime?: CameraRuntimeDetail | null
   runner?: Record<string, unknown> | null
   detector?: CameraDetectorStatus | null
-  health?: Record<string, unknown> | null
+  health?: CameraHealth | null
   candidate_diagnostics?: unknown[]
   source_diagnostics?: CameraSourceDiagnostics | null
   scene_guard?: SceneGuardStatus | null
@@ -499,6 +532,14 @@ export interface HealthCamera {
   connected: boolean
   frames_captured: number
   avg_latency_ms: number
+  capture_state?: string
+  scene_guard_usable?: boolean | null
+  scene_guard_state?: string | null
+  scene_guard_reason?: string | null
+  model_ready?: boolean | null
+  model_error?: string | null
+  detection_state?: string
+  detection_reason?: string | null
 }
 
 export type UserRole = 'admin' | 'engineer' | 'operator' | 'viewer'
@@ -869,8 +910,9 @@ export interface ABLiveCompareResponse {
 export interface BatchInferenceResponse {
   results: Array<{
     path: string
-    score: number
-    is_anomalous: boolean
+    score?: number | null
+    is_anomalous?: boolean | null
+    detection_failed?: boolean
     error?: string
   }>
   scored: number

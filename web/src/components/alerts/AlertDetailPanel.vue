@@ -2,7 +2,7 @@
 import { ref, computed, watch, nextTick, onMounted, onBeforeUnmount } from 'vue'
 import { storeToRefs } from 'pinia'
 import {
-  Tag, Button, Typography, Tooltip, Segmented, message,
+  Tag, Button, Typography, Tooltip, Segmented, Modal, message,
 } from 'ant-design-vue'
 import {
   CloseOutlined,
@@ -16,7 +16,11 @@ import {
 import { useRouter } from 'vue-router'
 import { useAlertStore } from '../../stores/useAlertStore'
 import { useAuthStore } from '../../stores/useAuthStore'
-import { downloadEvidencePackage } from '../../api/alerts'
+import {
+  downloadEvidencePackage,
+  getAnnotations,
+  type AlertAnnotation,
+} from '../../api/alerts'
 import { scoreColor } from '../../utils/colors'
 import { formatTimestamp } from '../../utils/time'
 import { extractErrorMessage } from '../../utils/error'
@@ -43,6 +47,60 @@ const canViewModelRegistry = computed(() => auth.hasRole(['admin', 'engineer']))
 
 const imageMode = ref<'composite' | 'snapshot' | 'heatmap' | 'compare'>('composite')
 const annotationMode = ref(false)
+const savedAnnotations = ref<AlertAnnotation[]>([])
+let annotationsRequestSeq = 0
+
+const workflowNotes = ref('')
+const fpCategory = ref('')
+const workflowSubmitting = ref(false)
+
+const FP_CATEGORIES: Array<{ value: string; label: string }> = [
+  { value: 'lens_glare', label: '镜头反光' },
+  { value: 'insect', label: '昆虫' },
+  { value: 'shadow', label: '光影变化' },
+  { value: 'vibration', label: '相机振动' },
+  { value: 'insulation', label: '保温棉脱落' },
+  { value: 'condensation', label: '冷凝水/雾气' },
+  { value: 'other', label: '其他' },
+]
+
+const ANNOTATION_COLORS: Record<string, string> = {
+  anomaly: '#ef4444',
+  false_positive: '#22c55e',
+  suspicious: '#f59e0b',
+}
+const ANNOTATION_LABELS: Record<string, string> = {
+  anomaly: '异物',
+  false_positive: '误报',
+  suspicious: '可疑',
+}
+
+function annotationColor(label: string): string {
+  return ANNOTATION_COLORS[label] || '#6b7280'
+}
+
+function annotationLabel(label: string): string {
+  return ANNOTATION_LABELS[label] || label
+}
+
+async function loadSavedAnnotations(alertId: string) {
+  const seq = ++annotationsRequestSeq
+  savedAnnotations.value = []
+  if (!alertId || typeof getAnnotations !== 'function') return
+  try {
+    const res = await getAnnotations(alertId)
+    if (seq !== annotationsRequestSeq || selectedAlert.value?.alert_id !== alertId) return
+    savedAnnotations.value = Array.isArray(res?.annotations) ? res.annotations : []
+  } catch {
+    if (seq === annotationsRequestSeq) {
+      savedAnnotations.value = []
+    }
+  }
+}
+
+function handleAnnotationsSaved(next: AlertAnnotation[]) {
+  savedAnnotations.value = next.map(a => ({ ...a }))
+}
 
 const viewMode = ref<'recording' | 'snapshot'>('snapshot')
 const detailPanelRef = ref<HTMLElement | null>(null)
@@ -51,11 +109,17 @@ watch(() => selectedAlert.value?.alert_id, async (alertId) => {
   viewMode.value = 'snapshot'
   imageMode.value = 'composite'
   annotationMode.value = false
+  workflowNotes.value = selectedAlert.value?.notes || ''
+  fpCategory.value = ''
   if (alertId) {
+    void loadSavedAnnotations(alertId)
     await nextTick()
     detailPanelRef.value?.focus()
+  } else {
+    annotationsRequestSeq++
+    savedAnnotations.value = []
   }
-})
+}, { immediate: true })
 
 // Track the compare/annotation layer's rendered size so we aren't hard-coding
 // 640×480 for frames that may actually be 1280×720 or larger.
@@ -341,24 +405,101 @@ const hasMultiCam = computed(() => {
   return false
 })
 
-async function handleAcknowledge() {
-  if (!selectedAlert.value) return
+const workflowStatus = computed(() => selectedAlert.value?.workflow_status || 'new')
+const canAcknowledgeOrConfirm = computed(() => (
+  canMutateAlert.value && ['new', 'uncertain'].includes(workflowStatus.value)
+))
+const canMarkFalsePositive = computed(() => (
+  canMutateAlert.value
+  && ['new', 'acknowledged', 'confirmed_anomaly', 'investigating', 'uncertain'].includes(workflowStatus.value)
+))
+const canResolveAlert = computed(() => (
+  canMutateAlert.value
+  && ['acknowledged', 'confirmed_anomaly', 'investigating', 'uncertain'].includes(workflowStatus.value)
+))
+const canCloseAlert = computed(() => (
+  canMutateAlert.value && workflowStatus.value === 'resolved'
+))
+
+const severityPolicyHint = computed(() => {
+  const sev = selectedAlert.value?.severity
+  if (sev === 'high') return '高危告警策略：须在详情页核验证据后提交状态变更'
+  if (sev === 'medium') return '中危告警策略：受理或标记误报需经二次确认'
+  return ''
+})
+
+async function executeWorkflowTransition(
+  status: string,
+  successText: string,
+  options?: { includeCategory?: boolean },
+) {
+  const alert = selectedAlert.value
+  if (!alert || workflowSubmitting.value) return
+  workflowSubmitting.value = true
   try {
-    await store.ackAlert(selectedAlert.value.alert_id)
-    message.success('已确认')
+    const notes = workflowNotes.value.trim() || undefined
+    const category = options?.includeCategory ? (fpCategory.value || undefined) : undefined
+    await store.transitionAlertWorkflow(alert.alert_id, {
+      status,
+      notes,
+      category,
+      confirmed: true,
+      from_detail_view: true,
+    })
+    message.success(successText)
   } catch (e) {
-    message.error(extractErrorMessage(e, '确认失败'))
+    message.error(extractErrorMessage(e, '状态更新失败'))
+  } finally {
+    workflowSubmitting.value = false
   }
 }
 
-async function handleFalsePositive() {
-  if (!selectedAlert.value) return
-  try {
-    await store.fpAlert(selectedAlert.value.alert_id)
-    message.success('已标记误报')
-  } catch (e) {
-    message.error(extractErrorMessage(e, '标记失败'))
+function submitWorkflowWithPolicy(
+  status: string,
+  successText: string,
+  options?: { includeCategory?: boolean; actionLabel?: string },
+) {
+  const alert = selectedAlert.value
+  if (!alert) return
+  const requiresModalConfirm = (
+    (alert.severity === 'medium' || alert.severity === 'high')
+    && (status === 'acknowledged' || status === 'false_positive')
+  )
+  if (requiresModalConfirm) {
+    const sevText = alert.severity === 'high' ? '高危' : '中危'
+    Modal.confirm({
+      title: `确认执行「${options?.actionLabel || status}」？`,
+      content: `该告警为${sevText}级别，确认按 UX v2 流程在详情页提交此处理结果？`,
+      okText: '确认提交',
+      cancelText: '取消',
+      onOk: () => executeWorkflowTransition(status, successText, options),
+    })
+    return
   }
+  void executeWorkflowTransition(status, successText, options)
+}
+
+function handleAcknowledge() {
+  submitWorkflowWithPolicy('acknowledged', '已受理告警', { actionLabel: '确认受理' })
+}
+
+function handleConfirmRealAnomaly() {
+  submitWorkflowWithPolicy('confirmed_anomaly', '已确认真实异常', { actionLabel: '确认真实' })
+}
+
+function handleFalsePositive() {
+  submitWorkflowWithPolicy('false_positive', '已标记误报', {
+    includeCategory: true,
+    actionLabel: '标记误报',
+  })
+}
+
+function handleResolve() {
+  submitWorkflowWithPolicy('resolved', '已标记为已解决', { actionLabel: '标记已解决' })
+}
+
+function handleClose() {
+  submitWorkflowWithPolicy('closed', '告警已关闭', { actionLabel: '关闭告警' })
 }
 
 const deleting = ref(false)
@@ -559,12 +700,42 @@ function goToModelVersion() {
               :alt="selectedAlert.alert_id"
               @load="updateAnnotationSize"
             />
+            <svg
+              v-if="!annotationMode && savedAnnotations.length > 0"
+              class="saved-annotations-svg"
+              data-test="saved-annotations-overlay"
+              :viewBox="`0 0 ${annotationSize.width} ${annotationSize.height}`"
+              preserveAspectRatio="xMidYMid meet"
+            >
+              <g v-for="(anno, idx) in savedAnnotations" :key="idx">
+                <rect
+                  :x="anno.x"
+                  :y="anno.y"
+                  :width="anno.width"
+                  :height="anno.height"
+                  :stroke="annotationColor(anno.label)"
+                  :fill="`${annotationColor(anno.label)}33`"
+                  stroke-width="2"
+                />
+                <text
+                  :x="anno.x + 4"
+                  :y="Math.max(14, anno.y + 14)"
+                  :fill="annotationColor(anno.label)"
+                  font-size="12"
+                  font-weight="600"
+                >
+                  {{ annotationLabel(anno.label) }}
+                </text>
+              </g>
+            </svg>
             <AnnotationOverlay
               v-if="annotationMode && canMutateAlert"
               :width="annotationSize.width"
               :height="annotationSize.height"
               :alert-id="selectedAlert.alert_id"
               :camera-id="selectedAlert.camera_id"
+              :initial-annotations="savedAnnotations"
+              @saved="handleAnnotationsSaved"
             />
           </div>
         </div>
@@ -580,6 +751,19 @@ function goToModelVersion() {
           >
             {{ annotationMode ? '关闭标注' : '标注画框' }}
           </Button>
+          <Tag v-if="savedAnnotations.length > 0" color="blue" data-test="saved-annotations-count" style="margin: 0">
+            已保存标注 {{ savedAnnotations.length }} 处
+          </Tag>
+        </div>
+        <div v-if="savedAnnotations.length > 0" class="saved-annotations-summary" data-test="saved-annotations-list">
+          <Tag
+            v-for="(anno, idx) in savedAnnotations"
+            :key="idx"
+            :color="anno.label === 'anomaly' ? 'red' : anno.label === 'false_positive' ? 'green' : 'orange'"
+            style="margin: 0"
+          >
+            {{ annotationLabel(anno.label) }} ({{ anno.x }}, {{ anno.y }}, {{ anno.width }}×{{ anno.height }})
+          </Tag>
         </div>
       </div>
 
@@ -819,24 +1003,80 @@ function goToModelVersion() {
             <b>{{ workflowLabel[selectedAlert.workflow_status] || '待处理' }}</b>
           </div>
           <div class="meta-panel-bd actions-panel-bd">
+            <div v-if="canMutateAlert && severityPolicyHint" class="workflow-policy-hint" data-test="workflow-policy-hint">
+              {{ severityPolicyHint }}
+            </div>
+            <template v-if="canMutateAlert && (canAcknowledgeOrConfirm || canMarkFalsePositive || canResolveAlert || canCloseAlert)">
+              <textarea
+                v-model="workflowNotes"
+                class="workflow-notes-input"
+                data-test="workflow-notes-input"
+                rows="2"
+                placeholder="处理备注（可选，将随工作流记录审计）"
+              />
+              <select
+                v-if="canMarkFalsePositive"
+                v-model="fpCategory"
+                class="workflow-select"
+                data-test="workflow-fp-category"
+                aria-label="误报原因分类"
+              >
+                <option value="">误报原因分类（标记误报时可选）</option>
+                <option v-for="cat in FP_CATEGORIES" :key="cat.value" :value="cat.value">
+                  {{ cat.label }}
+                </option>
+              </select>
+            </template>
             <Button
-              v-if="canMutateAlert && selectedAlert.workflow_status === 'new'"
+              v-if="canAcknowledgeOrConfirm"
               type="primary"
               block
-              @click="handleAcknowledge"
+              :loading="workflowSubmitting"
+              data-test="workflow-confirm-btn"
+              @click="handleConfirmRealAnomaly"
             >
               <template #icon><CheckCircleOutlined /></template>
               确认真实
             </Button>
             <Button
-              v-if="canMutateAlert && (selectedAlert.workflow_status === 'new' || selectedAlert.workflow_status === 'acknowledged')"
+              v-if="canAcknowledgeOrConfirm"
               block
+              :loading="workflowSubmitting"
+              data-test="workflow-ack-btn"
+              @click="handleAcknowledge"
+            >
+              确认受理
+            </Button>
+            <Button
+              v-if="canResolveAlert"
+              type="primary"
+              block
+              :loading="workflowSubmitting"
+              data-test="workflow-resolve-btn"
+              @click="handleResolve"
+            >
+              标记已解决
+            </Button>
+            <Button
+              v-if="canCloseAlert"
+              block
+              :loading="workflowSubmitting"
+              data-test="workflow-close-btn"
+              @click="handleClose"
+            >
+              关闭告警
+            </Button>
+            <Button
+              v-if="canMarkFalsePositive"
+              block
+              :loading="workflowSubmitting"
+              data-test="workflow-fp-btn"
               @click="handleFalsePositive"
             >
               <template #icon><StopOutlined /></template>
               标记误报
             </Button>
-            <div v-if="!canMutateAlert || (selectedAlert.workflow_status !== 'new' && selectedAlert.workflow_status !== 'acknowledged')" class="status-display">
+            <div v-if="!canMutateAlert || (!canAcknowledgeOrConfirm && !canMarkFalsePositive && !canResolveAlert && !canCloseAlert)" class="status-display">
               <Tag :color="workflowColor[selectedAlert.workflow_status]" style="font-size: 13px; padding: 4px 16px">
                 {{ workflowLabel[selectedAlert.workflow_status] }}
               </Tag>
@@ -976,8 +1216,43 @@ function goToModelVersion() {
 }
 .image-action-bar {
   display: flex;
+  align-items: center;
+  flex-wrap: wrap;
   gap: 6px;
   margin-top: 6px;
+}
+.saved-annotations-svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  z-index: 5;
+}
+.saved-annotations-summary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+}
+.workflow-policy-hint {
+  font-size: 12px;
+  color: #b45309;
+  background: rgba(245, 158, 11, 0.1);
+  border: 1px solid rgba(245, 158, 11, 0.25);
+  border-radius: 4px;
+  padding: 6px 8px;
+  line-height: 1.4;
+}
+.workflow-notes-input,
+.workflow-select {
+  width: 100%;
+  font-size: 12px;
+  padding: 6px 8px;
+  border-radius: 4px;
+  border: 1px solid var(--argus-border, #d9d9d9);
+  background: var(--argus-surface, #fff);
+  color: var(--argus-text, inherit);
 }
 
 .no-image-placeholder {

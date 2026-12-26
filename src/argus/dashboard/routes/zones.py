@@ -30,30 +30,84 @@ def _deny_without_zone_edit(request: Request):
     return api_forbidden("权限不足")
 
 
-def _persist_zones(request: Request, camera_id: str, zones: list) -> None:
-    """Persist zone changes for *camera_id* back to the YAML config file.
+def _find_config_camera(request: Request, camera_id: str):
+    """Find a configured camera in ``app.state.config`` without touching manager internals."""
+    config = getattr(request.app.state, "config", None)
+    if config is None:
+        return None
+    return next(
+        (
+            cam
+            for cam in getattr(config, "cameras", []) or []
+            if getattr(cam, "camera_id", None) == camera_id
+        ),
+        None,
+    )
 
-    Updates both the in-memory ``app.state.config`` and the file on disk.
-    Silently skips when ``config_path`` is unavailable (e.g. tests).
+
+def _get_camera_zones(request: Request, camera_manager, camera_id: str) -> list | None:
+    """Read zones from a running pipeline first, then fall back to configured cameras."""
+    if camera_manager is not None:
+        get_zones = getattr(camera_manager, "get_camera_zones_snapshot", None)
+        if callable(get_zones):
+            snapshot = get_zones(camera_id)
+            if snapshot is not None:
+                return list(snapshot)
+    cfg_cam = _find_config_camera(request, camera_id)
+    if cfg_cam is not None:
+        return list(getattr(cfg_cam, "zones", []) or [])
+    return None
+
+
+def _persist_zones(request: Request, camera_id: str, zones: list) -> None:
+    """Persist zone changes for *camera_id* to in-memory config and YAML on disk.
+
+    Always updates ``app.state.config`` when present (even if ``config_path`` is
+    None in tests) and writes to disk whenever ``config_path`` is configured.
     """
     config = getattr(request.app.state, "config", None)
     config_path = getattr(request.app.state, "config_path", None)
-    if config is None or config_path is None:
+    if config is None:
         return
 
     with get_config_lock(request):
-        # Update the matching camera in the in-memory config
         for cam in getattr(config, "cameras", []):
             if cam.camera_id == camera_id:
                 cam.zones = list(zones)
                 break
 
-        # Write back to disk
+        if config_path is None:
+            return
         try:
             from argus.config.loader import save_config
             save_config(config, config_path)
         except Exception:
             logger.exception("zone_persist.failed camera_id=%s", camera_id)
+
+
+async def _apply_and_persist_zones(
+    request: Request,
+    camera_manager,
+    camera_id: str,
+    zones: list,
+) -> bool:
+    """Push zones to the runtime manager when present and persist to config.
+
+    Succeeds for any configured camera (running, source-only, or stopped) and
+    returns False only when *camera_id* does not exist in manager or config.
+    """
+    updated_runtime = False
+    if camera_manager is not None:
+        update_runtime_zones = getattr(camera_manager, "update_camera_zones", None)
+        if callable(update_runtime_zones):
+            updated_runtime = update_runtime_zones(camera_id, list(zones)) is True
+
+    cfg_cam = _find_config_camera(request, camera_id)
+    if not updated_runtime and cfg_cam is None:
+        return False
+
+    await asyncio.to_thread(_persist_zones, request, camera_id, list(zones))
+    return True
 
 
 class ZoneCreateRequest(BaseModel):
@@ -77,17 +131,11 @@ async def create_zone(request: Request, zone_req: ZoneCreateRequest):
     from argus.config.schema import ZoneConfig, ZonePriority
 
     camera_manager = request.app.state.camera_manager
-    if not camera_manager:
+    if not camera_manager and getattr(request.app.state, "config", None) is None:
         return api_unavailable("摄像头管理器不可用")
 
-    get_zones = getattr(camera_manager, "get_camera_zones_snapshot", None)
-    update_runtime_zones = getattr(camera_manager, "update_camera_zones", None)
-    current_zones = (
-        get_zones(zone_req.camera_id)
-        if callable(get_zones)
-        else None
-    )
-    if current_zones is None or not callable(update_runtime_zones):
+    current_zones = _get_camera_zones(request, camera_manager, zone_req.camera_id)
+    if current_zones is None:
         return api_not_found(f"摄像头 {zone_req.camera_id} 不存在")
 
     if any(z.zone_id == zone_req.zone_id for z in current_zones):
@@ -116,9 +164,10 @@ async def create_zone(request: Request, zone_req: ZoneCreateRequest):
 
     current_zones = list(current_zones)
     current_zones.append(new_zone)
-    if update_runtime_zones(zone_req.camera_id, current_zones) is not True:
+    if not await _apply_and_persist_zones(
+        request, camera_manager, zone_req.camera_id, current_zones,
+    ):
         return api_not_found(f"摄像头 {zone_req.camera_id} 不存在")
-    await asyncio.to_thread(_persist_zones, request, zone_req.camera_id, current_zones)
 
     audit = getattr(request.app.state, "audit_logger", None)
     client_ip = request.client.host if request.client else ""
@@ -159,24 +208,19 @@ async def update_zones(request: Request, camera_id: str, payload: list[ZoneBulkI
     from argus.config.schema import ZoneConfig, ZonePriority
 
     camera_manager = request.app.state.camera_manager
-    if not camera_manager:
+    if not camera_manager and getattr(request.app.state, "config", None) is None:
         return api_unavailable("摄像头管理器不可用")
-
-    update_runtime_zones = getattr(camera_manager, "update_camera_zones", None)
-    if not callable(update_runtime_zones):
-        return api_not_found(f"摄像头 {camera_id} 不存在")
 
     # Preserve existing human-readable zone names when callers omit ``name``.
     existing_names: dict[str, str] = {}
-    get_zones = getattr(camera_manager, "get_camera_zones_snapshot", None)
-    if callable(get_zones):
-        current_zones = get_zones(camera_id)
-        if isinstance(current_zones, list):
-            existing_names = {
-                z.zone_id: z.name
-                for z in current_zones
-                if getattr(z, "zone_id", None) and getattr(z, "name", None)
-            }
+    current_zones = _get_camera_zones(request, camera_manager, camera_id)
+    if current_zones is None:
+        return api_not_found(f"摄像头 {camera_id} 不存在")
+    existing_names = {
+        z.zone_id: z.name
+        for z in current_zones
+        if getattr(z, "zone_id", None) and getattr(z, "name", None)
+    }
 
     priority_map = {
         "critical": ZonePriority.CRITICAL,
@@ -211,9 +255,8 @@ async def update_zones(request: Request, camera_id: str, payload: list[ZoneBulkI
         except (ValidationError, ValueError, TypeError) as exc:
             return api_validation_error(f"区域配置无效: {exc}")
 
-    if update_runtime_zones(camera_id, new_zones) is not True:
+    if not await _apply_and_persist_zones(request, camera_manager, camera_id, new_zones):
         return api_not_found(f"摄像头 {camera_id} 不存在")
-    await asyncio.to_thread(_persist_zones, request, camera_id, new_zones)
 
     audit = getattr(request.app.state, "audit_logger", None)
     client_ip = request.client.host if request.client else ""
@@ -242,19 +285,16 @@ async def delete_zone(request: Request, camera_id: str, zone_id: str):
         return denied
 
     camera_manager = request.app.state.camera_manager
-    if not camera_manager:
+    if not camera_manager and getattr(request.app.state, "config", None) is None:
         return api_unavailable("摄像头管理器不可用")
 
-    get_zones = getattr(camera_manager, "get_camera_zones_snapshot", None)
-    update_runtime_zones = getattr(camera_manager, "update_camera_zones", None)
-    current_zones = get_zones(camera_id) if callable(get_zones) else None
-    if current_zones is None or not callable(update_runtime_zones):
+    current_zones = _get_camera_zones(request, camera_manager, camera_id)
+    if current_zones is None:
         return api_not_found(f"摄像头 {camera_id} 不存在")
 
     new_zones = [z for z in current_zones if z.zone_id != zone_id]
-    if update_runtime_zones(camera_id, new_zones) is not True:
+    if not await _apply_and_persist_zones(request, camera_manager, camera_id, new_zones):
         return api_not_found(f"摄像头 {camera_id} 不存在")
-    await asyncio.to_thread(_persist_zones, request, camera_id, new_zones)
 
     audit = getattr(request.app.state, "audit_logger", None)
     client_ip = request.client.host if request.client else ""
@@ -294,12 +334,17 @@ async def camera_snapshot(request: Request, camera_id: str):
     if not camera_manager:
         return api_unavailable("摄像头管理器不可用")
 
+    get_raw_frame = getattr(camera_manager, "get_raw_frame", None)
     get_latest_frame = getattr(camera_manager, "get_latest_frame", None)
-    if not callable(get_latest_frame):
+    if not callable(get_raw_frame) and not callable(get_latest_frame):
         return api_unavailable("摄像头最新画面接口不可用")
 
+    frame = None
     try:
-        frame = await asyncio.to_thread(get_latest_frame, camera_id)
+        if callable(get_raw_frame):
+            frame = await asyncio.to_thread(get_raw_frame, camera_id)
+        if frame is None and callable(get_latest_frame):
+            frame = await asyncio.to_thread(get_latest_frame, camera_id)
     except Exception:
         logger.exception("zone_snapshot.latest_frame_failed camera_id=%s", camera_id)
         return api_unavailable("无法读取最新画面")
@@ -326,3 +371,21 @@ async def camera_snapshot(request: Request, camera_id: str):
         media_type="image/jpeg",
         headers={"Cache-Control": "private, no-store"},
     )
+
+
+@router.get("/{camera_id}")
+def get_camera_zones(request: Request, camera_id: str):
+    """Return configured zones for a camera (running, source-only, or stopped)."""
+    if not require_permission(request, "read_cameras"):
+        return api_forbidden("权限不足")
+
+    camera_manager = getattr(request.app.state, "camera_manager", None)
+    zones = _get_camera_zones(request, camera_manager, camera_id)
+    if zones is None:
+        return api_not_found(f"摄像头 {camera_id} 不存在")
+
+    serialized = [
+        z.model_dump(mode="json") if hasattr(z, "model_dump") else z
+        for z in zones
+    ]
+    return api_success({"camera_id": camera_id, "zones": serialized})

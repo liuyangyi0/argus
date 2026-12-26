@@ -112,4 +112,23 @@ describe('LabelingTab RBAC', () => {
     })
     wrapper.unmount()
   })
+
+  it('gates incremental retrain button on untrained_labeled count rather than cumulative labeled count', async () => {
+    vi.mocked(getLabelingStats).mockResolvedValueOnce({
+      total: 12, pending: 2, labeled: 10, untrained_labeled: 2, skipped: 0, by_label: { normal: 5, anomaly: 5 },
+    })
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    useAuthStore().currentUser = { username: 'eng1', role: 'engineer' }
+
+    const wrapper = mount(LabelingTab, {
+      props: { cameras: [{ camera_id: 'cam_01', name: 'Cam 1' }] },
+      global: { plugins: [pinia] },
+    })
+    await flushPromises()
+
+    const btn = wrapper.findAll('button').find(b => b.text().includes('触发增量训练'))!
+    expect(btn.attributes('disabled')).toBeDefined()
+    wrapper.unmount()
+  })
 })

@@ -67,7 +67,9 @@ class AlertDispatcher:
         self._on_alert_ws = on_alert
         self._audio_config = audio_config or AudioAlertConfig()
         self._alerts_dir.mkdir(parents=True, exist_ok=True)
+        self._config_lock = threading.Lock()
         self._http_client = None
+        self._http_client_timeout: float | None = None
         self._shutdown = threading.Event()
         self._outbox_lock = threading.Lock()
         # M3: Cache disk space check to avoid frequent syscalls
@@ -96,12 +98,63 @@ class AlertDispatcher:
         self._webhook_queue: Queue = Queue(maxsize=100)
         self._webhook_thread: threading.Thread | None = None
         if self._config.webhook.enabled:
-            self._webhook_thread = threading.Thread(
-                target=self._webhook_worker,
-                name="argus-webhook",
-                daemon=False,
-            )
-            self._webhook_thread.start()
+            self.ensure_webhook_worker()
+
+    def ensure_webhook_worker(self) -> bool:
+        """Start the webhook worker thread on demand if webhook dispatch is enabled."""
+        with self._config_lock:
+            if self._shutdown.is_set() or not self._config.webhook.enabled:
+                return False
+            if self._webhook_thread is None or not self._webhook_thread.is_alive():
+                self._webhook_thread = threading.Thread(
+                    target=self._webhook_worker,
+                    name="argus-webhook",
+                    daemon=False,
+                )
+                self._webhook_thread.start()
+            return True
+
+    def update_config(
+        self,
+        alert_config: AlertConfig,
+        audio_config: AudioAlertConfig | None = None,
+    ) -> None:
+        """Hot-update AlertConfig (and optional AudioAlertConfig) on the live dispatcher.
+
+        Starts the webhook worker thread immediately if webhook dispatch was
+        enabled at runtime, and resets the cached HTTP client when timeout changes.
+        """
+        old_client = None
+        with self._config_lock:
+            old_timeout = getattr(getattr(self._config, "webhook", None), "timeout", None)
+            self._config = alert_config
+            if audio_config is not None:
+                self._audio_config = audio_config
+            new_timeout = getattr(getattr(alert_config, "webhook", None), "timeout", None)
+            if self._http_client is not None and (
+                old_timeout != new_timeout
+                or (
+                    self._http_client_timeout is not None
+                    and self._http_client_timeout != new_timeout
+                )
+            ):
+                old_client = self._http_client
+                self._http_client = None
+                self._http_client_timeout = None
+
+        if old_client is not None:
+            try:
+                old_client.close()
+            except Exception:
+                logger.debug("dispatcher.http_client_close_failed", exc_info=True)
+
+        if self._config.webhook.enabled:
+            self.ensure_webhook_worker()
+
+    def update_audio_config(self, audio_config: AudioAlertConfig | None) -> None:
+        """Hot-update per-severity audio alert configuration."""
+        with self._config_lock:
+            self._audio_config = audio_config or AudioAlertConfig()
 
     @staticmethod
     def _alert_to_dict(
@@ -314,6 +367,7 @@ class AlertDispatcher:
 
         # Channel 2: Webhook (non-blocking, queued to background thread, with circuit breaker DET-009)
         if self._config.webhook.enabled:
+            self.ensure_webhook_worker()
             if self._circuit_breaker.can_request():
                 payload = self._alert_to_dict(
                     alert, snapshot_path, heatmap_path, evidence_unavailable,
@@ -602,14 +656,18 @@ class AlertDispatcher:
         if self._on_alert_ws is None:
             return
         try:
+            severity = str(payload.get("severity", ""))
+            with self._config_lock:
+                audio_config = self._audio_config
+            sev_audio = getattr(audio_config, severity, None)
+            if sev_audio is not None and not getattr(sev_audio, "enabled", True):
+                return
             audio_msg = {
                 "type": "audio_alert",
                 "severity": payload["severity"],
                 "alert_id": payload["alert_id"],
                 "camera_id": payload["camera_id"],
             }
-            severity = str(payload.get("severity", ""))
-            sev_audio = getattr(self._audio_config, severity, None)
             if sev_audio is not None:
                 audio_msg["sound"] = sev_audio.sound
                 audio_msg["voice_template"] = sev_audio.voice_template
@@ -781,15 +839,40 @@ class AlertDispatcher:
         logger.info("webhook_worker.started", url=self._config.webhook.url)
 
         def send(payload: dict) -> None:
-            if self._http_client is None:
-                import httpx
-                self._http_client = httpx.Client(timeout=self._config.webhook.timeout)
+            old_client = None
+            with self._config_lock:
+                webhook_cfg = self._config.webhook
+                if not webhook_cfg.enabled or not webhook_cfg.url:
+                    return
+                if not self._circuit_breaker.allow_request():
+                    logger.warning(
+                        "dispatch.circuit_open_in_worker",
+                        alert_id=payload.get("alert_id"),
+                        msg="Circuit breaker open in webhook worker, skipping delivery",
+                    )
+                    raise _CircuitBreakerOpenError()
+                url = webhook_cfg.url
+                timeout = webhook_cfg.timeout
+                if self._http_client is None or (
+                    self._http_client_timeout is not None
+                    and self._http_client_timeout != timeout
+                ):
+                    old_client = self._http_client
+                    import httpx
+                    self._http_client = httpx.Client(timeout=timeout)
+                    self._http_client_timeout = timeout
+                client = self._http_client
+            if old_client is not None:
+                try:
+                    old_client.close()
+                except Exception:
+                    logger.debug("dispatcher.http_client_close_failed", exc_info=True)
             headers: dict[str, str] = {}
             alert_id = payload.get("alert_id")
             if alert_id:
                 headers["Idempotency-Key"] = str(alert_id)
-            response = self._http_client.post(
-                self._config.webhook.url,
+            response = client.post(
+                url,
                 json=payload,
                 headers=headers,
             )
@@ -797,17 +880,10 @@ class AlertDispatcher:
             self._circuit_breaker.record_success()
 
         def send_with_cb(payload: dict) -> None:
-            if not self._config.webhook.enabled or not self._config.webhook.url:
-                return
-            if not self._circuit_breaker.allow_request():
-                logger.warning(
-                    "dispatch.circuit_open_in_worker",
-                    alert_id=payload.get("alert_id"),
-                    msg="Circuit breaker open in webhook worker, skipping delivery",
-                )
-                raise _CircuitBreakerOpenError()
             try:
                 send(payload)
+            except _CircuitBreakerOpenError:
+                raise
             except Exception:
                 self._circuit_breaker.record_failure()
                 raise

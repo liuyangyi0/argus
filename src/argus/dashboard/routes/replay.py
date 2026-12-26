@@ -245,17 +245,55 @@ def replay_signals(request: Request, alert_id: str):
     if db is not None:
         alert_record = db.get_alert(alert_id)
         if alert_record is not None:
-            # Include workflow transitions as operator actions
-            if alert_record.acknowledged and alert_record.acknowledged_by:
-                operator_actions.append({
-                    "timestamp": alert_record.resolved_at.timestamp() if alert_record.resolved_at else 0,
-                    "user": alert_record.acknowledged_by,
-                    "action": alert_record.workflow_status,
-                })
+            # Include workflow transitions as operator actions with UTC-normalized timestamps.
+            has_workflow_action = (
+                bool(alert_record.acknowledged)
+                or alert_record.workflow_status not in (None, "", "new")
+            )
+            if has_workflow_action and alert_record.acknowledged_by:
+                action_ts = _utc_timestamp(alert_record.resolved_at)
+                if action_ts is None:
+                    action_ts = _utc_timestamp(alert_record.timestamp)
+                if action_ts is None:
+                    timestamps = signals.get("timestamps") or []
+                    if timestamps:
+                        action_ts = float(timestamps[-1])
+                if action_ts is not None:
+                    operator_actions.append({
+                        "timestamp": action_ts,
+                        "user": alert_record.acknowledged_by,
+                        "action": alert_record.workflow_status,
+                    })
     signals["operator_actions"] = operator_actions
 
-    # Auto-generate key frames
+    # Auto-generate key frames and merge persisted operator-pinned frames
     key_frames = _compute_key_frames(signals)
+    metadata = store.load_metadata(alert_id)
+    if isinstance(metadata, dict):
+        seen_keys = {
+            (int(kf["index"]), str(kf.get("type", "")), str(kf.get("label", "")))
+            for kf in key_frames
+        }
+        for raw_pin in metadata.get("pinned_frames") or []:
+            if not isinstance(raw_pin, dict):
+                continue
+            try:
+                pin_index = int(raw_pin["index"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if pin_index < 0:
+                continue
+            pin_type = str(raw_pin.get("type") or "pinned")
+            pin_label = str(raw_pin.get("label") or "")
+            pin_key = (pin_index, pin_type, pin_label)
+            if pin_key in seen_keys:
+                continue
+            seen_keys.add(pin_key)
+            key_frames.append({
+                "index": pin_index,
+                "type": pin_type,
+                "label": pin_label,
+            })
     signals["key_frames"] = key_frames
 
     # Ensure persisted clip ranges are exposed to the frontend even for older
@@ -610,6 +648,13 @@ async def pin_frame(
     if store is None:
         return api_unavailable("录像存储未配置")
 
+    metadata = store.load_metadata(alert_id)
+    if metadata is None:
+        return api_not_found("录像不存在")
+    frame_count = int(metadata.get("frame_count", 0) or 0)
+    if frame_count and body.index >= frame_count:
+        return api_validation_error(f"帧索引越界，录像共 {frame_count} 帧")
+
     if not store.pin_frame(alert_id, body.index, body.label):
         return api_not_found("录像不存在")
 
@@ -690,6 +735,15 @@ def delete_clip(request: Request, alert_id: str, index: int):
     return api_typed_success({"clips": clips}, ReplayClipListResponse)
 
 
+def _utc_timestamp(dt: datetime | None) -> float | None:
+    """Convert a naive-UTC or timezone-aware datetime to epoch seconds."""
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.timestamp()
+
+
 def _alert_trigger_timestamp(alert: AlertRecord) -> float:
     """Epoch-seconds trigger timestamp for an alert record.
 
@@ -698,12 +752,8 @@ def _alert_trigger_timestamp(alert: AlertRecord) -> float:
     as UTC to produce a stable epoch value. This is what downstream clients
     use to align videos across cameras.
     """
-    ts = alert.timestamp
-    if ts is None:
-        return 0.0
-    if ts.tzinfo is None:
-        ts = ts.replace(tzinfo=timezone.utc)
-    return ts.timestamp()
+    ts = _utc_timestamp(alert.timestamp)
+    return ts if ts is not None else 0.0
 
 
 def _storyboard_item(primary_ts: float, alert: AlertRecord) -> dict:

@@ -167,17 +167,36 @@ class DevFastModelTrainer:
         export_format: str = "openvino",
         quantization: str = "fp16",
         model_type: str = "patchcore",
+        camera_id: str | None = None,
+        zone_id: str | None = None,
+        image_size: int = 256,
+        image_threshold: float | None = None,
+        **_: object,
     ) -> dict:
-        camera_id = model_dir.parts[-3] if len(model_dir.parts) >= 3 else "unknown"
-        zone_id = model_dir.parts[-2] if len(model_dir.parts) >= 2 else "default"
-        export_dir = self._exports_dir / camera_id / zone_id / f"reexport-{export_format}-{quantization}"
+        del image_threshold
+        resolved_camera_id = (
+            camera_id
+            if isinstance(camera_id, str) and camera_id.strip()
+            else (model_dir.parts[-3] if len(model_dir.parts) >= 3 else "unknown")
+        )
+        resolved_zone_id = (
+            zone_id
+            if isinstance(zone_id, str) and zone_id.strip()
+            else (model_dir.parts[-2] if len(model_dir.parts) >= 2 else "default")
+        )
+        export_dir = (
+            self._exports_dir
+            / resolved_camera_id
+            / resolved_zone_id
+            / f"reexport-{export_format}-{quantization}"
+        )
         export_dir.mkdir(parents=True, exist_ok=True)
         self._write_openvino_stub(
             export_dir,
-            camera_id=camera_id,
-            zone_id=zone_id,
+            camera_id=resolved_camera_id,
+            zone_id=resolved_zone_id,
             model_type=model_type,
-            image_size=256,
+            image_size=int(image_size),
             quantization=quantization,
         )
         return {

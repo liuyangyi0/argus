@@ -1,6 +1,7 @@
 import { defineStore } from 'pinia'
 import { ref, computed } from 'vue'
 import { getAlerts, getCameras, acknowledgeAlert, markFalsePositive, deleteAlert, bulkDeleteAlerts, bulkAcknowledge, bulkFalsePositive } from '../api'
+import { updateAlertWorkflow, type AlertWorkflowUpdate } from '../api/alerts'
 import type { AlertQueryParams, AlertSummary, CameraSummary, WsEvent } from '../types/api'
 import { toApiError } from '../utils/error'
 
@@ -267,6 +268,30 @@ export const useAlertStore = defineStore('alertStore', () => {
     await fetchAlerts()
   }
 
+  async function transitionAlertWorkflow(id: string, data: AlertWorkflowUpdate) {
+    const res = await updateAlertWorkflow(id, data)
+    if (selectedAlert.value?.alert_id === id) {
+      const combinedNote = data.category && data.notes
+        ? `[${data.category}] ${data.notes}`
+        : (data.notes || (data.category ? `[${data.category}]` : selectedAlert.value.notes))
+      selectedAlert.value = {
+        ...selectedAlert.value,
+        workflow_status: data.status,
+        notes: combinedNote,
+        acknowledged: ['acknowledged', 'confirmed_anomaly', 'resolved', 'closed'].includes(data.status)
+          ? true
+          : (data.status === 'false_positive' ? false : selectedAlert.value.acknowledged),
+        false_positive: data.status === 'false_positive'
+          ? true
+          : (['acknowledged', 'confirmed_anomaly', 'resolved', 'closed'].includes(data.status)
+            ? false
+            : selectedAlert.value.false_positive),
+      }
+    }
+    await fetchAlerts()
+    return res
+  }
+
   async function delAlert(id: string) {
     await deleteAlert(id)
     if (selectedAlert.value?.alert_id === id) {
@@ -302,6 +327,6 @@ export const useAlertStore = defineStore('alertStore', () => {
     filters, selectedAlert,
     activeCount, resolvedCount,
     fetchData, fetchAlerts, fetchCameraOptions, updateFromWebSocket,
-    ackAlert, fpAlert, delAlert, bulkDel, bulkAck, bulkFp
+    ackAlert, fpAlert, transitionAlertWorkflow, delAlert, bulkDel, bulkAck, bulkFp
   }
 })

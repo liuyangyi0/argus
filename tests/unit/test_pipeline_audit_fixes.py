@@ -467,7 +467,11 @@ def test_delivery_false_return_suppresses_alert_completely():
         return None  # Legacy accepted return
 
     pipeline._on_alert = selective_callback
-    pipeline._persist_alert_recording = MagicMock()
+    recording_store = MagicMock()
+    recording_store.save.side_effect = lambda rec: (f"/tmp/{rec.alert_id}", 128)
+    database = MagicMock()
+    pipeline._recording_store = recording_store
+    pipeline._database = database
     bus = MagicMock()
     bus.has_subscribers.side_effect = lambda evt: evt is AlertRaised
     pipeline._event_bus = bus
@@ -486,9 +490,13 @@ def test_delivery_false_return_suppresses_alert_completely():
     assert returned is a2
     assert pipeline._last_emitted_alerts == [a2]
     assert pipeline.stats.alerts_emitted == 1
-    pipeline._persist_alert_recording.assert_called_once_with(a2)
+    # Suppressed alert's pre-recording must be cleaned up (no orphaned files/DB rows).
+    recording_store.delete_recording.assert_called_once_with("ALT-suppressed")
+    database.delete_alert_recording_metadata.assert_called_once_with("ALT-suppressed")
     assert "ALT-suppressed" not in pipeline._alert_ring_buffer.get_pending_captures()
     assert a1._solidified_recording is None
+    assert a1._has_recording is False
+    assert a2._has_recording is True
     assert mock_metrics.alerts_total.labels.call_count == 1
     assert bus.publish.call_count == 1
     assert bus.publish.call_args.args[0].alert_id == "ALT-accepted"
@@ -525,13 +533,13 @@ def test_fast_motion_delivery_suppression_and_isolation():
         max_confidence=0.92,
     )
     pipeline._evaluate_zones = MagicMock(return_value=a1)
-    pipeline._persist_alert_recording = MagicMock()
     pipeline._on_alert = lambda a: False if a.alert_id == "ALT-fm-1" else True
 
     returned = pipeline.process_frame(_make_frame_data(frame_number=9))
     assert returned is a2
     assert pipeline.stats.alerts_emitted == 1
-    pipeline._persist_alert_recording.assert_called_once_with(a2)
+    assert a1._solidified_recording is None
+    assert a1._has_recording is False
     assert pipeline.event_evidence(9)["i"] == 9
 
 

@@ -129,11 +129,24 @@ def get_alert_trajectory(request: Request, alert_id: str) -> JSONResponse:
         )
 
 
+def _is_configured_camera(request: Request, manager: object | None, camera_id: str) -> bool:
+    """Check whether camera_id exists in runtime or app configuration."""
+    if manager is not None:
+        get_cam_cfg = getattr(manager, "get_camera_config", None)
+        if callable(get_cam_cfg) and get_cam_cfg(camera_id) is not None:
+            return True
+    config = getattr(request.app.state, "config", None)
+    cameras = getattr(config, "cameras", None) or []
+    return any(getattr(cam, "camera_id", None) == camera_id for cam in cameras)
+
+
 @router.get("/{camera_id}/active-tracks")
 async def get_active_tracks(request: Request, camera_id: str) -> JSONResponse:
     """Get currently tracked objects with speed/trajectory data for a camera."""
     manager = getattr(request.app.state, "camera_manager", None)
     if manager is None:
+        if _is_configured_camera(request, None, camera_id):
+            return api_success({"camera_id": camera_id, "tracks": [], "running": False})
         return api_not_found("Camera manager not available")
 
     get_tracks = getattr(manager, "get_active_tracks_snapshot", None)
@@ -143,6 +156,8 @@ async def get_active_tracks(request: Request, camera_id: str) -> JSONResponse:
 
     tracks = await asyncio.to_thread(get_tracks, camera_id)
     if tracks is None:
+        if _is_configured_camera(request, manager, camera_id):
+            return api_success({"camera_id": camera_id, "tracks": [], "running": False})
         return api_not_found(f"Camera {camera_id} not found")
 
     return api_success({"camera_id": camera_id, "tracks": tracks})

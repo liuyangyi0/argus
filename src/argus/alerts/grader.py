@@ -271,33 +271,66 @@ class AlertGrader:
 
         # Load calibrated thresholds if available and enabled
         if calibration_path and self._config.calibration.enabled:
+            self.reload_calibration(calibration_path)
+
+    def reload_calibration(self, calibration_path: Path | None) -> bool:
+        """Load or clear conformal severity thresholds without mutating shared config.
+
+        When ``calibration_path`` is ``None`` or calibration is disabled in config,
+        any per-grader calibrated override is cleared and thresholds re-sync from
+        ``self._config.severity_thresholds``.
+        """
+        with self._tracker_lock:
+            if not calibration_path or not self._config.calibration.enabled:
+                self._effective_thresholds = self._config.severity_thresholds.model_copy()
+                self._thresholds_overridden = False
+                return False
+
             from argus.alerts.calibration import ConformalCalibrator
 
             calibrator = ConformalCalibrator()
-            cal = calibrator.load(calibration_path)
-            if cal:
-                clamped = self._clamp_severity_thresholds(
-                    info=cal.info_threshold,
-                    low=cal.low_threshold,
-                    medium=cal.medium_threshold,
-                    high=cal.high_threshold,
+            try:
+                cal = calibrator.load(calibration_path)
+            except Exception as exc:
+                self._effective_thresholds = self._config.severity_thresholds.model_copy()
+                self._thresholds_overridden = False
+                logger.warning(
+                    "grader.calibration_load_failed",
+                    path=str(calibration_path),
+                    error=str(exc),
                 )
-                if clamped is not None:
-                    self._effective_thresholds = clamped
-                    self._thresholds_overridden = True
-                    logger.info(
-                        "grader.using_calibrated_thresholds",
-                        thresholds=str(cal),
-                        effective=clamped.model_dump(),
-                    )
-                else:
-                    logger.warning(
-                        "grader.invalid_calibrated_thresholds",
-                        path=str(calibration_path),
-                        thresholds=str(cal),
-                    )
-            else:
+                return False
+
+            if not cal:
+                self._effective_thresholds = self._config.severity_thresholds.model_copy()
+                self._thresholds_overridden = False
                 logger.warning("grader.calibration_not_found", path=str(calibration_path))
+                return False
+
+            clamped = self._clamp_severity_thresholds(
+                info=cal.info_threshold,
+                low=cal.low_threshold,
+                medium=cal.medium_threshold,
+                high=cal.high_threshold,
+            )
+            if clamped is not None:
+                self._effective_thresholds = clamped
+                self._thresholds_overridden = True
+                logger.info(
+                    "grader.using_calibrated_thresholds",
+                    thresholds=str(cal),
+                    effective=clamped.model_dump(),
+                )
+                return True
+
+            self._effective_thresholds = self._config.severity_thresholds.model_copy()
+            self._thresholds_overridden = False
+            logger.warning(
+                "grader.invalid_calibrated_thresholds",
+                path=str(calibration_path),
+                thresholds=str(cal),
+            )
+            return False
 
     @staticmethod
     def _clamp_severity_thresholds(

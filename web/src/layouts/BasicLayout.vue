@@ -17,6 +17,7 @@ import DegradationBar from '../components/DegradationBar.vue'
 import ErrorBoundary from '../components/ErrorBoundary.vue'
 import ErrorCenterDrawer from '../components/system/ErrorCenterDrawer.vue'
 import { useWebSocket } from '../composables/useWebSocket'
+import { useAudioAlert, type AudioAlertPayload } from '../composables/useAudioAlert'
 import { useSystemMode } from '../composables/useSystemMode'
 import { ROLE_META } from '../constants/roles'
 import { useAuthStore } from '../stores/useAuthStore'
@@ -193,21 +194,30 @@ function toggleSystem(event: MouseEvent) {
   systemOpen.value = !systemOpen.value
 }
 
-// Global error center: aggregates `system_errors` topic into a Pinia store and
-// pops a notification for error/critical events. The same useWebSocket call
-// also drives the disconnect banner via the `health` topic so we keep a single
-// long-lived subscriber on the layout.
+// Global error center + global audio alert subscription: aggregates
+// `system_errors` into Pinia, plays severity-aware audio alerts on
+// `audio_alert`, and drives the disconnect banner via `health` on a single
+// long-lived layout subscriber.
 const errorStore = useErrorStore()
-const { connected: wsConnected, reconnecting: wsReconnecting, fallbackMode: wsFallbackMode, retryCount: wsRetryCount, nextRetryIn: wsNextRetryIn } = useWebSocket<SystemErrorWsPayload>({
-  topics: ['health', 'system_errors'],
+const { audioMuted, toggleAudioMute, playAudioAlert } = useAudioAlert()
+const passwordBannerDismissed = ref(false)
+const { connected: wsConnected, reconnecting: wsReconnecting, fallbackMode: wsFallbackMode, retryCount: wsRetryCount, nextRetryIn: wsNextRetryIn } = useWebSocket<SystemErrorWsPayload | AudioAlertPayload>({
+  topics: ['health', 'system_errors', 'audio_alert'],
   onMessage: (topic, payload) => {
+    if (topic === 'audio_alert') {
+      if (payload && typeof payload === 'object') {
+        playAudioAlert(payload as AudioAlertPayload)
+      }
+      return
+    }
     if (topic !== 'system_errors') return
-    errorStore.pushError(payload)
-    const severity = payload?.severity
+    const errorPayload = payload as SystemErrorWsPayload
+    errorStore.pushError(errorPayload)
+    const severity = errorPayload?.severity
     if (severity === 'critical' || severity === 'error') {
       notification.open({
-        message: `[${payload.source ?? 'unknown'}] ${payload.code ?? 'unknown'}`,
-        description: payload.message ?? '',
+        message: `[${errorPayload.source ?? 'unknown'}] ${errorPayload.code ?? 'unknown'}`,
+        description: errorPayload.message ?? '',
         type: severity === 'critical' ? 'error' : 'warning',
         duration: severity === 'critical' ? 0 : 6,  // critical 不自动关闭
         btn: () =>
@@ -404,8 +414,59 @@ onUnmounted(() => {
 
     <!-- CONTENT WRAPPER -->
     <div class="content-shell">
-      <!-- TOPBAR with error center bell + user dropdown -->
+      <!-- TOPBAR with audio mute toggle, error center bell + user dropdown -->
       <header v-if="auth.currentUser" class="topbar">
+        <a-tag
+          v-if="auth.authEnabled === false"
+          color="default"
+          class="auth-mode-hint"
+          data-test="auth-disabled-hint"
+          title="当前以无认证模式运行（auth.enabled=false）；涉及个人审批的操作（如数据库恢复、模型回滚、任务配置恢复与模型注册等）需启用认证并以个人账号登录后执行。"
+        >
+          无认证模式
+        </a-tag>
+        <a-button
+          type="text"
+          shape="circle"
+          data-test="audio-mute-toggle"
+          :aria-label="audioMuted ? '取消告警静音' : '静音告警提示'"
+          :aria-pressed="audioMuted"
+          :title="audioMuted ? '告警声音已静音（点击开启）' : '告警声音已开启（点击静音）'"
+          @click="toggleAudioMute"
+        >
+          <svg
+            v-if="audioMuted"
+            width="16"
+            height="16"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.8"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+          >
+            <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" />
+            <line x1="23" y1="9" x2="17" y2="15" />
+            <line x1="17" y1="9" x2="23" y2="15" />
+          </svg>
+          <svg
+            v-else
+            width="16"
+            height="16"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.8"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+          >
+            <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" />
+            <path d="M15.54 8.46a5 5 0 0 1 0 7.07" />
+            <path d="M19.07 4.93a10 10 0 0 1 0 14.14" />
+          </svg>
+        </a-button>
         <a-badge :count="errorStore.unreadCount" :overflow-count="99" :offset="[-4, 4]">
           <a-button type="text" shape="circle" title="错误中心" @click="errorStore.openDrawer()">
             <BellOutlined />
@@ -428,6 +489,25 @@ onUnmounted(() => {
           </template>
         </a-dropdown>
       </header>
+
+      <!-- Bootstrap default password warning banner (non-blocking) -->
+      <div
+        v-if="auth.requiresPasswordChange && !passwordBannerDismissed"
+        class="password-warning-banner"
+        data-test="bootstrap-password-banner"
+        role="alert"
+      >
+        <span>当前管理员账号仍在使用默认初始密码，请尽快修改密码以保障系统安全。</span>
+        <Button
+          v-if="auth.hasRole(['admin'])"
+          size="small"
+          type="link"
+          @click="router.push('/system/users')"
+        >
+          前往用户管理
+        </Button>
+        <Button size="small" type="text" @click="passwordBannerDismissed = true">稍后提醒</Button>
+      </div>
 
       <!-- WebSocket disconnect banner (inline in column) -->
       <div
@@ -787,6 +867,24 @@ onUnmounted(() => {
   font-size: 11px;
   line-height: 18px;
   padding: 0 6px;
+}
+.auth-mode-hint {
+  margin-inline-end: 0;
+  font-size: 11px;
+  line-height: 18px;
+  padding: 0 8px;
+  cursor: help;
+}
+.password-warning-banner {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 16px;
+  border-bottom: 0.5px solid rgba(217, 119, 6, 0.25);
+  background: rgba(217, 119, 6, 0.08);
+  color: #92400e;
+  font-size: 12.5px;
 }
 
 .connection-banner {

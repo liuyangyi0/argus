@@ -178,7 +178,7 @@ const rows = computed(() => collections.value)
                 @click="trainWithThis(record as BaselineCollection)"
               >用这批训练</Button>
               <Button
-                v-if="canManageBaselines && record.status !== 'failed' && record.state !== 'retired'"
+                v-if="canManageBaselines && record.status !== 'failed' && record.state === 'active'"
                 size="small"
                 @click="handleRetire(record as BaselineCollection)"
               >Retire</Button>

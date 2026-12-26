@@ -27,6 +27,12 @@ export interface AlertAnnotation {
   label: string
 }
 
+export interface AlertAnnotationsResponse {
+  alert_id: string
+  annotations: AlertAnnotation[]
+  count?: number
+}
+
 export const getAlerts = (params?: AlertQueryParams) =>
   api.get<ApiResponse<AlertsPayload>>('/alerts/json', { params }).then(unwrap)
 export const getAlert = (id: string) =>
@@ -61,6 +67,10 @@ export const deleteAlert = (id: string) =>
 export const bulkDeleteAlerts = (ids: string[]) =>
   api
     .post<ApiResponse<AlertBulkMutationResponse>>('/alerts/bulk-delete', { alert_ids: ids })
+    .then(unwrap)
+export const getAnnotations = (alertId: string) =>
+  api
+    .get<ApiResponse<AlertAnnotationsResponse>>(`/alerts/${encodeURIComponent(alertId)}/annotations`)
     .then(unwrap)
 export const saveAnnotations = (alertId: string, annotations: AlertAnnotation[]) =>
   api.post(`/alerts/${encodeURIComponent(alertId)}/annotations`, { annotations }).then(u)

@@ -4,64 +4,10 @@ import {
   DEFAULT_WS_RECONCILE_INTERVAL_MS,
   DEFAULT_WS_RETRY_MAX,
 } from '../config/constants'
+import { audioMuted, toggleAudioMute } from './useAudioAlert'
 import type { WsEvent } from '../types/api'
 
 export type Topic = 'health' | 'cameras' | 'alerts' | 'tasks' | 'wall' | 'degradation' | 'heatmap' | 'audio_alert' | 'models' | 'model_release' | 'system_degradation' | 'system_errors' | 'task_events'
-
-// ── Audio Alert System ──
-const audioMuted = ref(false)
-let audioCtx: AudioContext | null = null
-
-function playAlertBeep(severity: string = 'medium'): void {
-  if (audioMuted.value) return
-  try {
-    if (!audioCtx) audioCtx = new AudioContext()
-    const ctx = audioCtx
-    const osc = ctx.createOscillator()
-    const gain = ctx.createGain()
-    osc.connect(gain)
-    gain.connect(ctx.destination)
-
-    // Frequency varies by severity
-    const freqMap: Record<string, number> = {
-      high: 880,
-      medium: 660,
-      low: 440,
-      info: 330,
-    }
-    osc.frequency.value = freqMap[severity] || 660
-    osc.type = 'sine'
-
-    // Duration varies by severity
-    const durMap: Record<string, number> = { high: 0.4, medium: 0.25, low: 0.15, info: 0.1 }
-    const dur = durMap[severity] || 0.25
-
-    gain.gain.setValueAtTime(0.3, ctx.currentTime)
-    gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + dur)
-    osc.start(ctx.currentTime)
-    osc.stop(ctx.currentTime + dur)
-
-    // HIGH severity: double beep
-    if (severity === 'high') {
-      const osc2 = ctx.createOscillator()
-      const gain2 = ctx.createGain()
-      osc2.connect(gain2)
-      gain2.connect(ctx.destination)
-      osc2.frequency.value = 880
-      osc2.type = 'sine'
-      gain2.gain.setValueAtTime(0.3, ctx.currentTime + dur + 0.1)
-      gain2.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + dur + 0.1 + dur)
-      osc2.start(ctx.currentTime + dur + 0.1)
-      osc2.stop(ctx.currentTime + dur + 0.1 + dur)
-    }
-  } catch {
-    // Audio API may not be available
-  }
-}
-
-function toggleAudioMute(): void {
-  audioMuted.value = !audioMuted.value
-}
 
 interface UseWebSocketOptions<TData = unknown> {
   /** Topics to subscribe to */
@@ -294,9 +240,6 @@ function dispatchTopicMessage(
   data: unknown,
   event?: WsEvent<unknown>,
 ): void {
-  if (topic === 'audio_alert' && isRecord(data) && typeof data.severity === 'string') {
-    playAlertBeep(data.severity)
-  }
   for (const sub of subscribers.values()) {
     if (sub.topics.has(topic)) sub.onMessage?.(topic, data, event)
   }

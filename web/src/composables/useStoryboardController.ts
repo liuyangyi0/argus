@@ -7,9 +7,12 @@ import type { StoryboardCamera } from '../types/api'
  * Multi-camera synchronous replay controller.
  *
  * Owns a single "master clock" measured in seconds from the primary alert's
- * trigger_timestamp. Each storyboard camera maps its own video timeline as
- * `masterTime - camera.trigger_offset_s` (so a camera that triggered 300 ms
- * *after* the primary still lines up on the shared timeline).
+ * trigger_timestamp. Each storyboard camera maps its own video timeline as:
+ *   `localTime = masterTime - camera.trigger_offset_s + preTriggerOffset`
+ * where `preTriggerOffset = trigger_frame_index / fps` is how many seconds
+ * of pre-trigger footage precede that clip's own trigger instant.
+ * That guarantees `masterTime = 0` aligns every camera at the exact same
+ * physical trigger moment regardless of differing pre-trigger durations.
  *
  * The controller is playback-authoritative. Individual StoryboardPlayer
  * components observe masterTime and advance their own <video>.currentTime —
@@ -23,12 +26,14 @@ export function useStoryboardController(alertId: MaybeRef<string>) {
   const loading = ref(true)
   const error = ref<string | null>(null)
 
-  // Per-camera total duration (seconds). The timeline scrubber spans the
-  // widest camera so we can include all context before/after the primary.
+  // Per-camera total duration (seconds) and pre-trigger offset (trigger_frame_index / fps).
+  // The timeline scrubber spans the widest camera so we include all pre/post context.
   const durations = ref<Record<string, number>>({})
+  const preTriggerOffsets = ref<Record<string, number>>({})
 
   // Master clock (seconds from primary alert's trigger).
-  // 0 == every camera's trigger moment (modulo its trigger_offset_s).
+  // 0 == primary alert's trigger instant; camera i's own trigger is at
+  // masterTime = cam.trigger_offset_s (localTime = preTriggerOffsets[alert_id]).
   const masterTime = ref(0)
   const playing = ref(false)
   const speed = ref(1)
@@ -38,32 +43,30 @@ export function useStoryboardController(alertId: MaybeRef<string>) {
     return generation === loadGeneration && currentAlertId === unref(alertId)
   }
 
-  // Scrubber bounds — computed from per-camera durations and offsets.
-  // timelineStart is the earliest moment any camera has footage for;
-  // timelineEnd is the latest.
+  // Scrubber bounds — computed from per-camera durations, trigger offsets,
+  // and pre-trigger offsets so every clip's [0, duration] maps accurately
+  // onto [trigger_offset_s - preTriggerOffset, trigger_offset_s - preTriggerOffset + duration].
   const timelineStart = computed(() => {
     if (cameras.value.length === 0) return 0
-    let min = 0
+    let min = Infinity
     for (const cam of cameras.value) {
-      // Camera local time 0 corresponds to master time cam.trigger_offset_s
-      // (the camera's own trigger is at its local time = metadata.trigger_frame_index/fps).
-      // We approximate clip start at masterTime = cam.trigger_offset_s - triggerOffsetInClip.
-      // For simplicity we use "clip begins at 0 local time" -> master = cam.trigger_offset_s.
-      const clipStart = cam.trigger_offset_s
+      const preTrigger = preTriggerOffsets.value[cam.alert_id] ?? 0
+      const clipStart = cam.trigger_offset_s - preTrigger
       if (clipStart < min) min = clipStart
     }
-    return min
+    return Number.isFinite(min) ? min : 0
   })
 
   const timelineEnd = computed(() => {
     if (cameras.value.length === 0) return 0
-    let max = 0
+    let max = -Infinity
     for (const cam of cameras.value) {
+      const preTrigger = preTriggerOffsets.value[cam.alert_id] ?? 0
       const dur = durations.value[cam.alert_id] || 0
-      const clipEnd = cam.trigger_offset_s + dur
+      const clipEnd = cam.trigger_offset_s - preTrigger + dur
       if (clipEnd > max) max = clipEnd
     }
-    return max
+    return Number.isFinite(max) ? max : 0
   })
 
   /** Seconds duration of the shared timeline. Never negative. */
@@ -144,6 +147,12 @@ export function useStoryboardController(alertId: MaybeRef<string>) {
     durations.value = { ...durations.value, [alertId]: durationS }
   }
 
+  /** Report a camera clip's pre-trigger offset (trigger_frame_index / fps). */
+  function reportPreTriggerOffset(alertId: string, offsetS: number): void {
+    if (!isFinite(offsetS) || offsetS < 0) return
+    preTriggerOffsets.value = { ...preTriggerOffsets.value, [alertId]: offsetS }
+  }
+
   /* ── Data loading ── */
 
   async function load(): Promise<void> {
@@ -153,6 +162,7 @@ export function useStoryboardController(alertId: MaybeRef<string>) {
       pause()
       cameras.value = []
       durations.value = {}
+      preTriggerOffsets.value = {}
       error.value = '缺少告警 ID'
       loading.value = false
       return
@@ -162,22 +172,30 @@ export function useStoryboardController(alertId: MaybeRef<string>) {
     loading.value = true
     error.value = null
     durations.value = {}
+    preTriggerOffsets.value = {}
     try {
       const res = await getStoryboard(currentAlertId)
       if (!isCurrentLoad(generation, currentAlertId)) return
       const list = (res?.cameras ?? []).slice(0, 4) // Hard cap
       cameras.value = list
-      // Pre-fetch durations from metadata so the scrubber is accurate before
-      // any <video> element has loaded. Failures are non-fatal.
+      // Pre-fetch durations and pre-trigger offsets from metadata so the
+      // scrubber and trigger alignment are accurate before <video> loads.
       await Promise.all(
         list.map(async (c) => {
           try {
             const meta = await getReplayMetadata(c.alert_id)
             const fps = meta?.fps || 15
             const frames = meta?.frame_count || 0
-            if (fps > 0 && frames > 0) {
+            const triggerFrameIdx = typeof meta?.trigger_frame_index === 'number'
+              && Number.isFinite(meta.trigger_frame_index)
+              ? Math.max(0, meta.trigger_frame_index)
+              : 0
+            if (fps > 0) {
               if (!isCurrentLoad(generation, currentAlertId)) return
-              reportDuration(c.alert_id, frames / fps)
+              reportPreTriggerOffset(c.alert_id, triggerFrameIdx / fps)
+              if (frames > 0) {
+                reportDuration(c.alert_id, frames / fps)
+              }
             }
           } catch (e) {
             // Swallow — the <video> will later report duration via reportDuration.
@@ -185,8 +203,12 @@ export function useStoryboardController(alertId: MaybeRef<string>) {
         }),
       )
       if (!isCurrentLoad(generation, currentAlertId)) return
-      // Default master time = 0 (primary trigger moment).
-      masterTime.value = 0
+      // Default master time = 0 (primary trigger instant), clamped to valid range.
+      if (timelineEnd.value > timelineStart.value) {
+        masterTime.value = Math.min(Math.max(0, timelineStart.value), timelineEnd.value)
+      } else {
+        masterTime.value = 0
+      }
     } catch (e) {
       if (!isCurrentLoad(generation, currentAlertId)) return
       const msg = e instanceof Error ? e.message : '多机位回放加载失败'
@@ -245,6 +267,7 @@ export function useStoryboardController(alertId: MaybeRef<string>) {
     playing,
     speed,
     durations,
+    preTriggerOffsets,
     // computed
     timelineStart,
     timelineEnd,
@@ -257,6 +280,7 @@ export function useStoryboardController(alertId: MaybeRef<string>) {
     seek,
     setSpeed,
     reportDuration,
+    reportPreTriggerOffset,
     handleKeydown,
   }
 }

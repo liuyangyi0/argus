@@ -817,6 +817,7 @@ class DetectionPipeline:
             self._fast_motion = None
 
         # Alert grading
+        self._alert_config = alert_config
         resolved_node_id = (
             node_id
             or getattr(alert_config, "node_id", None)
@@ -828,6 +829,9 @@ class DetectionPipeline:
         }
         if isinstance(resolved_node_id, str) and resolved_node_id.strip():
             grader_kwargs["node_id"] = resolved_node_id.strip()
+        grader_cal_path = self._resolve_grader_calibration_path()
+        if grader_cal_path is not None:
+            grader_kwargs["calibration_path"] = grader_cal_path
         self._alert_grader = AlertGrader(**grader_kwargs)
 
         # Camera — use injected capture when provided; otherwise keep the
@@ -4418,6 +4422,7 @@ class DetectionPipeline:
         # operator-approved reference.  Load failure or any mismatch clears it.
         with self._scene_processing_lock:
             self._revalidate_scene_guard_reference()
+        self._sync_grader_calibration()
 
         # Calibrate raw scores if PostProcessor MinMax is broken — skipped
         # in degraded mode because the detector is offline.
@@ -7949,6 +7954,20 @@ class DetectionPipeline:
         delivered: list[Alert] = []
         suppressed: list[Alert] = []
         for emitted_alert in frame_alerts:
+            persisted_recording = False
+            try:
+                self._persist_alert_recording(emitted_alert)
+                persisted_recording = bool(getattr(emitted_alert, "_has_recording", False))
+            except Exception as exc:
+                logger.error(
+                    "pipeline.alert_recording_persist_failed",
+                    camera_id=cam_id,
+                    alert_id=emitted_alert.alert_id,
+                    error=str(exc),
+                    error_type=type(exc).__name__,
+                    exc_info=True,
+                )
+
             is_suppressed = False
             callback_failed = False
             if self._on_alert:
@@ -7969,31 +7988,11 @@ class DetectionPipeline:
 
             if is_suppressed:
                 suppressed.append(emitted_alert)
-                rb = getattr(self, "_alert_ring_buffer", None)
-                if rb is not None:
-                    pending = getattr(rb, "_pending_captures", None)
-                    if isinstance(pending, dict):
-                        lock = getattr(rb, "_lock", None)
-                        if lock is not None:
-                            with lock:
-                                pending.pop(emitted_alert.alert_id, None)
-                        else:
-                            pending.pop(emitted_alert.alert_id, None)
-                emitted_alert._solidified_recording = None
-                emitted_alert._recording_status = None
-                continue
-
-            try:
-                self._persist_alert_recording(emitted_alert)
-            except Exception as exc:
-                logger.error(
-                    "pipeline.alert_recording_persist_failed",
-                    camera_id=cam_id,
-                    alert_id=emitted_alert.alert_id,
-                    error=str(exc),
-                    error_type=type(exc).__name__,
-                    exc_info=True,
+                self._cleanup_suppressed_alert_recording(
+                    emitted_alert,
+                    persisted=persisted_recording,
                 )
+                continue
 
             if not callback_failed:
                 delivered.append(emitted_alert)
@@ -8029,6 +8028,115 @@ class DetectionPipeline:
 
         self._last_emitted_alerts = list(delivered)
         return delivered, suppressed
+
+    def _cleanup_suppressed_alert_recording(
+        self,
+        alert: Alert,
+        *,
+        persisted: bool = False,
+    ) -> None:
+        """Remove ring-buffer state and any persisted recording for a suppressed alert."""
+        rb = getattr(self, "_alert_ring_buffer", None)
+        if rb is not None:
+            pending = getattr(rb, "_pending_captures", None)
+            if isinstance(pending, dict):
+                lock = getattr(rb, "_lock", None)
+                if lock is not None:
+                    with lock:
+                        pending.pop(alert.alert_id, None)
+                else:
+                    pending.pop(alert.alert_id, None)
+
+        if persisted:
+            store = getattr(self, "_recording_store", None)
+            if store is not None:
+                try:
+                    store.delete_recording(alert.alert_id)
+                except Exception:
+                    logger.warning(
+                        "pipeline.suppressed_recording_delete_failed",
+                        alert_id=alert.alert_id,
+                        exc_info=True,
+                    )
+            db = getattr(self, "_database", None)
+            if db is not None and hasattr(db, "delete_alert_recording_metadata"):
+                try:
+                    db.delete_alert_recording_metadata(alert.alert_id)
+                except Exception:
+                    logger.warning(
+                        "pipeline.suppressed_recording_db_delete_failed",
+                        alert_id=alert.alert_id,
+                        exc_info=True,
+                    )
+
+        alert._solidified_recording = None
+        alert._recording_status = None
+        alert._has_recording = False
+        alert._replay_ready = False
+
+    def _resolve_grader_calibration_path(self) -> Path | None:
+        """Resolve per-camera conformal calibration path when grader calibration should apply.
+
+        Avoids double calibration when the active anomaly detector already maps
+        raw scores via conformal ``1 - p_value`` using ``sorted_scores``.
+        """
+        alert_cfg = getattr(self, "_alert_config", None)
+        if alert_cfg is None:
+            grader = getattr(self, "_alert_grader", None)
+            alert_cfg = getattr(grader, "_config", None)
+        cal_cfg = getattr(alert_cfg, "calibration", None)
+        if cal_cfg is None or not getattr(cal_cfg, "enabled", False):
+            return None
+
+        model_path = getattr(self, "_anomaly_model_path", None)
+        if model_path is None:
+            return None
+        model_path = Path(model_path)
+
+        # Unwrap MultiScaleDetector when inspecting detector calibration state.
+        detector = getattr(self, "_anomaly_detector", None)
+        base_det = getattr(detector, "_base_detector", detector)
+        if getattr(base_det, "is_calibrated", False) is True:
+            return None
+
+        candidates: list[Path] = []
+        try:
+            from argus.anomaly.artifacts import runtime_calibration_scope
+
+            scope = runtime_calibration_scope(model_path)
+            candidates = [cal_path for _label, cal_path in scope.candidates]
+        except Exception:
+            candidates = [model_path.parent / "calibration.json"]
+
+        cal_path = next((p for p in candidates if p.is_file()), None)
+        if cal_path is None:
+            return None
+
+        # Before detector.load() runs, skip grader threshold override if the
+        # detector is configured to apply 1 - p_value score calibration from
+        # this file's sorted_scores table (would double-calibrate).
+        if (
+            getattr(base_det, "is_loaded", False) is not True
+            and bool(getattr(self.camera_config.anomaly, "enable_calibration", True))
+        ):
+            try:
+                from argus.alerts.calibration import ConformalCalibrator
+
+                if ConformalCalibrator.load_sorted_scores(cal_path) is not None:
+                    return None
+            except Exception:
+                return None
+
+        return cal_path
+
+    def _sync_grader_calibration(self) -> bool:
+        """Refresh AlertGrader conformal thresholds after detector load/reload."""
+        grader = getattr(self, "_alert_grader", None)
+        reload_fn = getattr(grader, "reload_calibration", None)
+        if not callable(reload_fn):
+            return False
+        cal_path = self._resolve_grader_calibration_path()
+        return bool(reload_fn(cal_path))
 
     def _projectile_objects(self, result: FastMotionResult) -> list[dict]:
         cfg = self.camera_config.fast_motion
@@ -9146,6 +9254,13 @@ class DetectionPipeline:
         with self._latest_raw_frame_lock:
             return self._latest_raw_frame.copy() if self._latest_raw_frame is not None else None
 
+    def get_latest_raw_frame(self) -> np.ndarray | None:
+        """Get a copy of the latest unmasked raw frame (for ZoneEditor snapshot)."""
+        raw = self.get_raw_frame()
+        if raw is not None:
+            return raw
+        return self.get_latest_frame()
+
     def get_latest_anomaly_map(self) -> np.ndarray | None:
         """Get a copy of the latest anomaly heatmap for overlay stream."""
         with self._latest_anomaly_map_lock:
@@ -9597,6 +9712,7 @@ class DetectionPipeline:
             except BaseException:
                 self.abort_anomaly_model_release(prepared)
                 raise
+            self._sync_grader_calibration()
             self._exit_anomaly_degraded("model_release_committed")
             return True
 
@@ -9682,6 +9798,7 @@ class DetectionPipeline:
                     error=prepared.rollback_error,
                 )
                 return False
+            self._sync_grader_calibration()
             return True
 
     def is_anomaly_model_release_restored(
@@ -9782,6 +9899,7 @@ class DetectionPipeline:
                 # binding, but a hot-loaded artifact must still re-run scene
                 # profile authority checks before the processing lock opens.
                 self._revalidate_scene_guard_reference()
+            self._sync_grader_calibration()
             self._exit_anomaly_degraded("model_reloaded")
             return True
 

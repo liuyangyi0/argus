@@ -796,6 +796,7 @@ def _run_runtime(args, config, cameras, resources: dict[str, object], health_ref
             sensor_fusion=sensor_fusion,
             baseline_manager=baseline_manager,
             model_trainer=model_trainer,
+            alert_dispatcher=dispatcher,
         )
         resources["app"] = app
         app.state.audit_logger = audit_logger

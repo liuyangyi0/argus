@@ -169,15 +169,17 @@ async function handleTriggerRetrain() {
   }
 }
 
-const canRetrain = computed(() => {
-  const labeled = stats.value.labeled || 0
-  return labeled >= 5
+const untrainedLabeledCount = computed(() => {
+  const raw = stats.value.untrained_labeled
+  return typeof raw === 'number' ? raw : (stats.value.labeled || 0)
 })
 
+const canRetrain = computed(() => untrainedLabeledCount.value >= 5)
+
 const retrainTooltip = computed(() => {
-  const labeled = stats.value.labeled || 0
-  if (labeled < 5) return `需要至少 5 条标注 (当前 ${labeled} 条)`
-  return `使用 ${labeled} 条标注数据触发增量训练`
+  const count = untrainedLabeledCount.value
+  if (count < 5) return `需要至少 5 条未训练标注 (当前 ${count} 条)`
+  return `使用 ${count} 条未训练标注数据触发增量训练`
 })
 
 watch(selectedCamera, () => {
@@ -208,7 +210,11 @@ onMounted(() => {
       </Col>
       <Col :span="4">
         <Card size="small">
-          <Statistic title="已标注" :value="stats.labeled || 0" :value-style="{ color: '#15a34a' }" />
+          <Statistic title="已标注" :value="stats.labeled || 0" :value-style="{ color: '#15a34a' }">
+            <template v-if="typeof stats.untrained_labeled === 'number'" #suffix>
+              <span style="font-size: 12px; color: #8890a0">（待训 {{ stats.untrained_labeled }}）</span>
+            </template>
+          </Statistic>
         </Card>
       </Col>
       <Col :span="4">

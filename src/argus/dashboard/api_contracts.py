@@ -673,3 +673,21 @@ class NotificationsConfigResponse(ApiContractModel):
     webhook_enabled: bool
     webhook_url: str
     webhook_timeout: float
+
+
+class MeResponse(ApiContractModel):
+    """Current-session identity and auth runtime metadata for the SPA."""
+
+    username: str
+    role: UserRoleValue
+    display_name: str | None = None
+    auth_enabled: bool
+    auth_method: str
+    requires_password_change: bool
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler):
+        data = handler(self)
+        if isinstance(data, dict) and data.get("display_name") is None:
+            data.pop("display_name", None)
+        return data

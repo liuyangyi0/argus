@@ -331,7 +331,7 @@ async function handleSubmit() {
       }
     })
 
-    const cameraId = cameraForm.value.camera_id
+    const cameraId = cameraForm.value.camera_id.trim()
     if (editingId.value) {
       const res = await updateCamera(editingId.value, form)
       message.success(res.message || '配置已更新')
@@ -395,6 +395,40 @@ const columns = [
   },
   { title: '操作', key: 'action', width: 260 },
 ]
+
+function isSourceOnlyCamera(record: CameraSummary): boolean {
+  return record.lifecycle?.state === 'source_only'
+}
+
+function isPipelineActive(record: CameraSummary): boolean {
+  const state = record.lifecycle?.state
+  if (state) {
+    return ['running', 'starting', 'stopping', 'draining'].includes(state)
+  }
+  if (typeof record.running === 'boolean') return record.running
+  return Boolean(record.connected)
+}
+
+function canStartCamera(record: CameraSummary): boolean {
+  return !isPipelineActive(record)
+}
+
+function canStopCamera(record: CameraSummary): boolean {
+  return isPipelineActive(record) || isSourceOnlyCamera(record)
+}
+
+function cameraStatusMeta(record: CameraSummary): { badge: 'success' | 'processing' | 'warning' | 'default'; label: string } {
+  if (isSourceOnlyCamera(record)) {
+    return { badge: 'processing', label: '仅视频源' }
+  }
+  if (isPipelineActive(record) && !record.connected) {
+    return { badge: 'warning', label: '重连中' }
+  }
+  if (record.connected) {
+    return { badge: 'success', label: '在线' }
+  }
+  return { badge: 'default', label: '离线' }
+}
 
 function openCameraDetail(cameraId: string) {
   router.push(`/cameras/${encodeURIComponent(cameraId)}`)
@@ -484,13 +518,16 @@ function cameraRowProps(record: CameraSummary) {
               {{ device.name }} ({{ device.width }}x{{ device.height }})
             </Select.Option>
           </Select>
-          <InputNumber v-else-if="cameraForm.protocol === 'usb'" data-test="usb-device-index"
-            :value="cameraForm.source === '' ? undefined : Number(cameraForm.source)" :min="0" :precision="0"
-            @update:value="value => cameraForm.source = value == null ? '' : String(value)" />
+          <Input
+            v-else-if="cameraForm.protocol === 'usb'"
+            data-test="usb-device-index"
+            v-model:value="cameraForm.source"
+            placeholder="0 或 /dev/video0"
+          />
           <Input v-else v-model:value="cameraForm.source" :placeholder="sourcePlaceholder()" />
           <template v-if="cameraForm.protocol === 'usb'">
-            <Button size="small" type="link" :disabled="usbLoading" @click="usbManual = !usbManual">{{ usbManual ? '从设备列表选择' : '手动填写设备索引' }}</Button>
-            <p class="source-help">设备位于运行 Argus 的电脑上；0 表示第一台 USB 相机，不是浏览网页电脑的设备。</p>
+            <Button size="small" type="link" :disabled="usbLoading" @click="usbManual = !usbManual">{{ usbManual ? '从设备列表选择' : '手动填写设备索引/路径' }}</Button>
+            <p class="source-help">设备位于运行 Argus 的电脑上；0 表示第一台 USB 相机（Linux 也支持 /dev/video0），不是浏览网页电脑的设备。</p>
             <p v-if="usbError" role="status">{{ usbError }}</p>
           </template>
           <p v-else-if="cameraForm.protocol === 'rtsp'" class="source-help">填写摄像头的完整 RTSP 流地址，不是摄像头管理网页地址。</p>
@@ -604,8 +641,8 @@ function cameraRowProps(record: CameraSummary) {
       >
       <template #bodyCell="{ column, record }">
         <template v-if="column.key === 'status'">
-          <Badge :status="record.connected ? 'success' : 'default'" />
-          {{ record.connected ? '在线' : '离线' }}
+          <Badge :status="cameraStatusMeta(record).badge" />
+          {{ cameraStatusMeta(record).label }}
         </template>
         <template v-else-if="column.key === 'health'">
           <HealthBadge :health="record.health" :connected="record.connected" />
@@ -620,17 +657,17 @@ function cameraRowProps(record: CameraSummary) {
         <template v-else-if="column.key === 'action'">
           <Space @click.stop>
             <Button
-              v-if="!record.connected && canOperateCamera"
+              v-if="canStartCamera(record) && canOperateCamera"
               type="primary"
               size="small"
               :loading="operatingCameraId === record.camera_id"
               :aria-label="`启动摄像头 ${record.name || record.camera_id}`"
               @click="handleStart(record.camera_id)"
             >
-              启动
+              {{ isSourceOnlyCamera(record) ? '启动检测' : '启动' }}
             </Button>
             <Button
-              v-else-if="record.connected && canOperateCamera"
+              v-if="canStopCamera(record) && canOperateCamera"
               danger
               size="small"
               :loading="operatingCameraId === record.camera_id"

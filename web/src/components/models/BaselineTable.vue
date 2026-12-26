@@ -50,15 +50,35 @@ const groupColumns = [
   { title: '操作', key: 'action', width: 120 },
 ]
 
+function isOptimizeBlockedState(state?: string | null): boolean {
+  return state === 'active' || state === 'retired'
+}
+
+function optimizeTooltip(record: any): string {
+  if (isOptimizeBlockedState(record.state)) {
+    return record.state === 'active'
+      ? '生产中基线不可修改，无法执行优化'
+      : '已退役基线不可修改，无法执行优化'
+  }
+  if ((record.image_count ?? 0) < 30) {
+    return '至少需要 30 张图片才能执行多样性优选'
+  }
+  return '多样性优选'
+}
+
 async function handleOptimize(record: any) {
+  if (isOptimizeBlockedState(record.state)) {
+    message.warning('生产中或已退役的基线版本不可优化')
+    return
+  }
   store.setOptimizing(`${record.camera_id}-${record.version}`)
   try {
-    const preview = await store.previewOptimize(record.camera_id)
+    const preview = await store.previewOptimize(record.camera_id, record.version)
     const { total, keep, move } = preview
     store.setOptimizing(null)
     Modal.confirm({
       title: '确认优化',
-      content: `共 ${total} 张图片，将保留 ${keep} 张，移除 ${move} 张。确认执行优化？`,
+      content: `版本 ${record.version} 共 ${total} 张图片，将保留 ${keep} 张，移除 ${move} 张。确认执行优化？`,
       okText: '确认优化',
       cancelText: '取消',
       async onOk() {
@@ -180,11 +200,11 @@ function handleDeleteBaseline(record: any) {
         </template>
         <template v-if="column.key === 'action'">
           <Space>
-            <Tooltip title="多样性优选">
+            <Tooltip :title="optimizeTooltip(record)">
               <Button
                 size="small"
                 :loading="optimizingBaseline === `${record.camera_id}-${record.version}`"
-                :disabled="record.image_count < 30"
+                :disabled="record.image_count < 30 || isOptimizeBlockedState(record.state)"
                 @click="handleOptimize(record)"
               >
                 优化

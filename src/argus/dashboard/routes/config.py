@@ -51,6 +51,13 @@ def _deny_without_permission(request: Request, permission: str):
     return api_forbidden("权限不足")
 
 
+def _get_alert_dispatcher(request: Request):
+    return (
+        getattr(request.app.state, "alert_dispatcher", None)
+        or getattr(request.app.state, "dispatcher", None)
+    )
+
+
 async def _parse_form_or_json(request: Request) -> dict:
     content_type = request.headers.get("content-type", "")
     mime_type = content_type.split(";", 1)[0].strip().lower()
@@ -223,7 +230,7 @@ async def update_detection_params(request: Request):
         for k in ("sev_info", "sev_low", "sev_medium", "sev_high")
     )
     temporal_changed = any(_has_value(form, k) for k in ("temp_gap", "temp_overlap"))
-    suppression_changed = _has_value(form, "supp_zone")
+    suppression_changed = any(_has_value(form, k) for k in ("supp_zone", "supp_cam"))
 
     anomaly_threshold: float | None = None
     if _has_value(form, "anomaly_threshold"):
@@ -262,6 +269,8 @@ async def update_detection_params(request: Request):
             supp_data = config.alerts.suppression.model_dump()
             if _has_value(form, "supp_zone"):
                 supp_data["same_zone_window_seconds"] = float(form["supp_zone"])
+            if _has_value(form, "supp_cam"):
+                supp_data["same_camera_window_seconds"] = float(form["supp_cam"])
             new_supp = SuppressionConfig.model_validate(supp_data)
         except (ValidationError, ValueError, TypeError) as exc:
             return api_validation_error(f"阈值参数无效: {exc}")
@@ -407,6 +416,12 @@ async def update_notifications(request: Request):
 
     with config_lock:
         config.alerts.webhook = new_webhook
+        alerts_snapshot = config.alerts
+
+    dispatcher = _get_alert_dispatcher(request)
+    update_dispatcher = getattr(dispatcher, "update_config", None)
+    if callable(update_dispatcher):
+        await asyncio.to_thread(update_dispatcher, alerts_snapshot)
 
     return api_success(
         headers=htmx_toast_headers("通知设置已更新"),
@@ -751,6 +766,22 @@ async def _reload_config(request: Request, _payload):
 
     with get_config_lock(request):
         request.app.state.config = new_config
+        reloaded_alerts = getattr(new_config, "alerts", None)
+        reloaded_dashboard = getattr(new_config, "dashboard", None)
+        reloaded_audio = (
+            getattr(reloaded_dashboard, "audio_alerts", None)
+            if reloaded_dashboard is not None
+            else None
+        )
+
+    dispatcher = _get_alert_dispatcher(request)
+    if dispatcher is not None:
+        update_dispatcher = getattr(dispatcher, "update_config", None)
+        if callable(update_dispatcher) and reloaded_alerts is not None:
+            await asyncio.to_thread(update_dispatcher, reloaded_alerts)
+        update_audio = getattr(dispatcher, "update_audio_config", None)
+        if callable(update_audio) and reloaded_audio is not None:
+            await asyncio.to_thread(update_audio, reloaded_audio)
 
     return api_success(
         {"pipelines_updated": updated},
@@ -834,6 +865,11 @@ async def update_audio_alerts(request: Request):
         dashboard_cfg = getattr(config, "dashboard", None)
         if dashboard_cfg is not None:
             dashboard_cfg.audio_alerts = new_audio_cfg
+
+    dispatcher = _get_alert_dispatcher(request)
+    update_audio = getattr(dispatcher, "update_audio_config", None)
+    if callable(update_audio):
+        await asyncio.to_thread(update_audio, new_audio_cfg)
 
     return api_success({"audio_alerts": new_audio_cfg.model_dump()})
 

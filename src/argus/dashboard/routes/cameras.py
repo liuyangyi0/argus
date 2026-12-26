@@ -42,7 +42,7 @@ from argus.dashboard.api_response import (
     api_unavailable,
     api_validation_error,
 )
-from argus.dashboard.auth import require_permission, require_role
+from argus.dashboard.auth import current_username, require_permission, require_role
 from argus.dashboard.forms import htmx_toast_headers, parse_request_form
 from argus.streaming.preview_gateway import (
     PreviewGateway,
@@ -89,6 +89,50 @@ def _active_orchestrator(request: Request):
 
 
 router = APIRouter()
+
+
+def _extract_usb_device_index(source: object) -> int | None:
+    """Parse a USB device index from an int, digit string, or Linux /dev/videoN path."""
+    if isinstance(source, bool):
+        return None
+    if isinstance(source, int):
+        return source if source >= 0 else None
+    raw = str(source or "").strip()
+    if not raw:
+        return None
+    if re.fullmatch(r"\d+", raw):
+        return int(raw)
+    match = re.fullmatch(r"/dev/video(\d+)", raw)
+    if match:
+        return int(match.group(1))
+    return None
+
+
+async def _log_camera_audit(
+    request: Request,
+    action: str,
+    camera_id: str,
+    detail: str,
+) -> None:
+    """Record a camera lifecycle/config mutation to the audit log when available."""
+    audit = getattr(request.app.state, "audit_logger", None)
+    log_fn = getattr(audit, "log", None)
+    if not callable(log_fn):
+        return
+    client_ip = request.client.host if request.client else ""
+    username = current_username(request)
+    try:
+        await asyncio.to_thread(
+            log_fn,
+            user=username,
+            action=action,
+            target_type="camera",
+            target_id=camera_id,
+            detail=detail,
+            ip_address=client_ip,
+        )
+    except Exception:
+        logger.debug("camera.audit_log_failed", action=action, camera_id=camera_id, exc_info=True)
 
 
 def _ensure_go2rtc_stream(request: Request, cam_config):
@@ -647,7 +691,14 @@ async def add_camera(request: Request):
         return api_conflict(f"摄像头 {camera_id} 已存在")
 
     # Note: camera is added to config but not started. User must click "start".
-    logger.info("camera.added", camera_id=camera_id, source=redact_url_credentials(source))
+    redacted_source = redact_url_credentials(source)
+    logger.info("camera.added", camera_id=camera_id, source=redacted_source)
+    await _log_camera_audit(
+        request,
+        "add_camera",
+        camera_id,
+        f"新增摄像头 {name} ({protocol}: {redacted_source})",
+    )
 
     return api_success({"camera_id": camera_id})
 
@@ -715,6 +766,12 @@ async def delete_camera(request: Request, camera_id: str):
     await asyncio.to_thread(_cleanup_stream)
 
     logger.info("camera.deleted", camera_id=camera_id)
+    await _log_camera_audit(
+        request,
+        "delete_camera",
+        camera_id,
+        f"删除摄像头 {cam_config.name}",
+    )
     return api_success({"camera_id": camera_id, "message": "已删除"})
 
 
@@ -911,6 +968,12 @@ async def update_camera(request: Request, camera_id: str):
     is_running = any(s.camera_id == camera_id and s.running for s in statuses)
 
     logger.info("camera.updated", camera_id=camera_id)
+    await _log_camera_audit(
+        request,
+        "update_camera",
+        camera_id,
+        "更新摄像头配置" + ("（需重启生效）" if is_running else ""),
+    )
     return api_success({
         "camera_id": camera_id,
         "needs_restart": is_running,
@@ -926,6 +989,7 @@ async def set_camera_mode(
     request: Request,
     camera_id: str,
     body: CameraModeRequest,
+    force: bool = False,
 ):
     """Switch a running camera pipeline between active/learning/maintenance modes."""
     if not require_role(request, "admin", "operator", "engineer"):
@@ -937,12 +1001,44 @@ async def set_camera_mode(
 
     mode = PipelineMode(body.mode)
 
-    previous = (
+    previous_raw = (
         camera_manager.get_pipeline_mode(camera_id)
         if hasattr(camera_manager, "get_pipeline_mode") else None
     )
+    previous = (
+        previous_raw.value
+        if isinstance(previous_raw, PipelineMode)
+        else (previous_raw if isinstance(previous_raw, str) else None)
+    )
     if previous is None:
+        is_source_only = False
+        status_payload = _manager_camera_status_payload(camera_manager, camera_id)
+        if isinstance(status_payload, dict):
+            lifecycle = status_payload.get("lifecycle")
+            if isinstance(lifecycle, dict) and lifecycle.get("state") == "source_only":
+                is_source_only = True
+        if not is_source_only:
+            get_source_status = getattr(camera_manager, "get_source_runtime_status", None)
+            if callable(get_source_status):
+                try:
+                    source_status = get_source_status(camera_id)
+                except Exception:
+                    source_status = None
+                if isinstance(source_status, dict) and (
+                    source_status.get("running") is True
+                    or source_status.get("state") in {"running", "starting", "waiting_source"}
+                ):
+                    is_source_only = True
+        if is_source_only:
+            return api_conflict(
+                f"摄像头 {camera_id} 当前处于仅源运行模式（检测管线未运行），无法切换运行模式"
+            )
         return api_not_found(f"摄像头 {camera_id} 未运行")
+
+    if previous in {"collection", "training"} and mode.value != previous and not force:
+        return api_conflict(
+            f"摄像头 {camera_id} 当前处于 {previous} 受保护模式（采集/训练进行中），如需强制切换请传入 force=true"
+        )
 
     try:
         ok = await asyncio.to_thread(camera_manager.set_pipeline_mode, camera_id, mode)
@@ -950,6 +1046,13 @@ async def set_camera_mode(
         return api_unavailable("服务正在关闭")
     if not ok:
         return api_not_found(f"摄像头 {camera_id} 未运行")
+
+    await _log_camera_audit(
+        request,
+        "change_camera_mode",
+        camera_id,
+        f"切换运行模式 {previous} -> {mode.value}" + (" (force)" if force else ""),
+    )
 
     return api_typed_success(
         {
@@ -984,9 +1087,13 @@ async def start_camera(request: Request, camera_id: str):
             if cam_config:
                 await asyncio.to_thread(_ensure_go2rtc_stream, request, cam_config)
             success = await asyncio.to_thread(camera_manager.start_camera, camera_id)
-    except RuntimeError:
+    except RuntimeError as exc:
+        err_text = str(exc)
+        if "USB" in err_text or "go2rtc" in err_text:
+            return api_unavailable(f"摄像头启动失败：{err_text}")
         return api_unavailable("服务正在关闭")
     if success:
+        await _log_camera_audit(request, "start_camera", camera_id, "启动摄像头")
         payload = _manager_camera_status_payload(camera_manager, camera_id)
         return api_typed_success(
             payload or {"camera_id": camera_id},
@@ -1010,10 +1117,14 @@ async def stop_camera(request: Request, camera_id: str):
         return api_unavailable("不可用")
 
     orchestrator = _active_orchestrator(request)
-    if orchestrator is not None:
-        await asyncio.to_thread(orchestrator.stop, camera_id)
-    else:
-        await asyncio.to_thread(camera_manager.stop_camera, camera_id)
+    try:
+        if orchestrator is not None:
+            await asyncio.to_thread(orchestrator.stop, camera_id)
+        else:
+            await asyncio.to_thread(camera_manager.stop_camera, camera_id)
+    except RuntimeError as exc:
+        return api_conflict(f"摄像头停止未完成：{exc}")
+    await _log_camera_audit(request, "stop_camera", camera_id, "停止摄像头")
     payload = _manager_camera_status_payload(camera_manager, camera_id)
     return api_typed_success(
         payload or {"camera_id": camera_id},
@@ -1125,22 +1236,40 @@ async def test_camera_connection_draft(request: Request):
         return api_validation_error("source 不能为空")
     protocol = body.get("protocol")
     camera_id_raw = body.get("camera_id") or request.query_params.get("camera_id")
-    if isinstance(source, str) and camera_id_raw is not None:
-        camera_id = str(camera_id_raw).strip()
-        if camera_id and has_redacted_url_credentials(source):
-            existing_cam = _find_camera_config(request, camera_id)
-            if existing_cam is None:
-                return api_not_found(f"摄像头 {camera_id} 不存在")
-            source = restore_redacted_url_credentials(source, existing_cam.source)
-            if has_redacted_url_credentials(source):
-                return api_validation_error("无法还原已脱敏的源地址凭证，请重新输入完整凭证")
-            if protocol is None:
-                protocol = getattr(existing_cam, "protocol", None)
+    camera_id = str(camera_id_raw).strip() if camera_id_raw is not None else ""
+    existing_cam = _find_camera_config(request, camera_id) if camera_id else None
+    if isinstance(source, str) and has_redacted_url_credentials(source):
+        if not camera_id:
+            return api_validation_error("源地址包含已脱敏凭证（***），请提供 camera_id 或重新输入完整凭证")
+        if existing_cam is None:
+            return api_not_found(f"摄像头 {camera_id} 不存在")
+        source = restore_redacted_url_credentials(source, existing_cam.source)
+        if has_redacted_url_credentials(source):
+            return api_validation_error("无法还原已脱敏的源地址凭证，请重新输入完整凭证")
+        if protocol is None:
+            protocol = getattr(existing_cam, "protocol", None)
     validated_source, err = _validate_draft_probe_source(source, protocol)
     if err is not None:
         return api_validation_error(err)
+    gateway = _preview_gateway(request)
+    if camera_id and existing_cam is not None:
+        effective_protocol = protocol or getattr(existing_cam, "protocol", None)
+        if (
+            effective_protocol == "usb"
+            and getattr(existing_cam, "protocol", None) == "usb"
+        ):
+            existing_idx = _extract_usb_device_index(getattr(existing_cam, "source", ""))
+            draft_idx = _extract_usb_device_index(validated_source)
+            same_usb_source = (
+                (existing_idx is not None and draft_idx is not None and existing_idx == draft_idx)
+                or str(getattr(existing_cam, "source", "")).strip() == str(validated_source).strip()
+            )
+            if same_usb_source:
+                running_probe = gateway.probe_running_camera_connection(camera_id)
+                if running_probe is not None:
+                    return api_success(redact_credentials_recursive(running_probe))
     try:
-        result = await _preview_gateway(request).probe_source(validated_source, 5.0, protocol)
+        result = await gateway.probe_source(validated_source, 5.0, protocol)
     except RuntimeError:
         return api_unavailable("服务正在关闭")
     return api_success(redact_credentials_recursive(result))
@@ -1167,17 +1296,15 @@ async def usb_devices(request: Request):
                 configured_cameras.append(cfg)
     for cfg in configured_cameras:
         if getattr(cfg, "protocol", None) == "usb":
-            try:
-                in_use.add(int(getattr(cfg, "source", "")))
-            except (ValueError, TypeError):
-                pass
+            idx = _extract_usb_device_index(getattr(cfg, "source", ""))
+            if idx is not None:
+                in_use.add(idx)
     if camera_manager:
         for cfg in getattr(camera_manager, "_cameras", []) or []:
             if cfg.protocol == "usb" and cfg.camera_id in getattr(camera_manager, "_threads", {}):
-                try:
-                    in_use.add(int(cfg.source))
-                except (ValueError, TypeError):
-                    pass
+                idx = _extract_usb_device_index(getattr(cfg, "source", ""))
+                if idx is not None:
+                    in_use.add(idx)
 
     def _probe() -> list[dict]:
         results = []
@@ -1566,9 +1693,9 @@ def camera_runner_snapshot(request: Request, camera_id: str):
 
 
 @router.get("/{camera_id}/snapshot")
-def camera_snapshot(request: Request, camera_id: str):
+def camera_snapshot(request: Request, camera_id: str, raw: bool = False):
     """Get the latest frame from a camera as a JPEG image."""
-    return _preview_gateway(request).snapshot_response(camera_id)
+    return _preview_gateway(request).snapshot_response(camera_id, raw=raw)
 
 
 @router.get("/{camera_id}/stream")

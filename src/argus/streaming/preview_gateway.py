@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
+import socket
 import sys
 import uuid
 import time
@@ -159,7 +161,7 @@ def _open_probe_capture(
                 pass
         return cv2.VideoCapture(str(source))
 
-    if protocol in {"file", "gige", "event"}:
+    if protocol in {"file", "event"}:
         return cv2.VideoCapture(str(source))
 
     if isinstance(source, int):
@@ -173,6 +175,105 @@ def _open_probe_capture(
     return cv2.VideoCapture(str(source))
 
 
+_GVCP_PORT = 3956
+# GigE Vision Control Protocol DISCOVERY_CMD (flags=0x01, cmd=0x0002, len=0, req_id=1)
+_GVCP_DISCOVERY_CMD = b"\x42\x01\x00\x02\x00\x00\x00\x01"
+_GVCP_DISCOVERY_ACK_CMD = b"\x00\x03"
+
+
+def _probe_gige_blocking(
+    source: str | int,
+    timeout: float = 5.0,
+) -> dict[str, Any]:
+    """Validate GigE camera IPv4 address and probe reachability without cv2.VideoCapture."""
+    import threading
+
+    start = time.monotonic()
+    raw = str(source).strip()
+    try:
+        ip = str(ipaddress.IPv4Address(raw))
+    except ValueError:
+        return {
+            "ok": False,
+            "protocol": "gige",
+            "error": "invalid_gige_ip",
+            "detail": "GigE 摄像头地址必须是有效的 IPv4 地址",
+            "latency_ms": round((time.monotonic() - start) * 1000, 1),
+        }
+
+    from argus.capture import gige_capture as _gige_mod
+
+    mvs_available = bool(getattr(_gige_mod, "_MVS_AVAILABLE", False))
+    result: dict[str, Any] = {
+        "ok": False,
+        "protocol": "gige",
+        "mvs_sdk_available": mvs_available,
+    }
+
+    def _worker() -> None:
+        if mvs_available:
+            try:
+                device_list = _gige_mod.MV_CC_DEVICE_INFO_LIST()
+                ret = _gige_mod.MvCamera.MV_CC_EnumDevices(
+                    _gige_mod._TLTYPE_GIGE, device_list,
+                )
+                if ret != 0:
+                    result["error"] = f"mvs_enum_failed:0x{ret:08x}"
+                    return
+                target_ip = _gige_mod._ip_to_int(ip)
+                for idx in range(device_list.nDeviceNum):
+                    dev = _gige_mod.cast(
+                        device_list.pDeviceInfo[idx],
+                        _gige_mod.POINTER(_gige_mod.MV_CC_DEVICE_INFO),
+                    ).contents
+                    if dev.nTLayerType == _gige_mod._TLTYPE_GIGE:
+                        gige_info = _gige_mod.cast(
+                            _gige_mod.byref(dev.SpecialInfo),
+                            _gige_mod.POINTER(_gige_mod.MV_GIGE_DEVICE_INFO),
+                        ).contents
+                        if gige_info.nCurrentIp == target_ip:
+                            result["ok"] = True
+                            result["source"] = "mvs_enum"
+                            return
+                result["error"] = "gige_device_not_found"
+                result["detail"] = f"未在 GigE 网络中发现设备 {ip}"
+                return
+            except Exception as exc:  # noqa: BLE001
+                result["error"] = f"{type(exc).__name__}: {exc}"
+                return
+
+        # Without MVS SDK, send a bounded GVCP UDP discovery probe to port 3956.
+        probe_timeout = min(max(float(timeout), 0.2), 1.5)
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            sock.settimeout(probe_timeout)
+            sock.sendto(_GVCP_DISCOVERY_CMD, (ip, _GVCP_PORT))
+            payload, _addr = sock.recvfrom(1024)
+            if len(payload) >= 8 and payload[2:4] == _GVCP_DISCOVERY_ACK_CMD:
+                result["ok"] = True
+                result["source"] = "gvcp_discovery"
+                result["detail"] = "GigE 设备响应 GVCP 探测（本机未安装 MVS SDK）"
+            else:
+                result["error"] = "gige_unexpected_response"
+                result["detail"] = f"GigE 设备 {ip}:{_GVCP_PORT} 返回非 GVCP 响应"
+        except (socket.timeout, TimeoutError):
+            result["error"] = "gige_unreachable"
+            result["detail"] = f"GigE 设备 {ip}:{_GVCP_PORT} 无响应（且本机未安装 MVS SDK）"
+        except OSError as exc:
+            result["error"] = "gige_unreachable"
+            result["detail"] = f"GigE 设备 {ip}:{_GVCP_PORT} 不可达: {exc}"
+        finally:
+            sock.close()
+
+    thread = threading.Thread(target=_worker, daemon=True)
+    thread.start()
+    thread.join(timeout=timeout)
+    if thread.is_alive():
+        result.setdefault("error", "timeout")
+    result["latency_ms"] = round((time.monotonic() - start) * 1000, 1)
+    return result
+
+
 def probe_source_blocking(
     source: str | int,
     timeout: float = 5.0,
@@ -180,6 +281,9 @@ def probe_source_blocking(
 ) -> dict[str, Any]:
     """Open a video source with a hard timeout and grab one frame."""
     import threading
+
+    if protocol == "gige":
+        return _probe_gige_blocking(source, timeout=timeout)
 
     result: dict[str, Any] = {"ok": False}
     start = time.monotonic()
@@ -284,24 +388,52 @@ class PreviewGateway:
     def stream_manager_running(self) -> bool:
         return _manager_running(self.stream_manager())
 
-    def snapshot_response(self, camera_id: str) -> Response:
-        """Return the latest camera frame as a raw JPEG response."""
+    def snapshot_response(self, camera_id: str, *, raw: bool = False) -> Response:
+        """Return the latest camera frame as a raw JPEG response.
+
+        When *raw* is True, prefer the unmasked raw frame (falling back to the
+        latest processed/source frame when unavailable) so tools like
+        ZoneEditor never render a post-mask blacked-out background.
+        """
         camera_manager = self.camera_manager
         if camera_manager is None:
             return Response(status_code=503)
 
-        get_latest = getattr(camera_manager, "get_latest_frame_with_identity", None)
-        if callable(get_latest):
-            frame, identity = get_latest(camera_id)
-        else:
-            get_latest_frame = getattr(camera_manager, "get_latest_frame", None)
-            if not callable(get_latest_frame):
-                return Response(status_code=503)
-            frame = get_latest_frame(camera_id)
-            identity = None
-            get_identity = getattr(camera_manager, "get_latest_frame_identity", None)
-            if callable(get_identity):
-                identity = get_identity(camera_id)
+        frame = None
+        identity = None
+        if raw:
+            get_raw_with_identity = getattr(
+                camera_manager, "get_raw_frame_with_identity", None,
+            )
+            if callable(get_raw_with_identity):
+                frame, identity = get_raw_with_identity(camera_id)
+            else:
+                get_raw = getattr(camera_manager, "get_raw_frame", None)
+                if callable(get_raw):
+                    frame = get_raw(camera_id)
+                    get_identity = getattr(
+                        camera_manager, "get_latest_frame_identity", None,
+                    )
+                    if callable(get_identity):
+                        identity = get_identity(camera_id)
+
+        if frame is None:
+            get_latest = getattr(
+                camera_manager, "get_latest_frame_with_identity", None,
+            )
+            if callable(get_latest):
+                frame, identity = get_latest(camera_id)
+            else:
+                get_latest_frame = getattr(camera_manager, "get_latest_frame", None)
+                if not callable(get_latest_frame):
+                    return Response(status_code=503)
+                frame = get_latest_frame(camera_id)
+                identity = None
+                get_identity = getattr(
+                    camera_manager, "get_latest_frame_identity", None,
+                )
+                if callable(get_identity):
+                    identity = get_identity(camera_id)
         if frame is None:
             return Response(status_code=404)
 

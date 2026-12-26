@@ -219,4 +219,45 @@ describe('Overview active alert links', () => {
     expect(wrapper.text()).not.toContain('视频在线')
     wrapper.unmount()
   })
+
+  it('surfaces scene_guard degradations alongside anomaly degradations via WS and health snapshot', async () => {
+    const { useWebSocket } = await import('../../composables/useWebSocket')
+    vi.mocked(useWebSocket).mockClear()
+    const wrapper = mount(Overview, {
+      global: {
+        plugins: [pinia],
+        stubs: {
+          'a-alert': alertStub,
+          'a-button': buttonStub,
+          ContentSkeleton: true,
+          OverviewLiveStream: true,
+        },
+      },
+    })
+    await flushPromises()
+
+    const wsCall = vi.mocked(useWebSocket).mock.calls.find(c => c[0].topics.includes('system_degradation'))
+    expect(wsCall).toBeTruthy()
+    wsCall![0].onMessage?.('system_degradation', {
+      type: 'entered',
+      component: 'scene_guard',
+      camera_id: 'cam_01',
+      reason: 'camera pose shifted',
+    })
+    await flushPromises()
+
+    expect(wrapper.find('[data-test="scene-guard-degradation-banner"]').exists()).toBe(true)
+    expect(wrapper.get('[data-test="scene-guard-degradation-banner"]').text()).toContain('cam_01')
+    expect(wrapper.get('[data-test="scene-guard-degradation-banner"]').text()).toContain('camera pose shifted')
+    expect(wrapper.text()).toContain('场景阻断')
+
+    wsCall![0].onMessage?.('system_degradation', {
+      type: 'recovered',
+      component: 'scene_guard',
+      camera_id: 'cam_01',
+    })
+    await flushPromises()
+    expect(wrapper.find('[data-test="scene-guard-degradation-banner"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
 })

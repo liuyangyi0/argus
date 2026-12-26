@@ -120,20 +120,21 @@ def _compute_daily_trend(alerts, days: int):
     """Aggregate alerts by date and severity for the last N days."""
     now = datetime.now(timezone.utc)
     cutoff = (now - timedelta(days=days)).replace(tzinfo=None)
+    date_fmt = "%Y-%m-%d" if days > 31 else "%m-%d"
 
     daily: dict[str, dict[str, int]] = defaultdict(
         lambda: {"high": 0, "medium": 0, "low": 0, "info": 0},
     )
     for a in alerts:
         if a.timestamp and a.timestamp >= cutoff:
-            key = a.timestamp.strftime("%m-%d")
+            key = a.timestamp.strftime(date_fmt)
             if a.severity in daily[key]:
                 daily[key][a.severity] += 1
 
     labels, high, medium, low, info = [], [], [], [], []
     for i in range(days):
         d = now - timedelta(days=days - 1 - i)
-        key = d.strftime("%m-%d")
+        key = d.strftime(date_fmt)
         labels.append(key)
         counts = daily.get(key, {"high": 0, "medium": 0, "low": 0, "info": 0})
         high.append(counts["high"])
@@ -155,12 +156,13 @@ def _compute_fp_trend(alerts, days: int):
     """Daily false-positive rate for the last N days."""
     now = datetime.now(timezone.utc)
     cutoff = (now - timedelta(days=days)).replace(tzinfo=None)
+    date_fmt = "%Y-%m-%d" if days > 31 else "%m-%d"
 
     daily_total: dict[str, int] = defaultdict(int)
     daily_fp: dict[str, int] = defaultdict(int)
     for a in alerts:
         if a.timestamp and a.timestamp >= cutoff:
-            key = a.timestamp.strftime("%m-%d")
+            key = a.timestamp.strftime(date_fmt)
             daily_total[key] += 1
             if a.false_positive:
                 daily_fp[key] += 1
@@ -168,7 +170,7 @@ def _compute_fp_trend(alerts, days: int):
     labels, rates = [], []
     for i in range(days):
         d = now - timedelta(days=days - 1 - i)
-        key = d.strftime("%m-%d")
+        key = d.strftime(date_fmt)
         labels.append(key)
         total = daily_total.get(key, 0)
         fp = daily_fp.get(key, 0)
@@ -317,16 +319,30 @@ def _generate_compliance_data(
     audit_summary: dict | None = None
     if include_audit and audit_logger:
         try:
-            total_actions = audit_logger.count_logs()
-            # Get recent logs to compute by-type and by-user
             recent_logs = audit_logger.get_logs(limit=10000)
             by_type: dict[str, int] = defaultdict(int)
             by_user: dict[str, int] = defaultdict(int)
+            period_actions = 0
             for entry in recent_logs:
+                ts = getattr(entry, "timestamp", None)
+                if isinstance(ts, str):
+                    try:
+                        ts = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+                    except ValueError:
+                        ts = None
+                if isinstance(ts, datetime):
+                    ts_naive = (
+                        ts.astimezone(timezone.utc).replace(tzinfo=None)
+                        if ts.tzinfo is not None
+                        else ts
+                    )
+                    if ts_naive < since_naive:
+                        continue
+                period_actions += 1
                 by_type[entry.action] += 1
                 by_user[entry.user] += 1
             audit_summary = {
-                "total_actions": total_actions,
+                "total_actions": period_actions,
                 "by_type": dict(by_type),
                 "by_user": dict(by_user),
             }
@@ -478,24 +494,164 @@ def _render_csv(data: dict) -> str:
     return buf.getvalue()
 
 
-def _render_pdf(data: dict) -> bytes:
-    """Render compliance data as a PDF using reportlab.
+def _pdf_escape_ascii(text: object) -> str:
+    """Convert text to clean printable ASCII and escape PDF string literals."""
+    raw = str(text)
+    cleaned = "".join(ch if 32 <= ord(ch) <= 126 else "?" for ch in raw)
+    return cleaned.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
 
-    Raises ImportError if reportlab is not installed.
-    """
-    from reportlab.lib import colors
-    from reportlab.lib.pagesizes import A4
-    from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
-    from reportlab.lib.units import mm
-    from reportlab.pdfbase import pdfmetrics
-    from reportlab.pdfbase.ttfonts import TTFont
-    from reportlab.platypus import (
-        Paragraph,
-        SimpleDocTemplate,
-        Spacer,
-        Table,
-        TableStyle,
+
+def _render_minimal_pdf(data: dict) -> bytes:
+    """Pure-Python PDF-1.4 compliance report fallback when reportlab is absent."""
+    h = data["header"]
+    ss = data["system_summary"]
+    a = data["alert_stats"]
+    e = data["evidence_stats"]
+    dt = data["daily_trend"]
+
+    lines: list[str] = [
+        "Argus Foreign Object Detection - Compliance Report",
+        f'Node: {h["node_id"]} | Generated: {h["generated_at"]}',
+        f'Period: {h["period_start"]} .. {h["period_end"]} ({h["period_days"]} days)',
+        "-" * 72,
+        "[System Summary]",
+        f'  Total Cameras: {ss["total_cameras"]}',
+        f'  Uptime (hours): {ss["uptime_hours"]}',
+        f'  Total Alerts: {ss["total_alerts"]}',
+        "",
+        "[Alert Statistics]",
+    ]
+    for sev in ("high", "medium", "low", "info"):
+        lines.append(f'  {sev.capitalize()}: {a["by_severity"].get(sev, 0)}')
+    lines.extend([
+        f'  False Positives: {a["false_positive_count"]} ({a["false_positive_rate"]}%)',
+        f'  Acknowledged: {a["acknowledged_count"]} ({a["acknowledged_rate"]}%)',
+        "",
+        "[Evidence Coverage]",
+        f'  Snapshots: {e["alerts_with_snapshot"]} ({e["snapshot_rate"]}%)',
+        f'  Heatmaps: {e["alerts_with_heatmap"]} ({e["heatmap_rate"]}%)',
+        f'  Replay Recordings: {e["alerts_with_recording"]} ({e["recording_rate"]}%)',
+        f'  Complete Evidence: {e["evidence_complete_count"]} ({e["evidence_complete_rate"]}%)',
+        "",
+        "[Daily Alert Trend]",
+        "  Date        | High | Med  | Low  | Info",
+    ])
+    for i, label in enumerate(dt["labels"]):
+        lines.append(
+            f'  {str(label):11s} | {dt["high"][i]:4d} | {dt["medium"][i]:4d} | '
+            f'{dt["low"][i]:4d} | {dt["info"][i]:4d}'
+        )
+
+    if data.get("model_status"):
+        lines.extend(["", "[Model Status]"])
+        for m in data["model_status"]:
+            active_model = "none" if m["active_model"] == "无" else m["active_model"]
+            lines.append(
+                f'  {m["camera_id"]}: model={active_model} type={m["model_type"]} '
+                f'stage={m["stage"]} trained={m["last_training"]} grade={m["quality_grade"]}'
+            )
+
+    if data.get("audit_summary"):
+        au = data["audit_summary"]
+        lines.extend([
+            "",
+            "[Audit Summary]",
+            f'  Total Actions (period): {au["total_actions"]}',
+        ])
+        for act, cnt in sorted(au["by_type"].items(), key=lambda x: -x[1]):
+            lines.append(f"  Action {act}: {cnt}")
+        for usr, cnt in sorted(au["by_user"].items(), key=lambda x: -x[1]):
+            lines.append(f"  User {usr}: {cnt}")
+
+    if data.get("camera_health"):
+        lines.extend(["", "[Camera Health]"])
+        for ch in data["camera_health"]:
+            status = "connected" if ch["connected"] else "disconnected"
+            err = f' err={ch["error"]}' if ch.get("error") else ""
+            lines.append(
+                f'  {ch["camera_id"]}: {status}, frames={ch["frames_captured"]}, '
+                f'latency={ch["avg_latency_ms"]}ms, reconnects={ch["reconnect_count"]}{err}'
+            )
+
+    lines_per_page = 48
+    pages = [
+        lines[idx : idx + lines_per_page]
+        for idx in range(0, max(len(lines), 1), lines_per_page)
+    ]
+
+    page_ids = [4 + 2 * p for p in range(len(pages))]
+    kids_str = " ".join(f"{pid} 0 R" for pid in page_ids)
+
+    objects: list[bytes] = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        f"<< /Type /Pages /Kids [{kids_str}] /Count {len(pages)} >>".encode("ascii"),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    ]
+    for p, page_lines in enumerate(pages):
+        content_id = 5 + 2 * p
+        stream_cmds = ["BT", "/F1 9 Tf", "40 800 Td", "15 TL"]
+        for line_idx, line in enumerate(page_lines):
+            escaped = _pdf_escape_ascii(line[:110])
+            if line_idx == 0:
+                stream_cmds.append(f"({escaped}) Tj")
+            else:
+                stream_cmds.append(f"T* ({escaped}) Tj")
+        stream_cmds.append("ET")
+        stream_bytes = "\n".join(stream_cmds).encode("ascii")
+
+        page_dict = (
+            f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] "
+            f"/Resources << /Font << /F1 3 0 R >> >> /Contents {content_id} 0 R >>"
+        ).encode("ascii")
+        content_obj = (
+            f"<< /Length {len(stream_bytes)} >>\nstream\n".encode("ascii")
+            + stream_bytes
+            + b"\nendstream"
+        )
+        objects.append(page_dict)
+        objects.append(content_obj)
+
+    out = bytearray(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n")
+    offsets: list[int] = [0]
+    for obj_num, body in enumerate(objects, start=1):
+        offsets.append(len(out))
+        out.extend(f"{obj_num} 0 obj\n".encode("ascii"))
+        out.extend(body)
+        out.extend(b"\nendobj\n")
+
+    xref_offset = len(out)
+    out.extend(f"xref\n0 {len(objects) + 1}\n".encode("ascii"))
+    out.extend(b"0000000000 65535 f \n")
+    for offset in offsets[1:]:
+        out.extend(f"{offset:010d} 00000 n \n".encode("ascii"))
+
+    out.extend(
+        (
+            f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\n"
+            f"startxref\n{xref_offset}\n%%EOF\n"
+        ).encode("ascii")
     )
+    return bytes(out)
+
+
+def _render_pdf(data: dict) -> bytes:
+    """Render compliance data as a PDF using reportlab, with pure-Python fallback."""
+    try:
+        from reportlab.lib import colors
+        from reportlab.lib.pagesizes import A4
+        from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
+        from reportlab.lib.units import mm
+        from reportlab.pdfbase import pdfmetrics
+        from reportlab.pdfbase.ttfonts import TTFont
+        from reportlab.platypus import (
+            Paragraph,
+            SimpleDocTemplate,
+            Spacer,
+            Table,
+            TableStyle,
+        )
+    except ImportError:
+        return _render_minimal_pdf(data)
 
     buf = io.BytesIO()
     doc = SimpleDocTemplate(buf, pagesize=A4, topMargin=20 * mm, bottomMargin=15 * mm)
@@ -693,14 +849,7 @@ async def compliance_report(
     now_str = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
 
     if format == "pdf":
-        try:
-            pdf_bytes = await asyncio.to_thread(_render_pdf, data)
-        except ImportError:
-            return api_error(
-                40000,
-                "请安装 reportlab: pip install reportlab",
-                status_code=400,
-            )
+        pdf_bytes = await asyncio.to_thread(_render_pdf, data)
         return StreamingResponse(
             io.BytesIO(pdf_bytes),
             media_type="application/pdf",

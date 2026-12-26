@@ -86,8 +86,54 @@ def _cleanup_alert_images(
         except OSError:
             logger.debug("alerts.image_delete_failed", path=path_str, exc_info=True)
 
+    if safe_root is not None and is_safe_segment(alert_id):
+        anno_dir = safe_root / alert_id
+        anno_path = anno_dir / "annotations.json"
+        if _is_safe_path(str(anno_path), safe_root):
+            try:
+                if not has_symlink_between(anno_path, safe_root) and not (
+                    anno_path.exists() and is_link_or_reparse(anno_path)
+                ):
+                    anno_path.unlink(missing_ok=True)
+                    if (
+                        anno_dir.is_dir()
+                        and not is_link_or_reparse(anno_dir)
+                        and not any(anno_dir.iterdir())
+                    ):
+                        anno_dir.rmdir()
+            except OSError:
+                logger.debug(
+                    "alerts.annotation_delete_failed",
+                    alert_id=alert_id,
+                    path=str(anno_path),
+                    exc_info=True,
+                )
+
     if recording_store is not None:
         recording_store.delete_recording(alert_id)
+
+
+def _load_alert_annotations(alerts_dir: Path, alert_id: str) -> list[dict]:
+    """Load persisted bbox annotations for an alert under alerts_dir, or []."""
+    if not is_safe_segment(alert_id):
+        return []
+    safe_root = Path(alerts_dir)
+    anno_path = safe_root / alert_id / "annotations.json"
+    if not _is_safe_path(str(anno_path), safe_root):
+        return []
+    try:
+        if (
+            not anno_path.is_file()
+            or has_symlink_between(anno_path, safe_root)
+            or is_link_or_reparse(anno_path)
+        ):
+            return []
+        payload = json.loads(anno_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        logger.debug("alerts.annotation_load_failed", alert_id=alert_id, exc_info=True)
+        return []
+    raw = payload.get("annotations", []) if isinstance(payload, dict) else []
+    return [item for item in raw if isinstance(item, dict)] if isinstance(raw, list) else []
 
 
 def _generate_composite(
@@ -376,6 +422,9 @@ def alert_detail(request: Request, alert_id: str):
     )
     recording_state = _get_recording_state(db, recording_store, alert_id)
 
+    alerts_dir = Path(getattr(request.app.state, "alerts_dir", "data/alerts"))
+    annotations = _load_alert_annotations(alerts_dir, alert_id)
+
     data = {
         "alert_id": alert.alert_id,
         "timestamp": alert.timestamp.strftime(_TIMESTAMP_FMT) if alert.timestamp else None,
@@ -413,6 +462,8 @@ def alert_detail(request: Request, alert_id: str):
         "speed_ms": getattr(alert, "speed_ms", None),
         "assigned_to": getattr(alert, "assigned_to", None),
         "resolved_at": getattr(alert, "resolved_at", None),
+        "annotations": annotations,
+        "annotation_count": len(annotations),
         "candidate_evidence": _get_candidate_evidence_summary(
             recording_store,
             alert_id,
@@ -477,6 +528,14 @@ def export_evidence_package(request: Request, alert_id: str):
             if composite is not None:
                 zf.writestr("images/composite.jpg", composite)
                 manifest["files"].append("images/composite.jpg")
+
+        annotations = _load_alert_annotations(Path(alerts_dir), alert_id)
+        if annotations:
+            _add_json(
+                zf,
+                "annotations.json",
+                {"alert_id": alert_id, "annotations": annotations},
+            )
 
         if recording_store is not None:
             availability = recording_store.get_availability(alert_id)
@@ -620,6 +679,10 @@ async def alert_workflow_transition(
     confirmed = body.confirmed
     from_detail_view = body.from_detail_view
 
+    actor = current_username(request)
+    audit = getattr(request.app.state, "audit_logger", None)
+    client_ip = request.client.host if request.client else ""
+
     if category and notes:
         notes = f"[{category}] {notes}"
     elif category:
@@ -643,10 +706,31 @@ async def alert_workflow_transition(
 
         # Execute the transition
         success = db.update_alert_workflow(
-            alert_id, new_status, notes=notes or None, assigned_to=assigned_to or None,
+            alert_id,
+            new_status,
+            notes=notes or None,
+            assigned_to=assigned_to or None,
+            acknowledged_by=actor,
         )
         if not success:
             return "failed", None
+
+        if audit:
+            detail_parts = [f"status={new_status}"]
+            if category:
+                detail_parts.append(f"category={category}")
+            if assigned_to:
+                detail_parts.append(f"assigned_to={assigned_to}")
+            if notes:
+                detail_parts.append(f"notes={notes[:120]}")
+            audit.log(
+                user=actor,
+                action="alert_workflow_transition",
+                target_type="alert",
+                target_id=alert_id,
+                detail=", ".join(detail_parts),
+                ip_address=client_ip,
+            )
 
         # Submit to feedback queue if applicable
         _submit_workflow_feedback(request, alert_id, new_status, category, notes)
@@ -1312,6 +1396,33 @@ def _add_fp_snapshot_to_baseline(request: Request, alert_id: str) -> None:
         zone_id=zone_id,
         dest=str(dest),
     )
+
+
+@router.get("/{alert_id}/annotations")
+async def get_annotations(request: Request, alert_id: str):
+    """Retrieve saved operator bounding-box annotations for an alert frame."""
+    if not require_permission(request, "read_alerts"):
+        return api_forbidden("权限不足")
+
+    if not is_safe_segment(alert_id):
+        return api_validation_error("无效的告警 ID")
+
+    db = request.app.state.db
+    if not db:
+        return api_unavailable("数据库不可用")
+
+    alert = await asyncio.to_thread(db.get_alert, alert_id)
+    if not alert:
+        return api_not_found("告警不存在")
+
+    alerts_dir = Path(getattr(request.app.state, "alerts_dir", "data/alerts"))
+    annotations = await asyncio.to_thread(_load_alert_annotations, alerts_dir, alert_id)
+
+    return api_success({
+        "alert_id": alert_id,
+        "annotations": annotations,
+        "count": len(annotations),
+    })
 
 
 @router.post("/{alert_id}/annotations")

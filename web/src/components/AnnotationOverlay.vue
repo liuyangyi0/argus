@@ -35,23 +35,24 @@
 </template>
 
 <script setup lang="ts">
-import { ref, watch, nextTick, onUnmounted } from 'vue'
-import { saveAnnotations } from '../api/alerts'
+import { ref, watch, nextTick, onMounted, onUnmounted } from 'vue'
+import { saveAnnotations, type AlertAnnotation } from '../api/alerts'
 import { message } from 'ant-design-vue'
-
-interface Annotation {
-  x: number; y: number; width: number; height: number; label: string
-}
 
 const props = defineProps<{
   width: number
   height: number
   alertId: string
   cameraId: string
+  initialAnnotations?: AlertAnnotation[]
+}>()
+
+const emit = defineEmits<{
+  (e: 'saved', annotations: AlertAnnotation[]): void
 }>()
 
 const canvasRef = ref<HTMLCanvasElement>()
-const annotations = ref<Annotation[]>([])
+const annotations = ref<AlertAnnotation[]>((props.initialAnnotations ?? []).map(a => ({ ...a })))
 const currentLabel = ref('anomaly')
 const submitting = ref(false)
 
@@ -169,9 +170,10 @@ async function submit() {
   if (!annotations.value.length) return
   submitting.value = true
   try {
-    await saveAnnotations(props.alertId, annotations.value)
-    message.success(`已提交 ${annotations.value.length} 条标注`)
-    annotations.value = []
+    const payload = annotations.value.map(a => ({ ...a }))
+    await saveAnnotations(props.alertId, payload)
+    message.success(`已提交 ${payload.length} 条标注`)
+    emit('saved', payload)
     redraw()
   } catch {
     message.error('提交失败')
@@ -179,6 +181,20 @@ async function submit() {
     submitting.value = false
   }
 }
+
+watch(
+  () => props.initialAnnotations,
+  (next) => {
+    if (!next) return
+    annotations.value = next.map(a => ({ ...a }))
+    void nextTick(redraw)
+  },
+  { deep: true },
+)
+
+onMounted(() => {
+  void nextTick(redraw)
+})
 
 watch(() => [annotations.value.length, props.width, props.height], () => nextTick(redraw))
 onUnmounted(() => {

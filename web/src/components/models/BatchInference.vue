@@ -32,12 +32,27 @@ async function handleBatchInference() {
   try {
     const res = await batchInference(batchCameraId.value, paths)
     batchResults.value = res.results || []
-    message.success(`完成推理: ${res.scored}/${res.total} 张图片`)
+    const failedCount = Math.max(0, (res.total ?? batchResults.value.length) - (res.scored ?? 0))
+    if (failedCount > 0) {
+      message.warning(`推理完成: 成功 ${res.scored}/${res.total} 张，失败 ${failedCount} 张`)
+    } else {
+      message.success(`完成推理: ${res.scored}/${res.total} 张图片`)
+    }
   } catch (e) {
     message.error(extractErrorMessage(e, '批量推理失败'))
   } finally {
     batchRunning.value = false
   }
+}
+
+function isResultFailed(record: { error?: string; detection_failed?: boolean }): boolean {
+  return Boolean(record.error) || record.detection_failed === true
+}
+
+function resultErrorText(record: { error?: string; detection_failed?: boolean }): string {
+  if (record.error) return record.error
+  if (record.detection_failed) return '模型推理失败 (detection_failed)'
+  return ''
 }
 </script>
 
@@ -62,8 +77,11 @@ async function handleBatchInference() {
             v-model="batchImagePaths"
             rows="5"
             style="width: 100%; font-family: monospace; padding: 8px; border: 1px solid #d9d9d9; border-radius: 6px"
-            placeholder="/path/to/image1.jpg&#10;/path/to/image2.jpg"
+            placeholder="data/baselines/cam_01/default/v001/frame_001.jpg&#10;data/alerts/alert_001/snapshot.jpg&#10;data/validation/cam_01/confirmed/sample_001.jpg"
           />
+          <div style="color: #8890a0; font-size: 12px; margin-top: 6px" data-test="batch-allowed-roots-hint">
+            仅允许服务端数据目录内的相对路径：<code>data/baselines/...</code>、<code>data/alerts/...</code>、<code>data/validation/...</code>（禁止绝对路径或跨目录访问）。
+          </div>
         </Form.Item>
         <Form.Item>
           <Button type="primary" :loading="batchRunning" @click="handleBatchInference">
@@ -78,8 +96,8 @@ async function handleBatchInference() {
         :columns="[
           { title: '文件路径', dataIndex: 'path', key: 'path', ellipsis: true },
           { title: '分数', dataIndex: 'score', key: 'score', width: 100 },
-          { title: '异常', dataIndex: 'is_anomalous', key: 'is_anomalous', width: 80 },
-          { title: '错误', dataIndex: 'error', key: 'error', width: 200 },
+          { title: '判定', dataIndex: 'is_anomalous', key: 'is_anomalous', width: 100 },
+          { title: '错误', dataIndex: 'error', key: 'error', width: 240 },
         ]"
         :pagination="{ pageSize: 20 }"
         size="small"
@@ -87,16 +105,17 @@ async function handleBatchInference() {
       >
         <template #bodyCell="{ column, record }">
           <template v-if="column.key === 'is_anomalous'">
-            <Tag v-if="record.is_anomalous === true" color="red">异常</Tag>
+            <Tag v-if="isResultFailed(record)" color="red">推理失败</Tag>
+            <Tag v-else-if="record.is_anomalous === true" color="red">异常</Tag>
             <Tag v-else-if="record.is_anomalous === false" color="green">正常</Tag>
             <span v-else>-</span>
           </template>
           <template v-if="column.key === 'score'">
-            <span v-if="record.score !== undefined">{{ record.score.toFixed(4) }}</span>
+            <span v-if="!isResultFailed(record) && typeof record.score === 'number'">{{ record.score.toFixed(4) }}</span>
             <span v-else>-</span>
           </template>
           <template v-if="column.key === 'error'">
-            <Tag v-if="record.error" color="red">{{ record.error }}</Tag>
+            <Tag v-if="resultErrorText(record)" color="red">{{ resultErrorText(record) }}</Tag>
           </template>
         </template>
       </Table>

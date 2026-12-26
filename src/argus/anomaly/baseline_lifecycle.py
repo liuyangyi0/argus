@@ -290,21 +290,32 @@ class BaselineLifecycle:
         ip_address: str = "",
     ) -> BaselineVersionRecord:
         """Draft -> Verified. Records who approved."""
-        if not verified_by:
+        primary = verified_by.strip() if isinstance(verified_by, str) else ""
+        if not primary:
             raise BaselineLifecycleError("verified_by is required for verification")
 
+        secondary: str | None = None
+        if verified_by_secondary is not None:
+            if not isinstance(verified_by_secondary, str):
+                raise BaselineLifecycleError("verified_by_secondary must be a string")
+            secondary = verified_by_secondary.strip() or None
+            if secondary is not None and secondary.lower() == primary.lower():
+                raise BaselineLifecycleError(
+                    "verified_by_secondary cannot be the same as verified_by"
+                )
+
         updates = {
-            "verified_by": verified_by,
+            "verified_by": primary,
             "verified_at": datetime.now(timezone.utc),
         }
-        if verified_by_secondary:
-            updates["verified_by_secondary"] = verified_by_secondary
+        if secondary:
+            updates["verified_by_secondary"] = secondary
 
         return self._transition(
             camera_id, zone_id, version,
-            BaselineState.VERIFIED, user=verified_by, ip_address=ip_address,
-            detail=f"Verified by {verified_by}"
-            + (f", {verified_by_secondary}" if verified_by_secondary else ""),
+            BaselineState.VERIFIED, user=primary, ip_address=ip_address,
+            detail=f"Verified by {primary}"
+            + (f", {secondary}" if secondary else ""),
             extra_updates=updates,
         )
 

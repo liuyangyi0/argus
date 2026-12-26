@@ -61,8 +61,17 @@ export const cleanupAlerts = () =>
     .post<ApiResponse<{ deleted: number; files: number }>>('/config/cleanup')
     .then(unwrap)
 
+export interface CreateBackupResponse {
+  task_id?: string
+  ok?: boolean
+  name?: string
+  size_mb?: number
+  error?: string
+}
+
 // ── Backup ──
-export const createBackup = () => api.post('/backup/create').then(u)
+export const createBackup = () =>
+  api.post<ApiResponse<CreateBackupResponse>>('/backup/create').then(unwrap)
 
 // ── Degradation ──
 export const getDegradationActive = () => api.get('/degradation/active').then(u)
@@ -297,6 +306,7 @@ export interface DetectionParamsUpdate {
   temp_gap?: number
   temp_overlap?: number
   supp_zone?: number
+  supp_cam?: number
 }
 
 export interface NotificationsConfig {

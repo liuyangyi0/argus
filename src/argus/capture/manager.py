@@ -1876,18 +1876,38 @@ class CameraManager:
         return True
 
     def get_camera_zones_snapshot(self, camera_id: str) -> list | None:
-        """Return a detached list of the live camera's zone configuration."""
+        """Return a detached list of a camera's zone configuration.
+
+        Checks the running pipeline first and falls back to configured cameras
+        so stopped or source-only cameras remain editable.
+        """
         pipeline = self._pipelines.get(camera_id)
-        if pipeline is None:
-            return None
-        return list(pipeline.camera_config.zones)
+        if pipeline is not None:
+            return list(pipeline.camera_config.zones)
+        with self._lock:
+            cam_config = next(
+                (c for c in self._cameras if c.camera_id == camera_id),
+                None,
+            )
+            if cam_config is None:
+                return None
+            return list(cam_config.zones)
 
     def update_camera_zones(self, camera_id: str, zones: list) -> bool:
-        """Replace live zones for one camera without exposing its pipeline."""
-        pipeline = self._pipelines.get(camera_id)
-        if pipeline is None:
-            return False
-        pipeline.update_zones(list(zones))
+        """Replace zones for a configured camera and hot-push if running."""
+        zones_copy = list(zones)
+        with self._lock:
+            pipeline = self._pipelines.get(camera_id)
+            cam_config = next(
+                (c for c in self._cameras if c.camera_id == camera_id),
+                None,
+            )
+            if pipeline is None and cam_config is None:
+                return False
+            if cam_config is not None:
+                cam_config.zones = list(zones_copy)
+        if pipeline is not None:
+            pipeline.update_zones(list(zones_copy))
         return True
 
     def apply_runtime_camera_config(self, camera_config: CameraConfig) -> bool:
@@ -2018,15 +2038,44 @@ class CameraManager:
         return status
 
     def get_raw_frame(self, camera_id: str) -> np.ndarray | None:
-        """Get unmasked raw frame for baseline capture."""
+        """Get unmasked raw frame for baseline capture and zone editing."""
         source = self.get_camera_source(camera_id)
         if source is not None:
             latest = source.latest_frame
-            return latest.frame if latest is not None else None
+            if latest is not None:
+                return latest.frame
+            if not self._legacy_task_enabled.get(camera_id, True):
+                return None
         pipeline = self._pipelines.get(camera_id)
         if pipeline is None:
             return None
-        return pipeline.get_raw_frame()
+        getter = getattr(pipeline, "get_raw_frame", None)
+        if callable(getter):
+            return getter()
+        alt_getter = getattr(pipeline, "get_latest_raw_frame", None)
+        return alt_getter() if callable(alt_getter) else None
+
+    def get_raw_frame_with_identity(
+        self,
+        camera_id: str,
+    ) -> tuple[np.ndarray | None, FrameIdentity | None]:
+        """Get unmasked raw frame paired with its latest frame identity."""
+        source = self.get_camera_source(camera_id)
+        if source is not None:
+            latest = source.latest_frame
+            if latest is not None:
+                return latest.frame, latest.identity
+            if not self._legacy_task_enabled.get(camera_id, True):
+                return None, None
+        pipeline = self._pipelines.get(camera_id)
+        if pipeline is None:
+            return None, None
+        frame = self.get_raw_frame(camera_id)
+        identity = None
+        get_identity = getattr(pipeline, "get_latest_frame_identity", None)
+        if callable(get_identity):
+            identity = get_identity()
+        return frame, identity
 
     def reconnect_camera(self, camera_id: str) -> bool:
         """Request capture reconnect through a public manager operation."""
@@ -2587,31 +2636,101 @@ class CameraManager:
     def _broadcast_wall_update(self) -> None:
         """Broadcast full wall status to all WebSocket subscribers.
 
-        Called after camera start/stop so the dashboard updates immediately
-        instead of waiting for the next poll cycle.
+        Called after camera start/stop/source transitions so the dashboard
+        updates immediately instead of waiting for the next poll cycle.
         """
         if not self._on_status_change:
             return
         try:
+            bp_stats = self.get_backpressure_stats()
             cameras = []
             for cam_config in self._cameras:
-                pipeline = self._pipelines.get(cam_config.camera_id)
-                is_online = pipeline is not None and cam_config.camera_id in self._threads
+                cam_id = cam_config.camera_id
+                pipeline = self._pipelines.get(cam_id)
+                thread = self._threads.get(cam_id)
+                source = getattr(self, "_sources", {}).get(cam_id)
+                source_state = source.state if source is not None else None
+                pipeline_running = bool(
+                    pipeline is not None and thread is not None and thread.is_alive()
+                )
+                pipeline_connected = bool(
+                    pipeline is not None
+                    and getattr(getattr(pipeline, "_camera", None), "state", None) is not None
+                    and pipeline._camera.state.connected
+                )
+                source_running = bool(source_state is not None and source_state.running)
+                source_connected = bool(source_state is not None and source_state.connected)
+                is_running = pipeline_running or source_running
+                is_connected = pipeline_connected or source_connected
+                is_online = is_running or is_connected
+
+                bp = bp_stats.get(cam_id, {})
                 tile: dict = {
-                    "camera_id": cam_config.camera_id,
+                    "camera_id": cam_id,
                     "name": cam_config.name,
                     "status": "online" if is_online else "offline",
+                    "running": is_running,
+                    "source_connected": is_connected,
                     "fps": None,
                     "current_score": 0.0,
                     "score_sparkline": [],
+                    "degradation": None,
+                    "capture_status": None,
+                    "frames_dropped": bp.get("dropped", 0),
+                    "backpressured": bool(bp.get("backpressured", False)) if is_online else False,
                 }
                 if pipeline is not None and hasattr(pipeline, "get_wall_status"):
                     wall_data = pipeline.get_wall_status()
-                    tile["current_score"] = wall_data.get("current_score", 0.0)
-                    tile["score_sparkline"] = wall_data.get("score_sparkline", [])
+                    if isinstance(wall_data, dict):
+                        tile["current_score"] = wall_data.get("current_score", 0.0)
+                        tile["score_sparkline"] = wall_data.get("score_sparkline", [])
+                    backend_status = self.get_anomaly_backend_status(cam_id)
+                    if isinstance(backend_status, dict):
+                        actual = backend_status.get("actual")
+                        expected = backend_status.get("expected") or "auto"
+                        if isinstance(actual, str):
+                            tile["model_backend"] = actual
+                            tile["expected_model_backend"] = str(expected)
+                            if expected != "auto" and actual != expected:
+                                tile["degradation"] = "model_backend_mismatch"
+                            elif actual in {"ssim-fallback", "none", "disabled"}:
+                                tile["degradation"] = "model_fallback"
                 stats = pipeline.stats if pipeline else None
                 if stats is not None:
-                    tile["fps"] = getattr(stats, "current_fps", None)
+                    current_fps = getattr(stats, "current_fps", None)
+                    tile["fps"] = current_fps if current_fps and current_fps > 0 else None
+
+                capture_status = None
+                if pipeline is not None and hasattr(pipeline, "get_capture_status"):
+                    capture_status = pipeline.get_capture_status()
+                elif source is not None and hasattr(source, "runtime_status"):
+                    capture_status = source.runtime_status()
+                    if tile["fps"] is None and isinstance(capture_status, dict):
+                        tile["fps"] = (
+                            capture_status.get("actual_fps")
+                            or capture_status.get("reported_fps")
+                        )
+
+                if is_online:
+                    if isinstance(capture_status, dict):
+                        tile["capture_status"] = capture_status
+                    if self._health_monitor is not None:
+                        try:
+                            health = self._health_monitor.get_camera_health(cam_id)
+                        except Exception:
+                            health = None
+                        if isinstance(health, dict):
+                            if not is_connected and not health.get("connected", True):
+                                tile["degradation"] = "rtsp_broken"
+                            elif health.get("error"):
+                                tile["degradation"] = "error"
+                    if (
+                        tile["degradation"] is None
+                        and isinstance(capture_status, dict)
+                        and capture_status.get("degraded")
+                    ):
+                        tile["degradation"] = "capture_degraded"
+
                 cameras.append(tile)
             self._on_status_change("wall", {"cameras": cameras})
         except Exception:

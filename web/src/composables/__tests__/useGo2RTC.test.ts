@@ -145,4 +145,44 @@ describe('useGo2RTC', () => {
     expect(StreamManager.activeCount).toBe(0)
     wrapper.unmount()
   })
+
+  it('recovers bounded MJPEG image errors with cache-busting backoff and resets on load', async () => {
+    vi.useFakeTimers()
+    StreamManager.MAX_STREAMS = 0
+    const { stream, wrapper } = mountStream()
+    try {
+      await stream.start()
+      expect(stream.status.value).toBe('fallback')
+      expect(stream.mjpegUrl.value).toBe('/api/cameras/cam_01/stream')
+
+      // First error -> schedules 1s retry with cache-busting query param
+      stream.handleMjpegError()
+      await vi.advanceTimersByTimeAsync(1_000)
+      expect(stream.mjpegRetryCount.value).toBe(1)
+      expect(stream.mjpegUrl.value).toBe('/api/cameras/cam_01/stream?r=1')
+
+      // Successful load resets retry counter so future 30-min disconnects get full budget
+      stream.handleMjpegLoad()
+      expect(stream.mjpegRetryCount.value).toBe(0)
+      expect(stream.mjpegExhausted.value).toBe(false)
+
+      // Exhaust all 5 bounded retries
+      for (const delay of [1_000, 2_000, 4_000, 8_000, 16_000]) {
+        stream.handleMjpegError()
+        await vi.advanceTimersByTimeAsync(delay)
+      }
+      expect(stream.mjpegRetryCount.value).toBe(5)
+      stream.handleMjpegError()
+      expect(stream.mjpegExhausted.value).toBe(true)
+
+      // Manual retry clears exhausted state and bumps URL nonce
+      stream.retryMjpeg()
+      expect(stream.mjpegExhausted.value).toBe(false)
+      expect(stream.mjpegRetryCount.value).toBe(0)
+      expect(stream.mjpegUrl.value).toBe('/api/cameras/cam_01/stream?r=7')
+    } finally {
+      wrapper.unmount()
+      vi.useRealTimers()
+    }
+  })
 })

@@ -139,4 +139,27 @@ describe('useAuthStore API envelope', () => {
     expect(store.lastErrorStatus).toBe(503)
     expect(store.authError).toBe('service unavailable')
   })
+
+  it('exposes auth_enabled, auth_method, and requires_password_change metadata from /api/me', async () => {
+    vi.mocked(api.get).mockResolvedValue(response({
+      username: 'system',
+      role: 'admin',
+      auth_enabled: false,
+      auth_method: 'disabled',
+      requires_password_change: true,
+    }))
+    const store = useAuthStore()
+
+    await expect(store.fetchCurrentUser()).resolves.toEqual({
+      username: 'system',
+      role: 'admin',
+      auth_enabled: false,
+      auth_method: 'disabled',
+      requires_password_change: true,
+    })
+    expect(store.authEnabled).toBe(false)
+    expect(store.authMethod).toBe('disabled')
+    expect(store.requiresPasswordChange).toBe(true)
+    expect(store.isHumanSession).toBe(false)
+  })
 })

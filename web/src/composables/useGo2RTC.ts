@@ -1,9 +1,11 @@
-import { ref, onUnmounted, type Ref } from 'vue'
+import { computed, ref, onUnmounted, type Ref } from 'vue'
 import { logger } from '../utils/logger'
 import { StreamManager } from '../services/streaming/StreamManager'
 import { PlayerFactory, type PlayerInstance } from '../services/streaming/PlayerFactory'
 
 export type StreamStatus = 'idle' | 'connecting' | 'playing' | 'error' | 'fallback'
+
+export const MAX_MJPEG_RETRIES = 5
 
 const FALLBACK_REASON_LABELS: Record<string, string> = {
   connection_budget_exhausted: '实时连接数已满',
@@ -25,13 +27,69 @@ export function useGo2RTC(cameraId: Ref<string> | string) {
   const mjpegRef = ref<HTMLImageElement | null>(null)
   const status = ref<StreamStatus>('idle')
   const fallbackReason = ref<string | null>(null)
+  const mjpegRetryCount = ref(0)
+  const mjpegRetryNonce = ref(0)
+  const mjpegExhausted = ref(false)
 
   let playerInstance: PlayerInstance | null = null
   let startController: AbortController | null = null
+  let mjpegRetryTimer: ReturnType<typeof setTimeout> | null = null
   let generation = 0
   let _counted = false
 
   const getCameraId = () => typeof cameraId === 'string' ? cameraId : cameraId.value
+
+  const mjpegUrl = computed(() => {
+    const base = `/api/cameras/${encodeURIComponent(getCameraId())}/stream`
+    return mjpegRetryNonce.value > 0 ? `${base}?r=${mjpegRetryNonce.value}` : base
+  })
+
+  function clearMjpegRetryTimer() {
+    if (mjpegRetryTimer !== null) {
+      clearTimeout(mjpegRetryTimer)
+      mjpegRetryTimer = null
+    }
+  }
+
+  function resetMjpegRecovery() {
+    clearMjpegRetryTimer()
+    mjpegRetryCount.value = 0
+    mjpegRetryNonce.value = 0
+    mjpegExhausted.value = false
+  }
+
+  function handleMjpegLoad() {
+    if (status.value !== 'fallback') return
+    clearMjpegRetryTimer()
+    mjpegRetryCount.value = 0
+    mjpegExhausted.value = false
+  }
+
+  function handleMjpegError() {
+    if (status.value !== 'fallback') return
+    if (mjpegRetryTimer !== null) return
+    if (mjpegRetryCount.value >= MAX_MJPEG_RETRIES) {
+      mjpegExhausted.value = true
+      return
+    }
+    const thisGen = generation
+    const attempt = mjpegRetryCount.value
+    const delayMs = Math.min(1000 * (2 ** attempt), 16_000)
+    mjpegRetryTimer = setTimeout(() => {
+      mjpegRetryTimer = null
+      if (thisGen !== generation || status.value !== 'fallback') return
+      mjpegRetryCount.value = attempt + 1
+      mjpegRetryNonce.value += 1
+    }, delayMs)
+  }
+
+  function retryMjpeg() {
+    if (status.value !== 'fallback') return
+    clearMjpegRetryTimer()
+    mjpegRetryCount.value = 0
+    mjpegExhausted.value = false
+    mjpegRetryNonce.value += 1
+  }
 
   function releaseBudget() {
     if (_counted) {
@@ -101,6 +159,7 @@ export function useGo2RTC(cameraId: Ref<string> | string) {
 
   function stop() {
     generation++
+    resetMjpegRecovery()
     // Cancel pending connection creation before freeing its connection budget.
     // A cancelled factory cannot attach a late media stream to the next start.
     startController?.abort()
@@ -128,6 +187,12 @@ export function useGo2RTC(cameraId: Ref<string> | string) {
     mjpegRef,
     status,
     fallbackReason,
+    mjpegUrl,
+    mjpegRetryCount,
+    mjpegExhausted,
+    handleMjpegError,
+    handleMjpegLoad,
+    retryMjpeg,
     start,
     stop,
   }

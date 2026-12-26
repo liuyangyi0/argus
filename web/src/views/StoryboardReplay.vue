@@ -46,6 +46,10 @@ function onDurationReport(id: string, seconds: number): void {
   ctrl.reportDuration(id, seconds)
 }
 
+function onPreTriggerOffsetReport(id: string, seconds: number): void {
+  ctrl.reportPreTriggerOffset?.(id, seconds)
+}
+
 onMounted(() => {
   window.addEventListener('keydown', ctrl.handleKeydown)
 })
@@ -98,8 +102,10 @@ onUnmounted(() => {
           :master-time="ctrl.masterTime.value"
           :playing="ctrl.playing.value"
           :speed="ctrl.speed.value"
+          :pre-trigger-offset="ctrl.preTriggerOffsets?.value?.[cam.alert_id]"
           :is-primary="idx === 0"
           @duration="onDurationReport"
+          @pre-trigger-offset="onPreTriggerOffsetReport"
         />
       </div>
 

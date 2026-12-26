@@ -11,21 +11,74 @@ authenticated case.
 
 from __future__ import annotations
 
+import asyncio
+
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
-from argus.dashboard.api_response import ErrorCode, api_error, api_success
+from argus.dashboard.api_contracts import MeResponse
+from argus.dashboard.api_response import (
+    ApiEnvelope,
+    ErrorCode,
+    api_error,
+    api_typed_success,
+)
+from argus.dashboard.auth import verify_password
 
 router = APIRouter()
 
 
-@router.get("")
-def get_me(request: Request) -> JSONResponse:
+def _lookup_identity_details(
+    db: object | None,
+    username: str,
+    role: str,
+) -> tuple[str | None, bool]:
+    """Fetch display_name and bootstrap admin password state off the event loop."""
+    if db is None:
+        return None, False
+
+    display_name: str | None = None
+    record = None
+    try:
+        record = db.get_user(username)
+    except Exception:
+        record = None
+    if record is not None:
+        raw_display = getattr(record, "display_name", None)
+        if raw_display:
+            display_name = str(raw_display)
+
+    requires_password_change = False
+    if role == "admin":
+        admin_record = record if username == "admin" else None
+        if admin_record is None and username != "admin":
+            try:
+                admin_record = db.get_user("admin")
+            except Exception:
+                admin_record = None
+        if (
+            admin_record is not None
+            and bool(getattr(admin_record, "active", False))
+        ):
+            pw_hash = getattr(admin_record, "password_hash", None)
+            if isinstance(pw_hash, str) and pw_hash:
+                requires_password_change = verify_password("admin", pw_hash)
+
+    return display_name, requires_password_change
+
+
+@router.get("", response_model=ApiEnvelope[MeResponse])
+async def get_me(request: Request) -> JSONResponse:
     """Return the current session user's identity in the API envelope.
 
     Response (200):
         {"code": 0, "msg": "ok", "data": {
-            "username": str, "role": str, "display_name": str?
+            "username": str,
+            "role": str,
+            "display_name": str?,
+            "auth_enabled": bool,
+            "auth_method": str,
+            "requires_password_change": bool,
         }}
 
     ``display_name`` is omitted when the user record has no display name
@@ -51,21 +104,34 @@ def get_me(request: Request) -> JSONResponse:
             headers={"WWW-Authenticate": 'Bearer realm="Argus"'},
         )
 
-    body: dict[str, str] = {"username": username, "role": role}
+    auth_enabled = bool(getattr(request.app.state, "auth_enabled", False))
+    raw_method = getattr(request.state, "auth_method", None)
+    if isinstance(raw_method, str) and raw_method:
+        auth_method = raw_method
+    else:
+        auth_method = "disabled" if not auth_enabled else "session"
 
-    # Look up display_name from the user table when available.  Synthetic
-    # principals like "system" (auth disabled) or "api" (X-API-Token) are
-    # not in the user table, so .get_user() returns None and we just skip
-    # the optional field.
+    # Look up display_name and bootstrap admin/admin password state off the
+    # event loop (PBKDF2 verification is CPU-bound). Synthetic principals like
+    # "system" (auth disabled) or "api" (X-API-Token) are not in the user
+    # table, so display_name stays omitted while admin principals still learn
+    # whether the default bootstrap admin/admin password remains unchanged.
     db = getattr(request.app.state, "db", None)
-    if db is not None:
-        try:
-            record = db.get_user(username)
-        except Exception:
-            record = None
-        if record is not None:
-            display_name = getattr(record, "display_name", None)
-            if display_name:
-                body["display_name"] = display_name
+    display_name, requires_password_change = await asyncio.to_thread(
+        _lookup_identity_details,
+        db,
+        username,
+        role,
+    )
 
-    return api_success(body)
+    body: dict[str, object] = {
+        "username": username,
+        "role": role,
+        "auth_enabled": auth_enabled,
+        "auth_method": auth_method,
+        "requires_password_change": requires_password_change,
+    }
+    if display_name:
+        body["display_name"] = display_name
+
+    return api_typed_success(body, MeResponse)

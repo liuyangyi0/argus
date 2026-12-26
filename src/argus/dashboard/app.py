@@ -52,6 +52,7 @@ from argus.sensors.fusion import SensorFusion
 from argus.streaming.go2rtc_manager import Go2RTCManager
 
 if TYPE_CHECKING:
+    from argus.alerts.dispatcher import AlertDispatcher
     from argus.camera.orchestrator import CameraOrchestrator
     from argus.capture.manager import CameraManager
     from argus.core.health import HealthMonitor
@@ -196,6 +197,7 @@ def create_app(
     sensor_fusion: SensorFusion | None = None,
     baseline_manager: object | None = None,
     model_trainer: object | None = None,
+    alert_dispatcher: AlertDispatcher | None = None,
 ) -> FastAPI:
     """Create and configure the FastAPI application."""
     from argus.anomaly.baseline_lifecycle import BaselineLifecycle
@@ -484,6 +486,7 @@ def create_app(
         baseline_manager._lifecycle = app.state.baseline_lifecycle
     app.state.baseline_manager = baseline_manager
     app.state.model_trainer = model_trainer
+    app.state.alert_dispatcher = alert_dispatcher
 
     # Additive P0-P2 task identity bootstrap. Existing release services remain
     # authoritative; this never promotes an artifact or claims runtime applied.

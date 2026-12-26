@@ -239,6 +239,12 @@ export type ApiEnvelope_LivenessResponse_ = {
   msg: string
 }
 
+export type ApiEnvelope_MeResponse_ = {
+  code: number
+  data: (MeResponse) | (null)
+  msg: string
+}
+
 export type ApiEnvelope_NotificationsConfigResponse_ = {
   code: number
   data: (NotificationsConfigResponse) | (null)
@@ -622,6 +628,15 @@ export type LivenessResponse = {
   alive: boolean
   status: "alive"
   uptime_seconds: (number) | (null)
+}
+
+export type MeResponse = {
+  auth_enabled: boolean
+  auth_method: string
+  display_name?: (string) | (null)
+  requires_password_change: boolean
+  role: "viewer" | "operator" | "engineer" | "admin"
+  username: string
 }
 
 export type ModelAbLiveCompareRequest = {
@@ -1408,6 +1423,12 @@ export interface CoreApiOperations {
   "POST /api/alerts/{alert_id}/acknowledge": {
     request: void
     response: ApiEnvelope_AlertMutationResponse_
+  }
+  "GET /api/alerts/{alert_id}/annotations": {
+    request: void
+    response: (ApiEnvelope) & ({
+  data?: (unknown) | (null)
+})
   }
   "POST /api/alerts/{alert_id}/annotations": {
     request: void

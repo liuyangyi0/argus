@@ -99,6 +99,7 @@ class _FakeReexportTrainer:
         self.calls.append(kwargs)
         self._export_path.mkdir(parents=True, exist_ok=True)
         (self._export_path / "model.xml").write_text("<xml/>", encoding="utf-8")
+        (self._export_path / "model.bin").write_bytes(b"bin")
         return {
             "status": "ok",
             "export_path": str(self._export_path),
@@ -152,6 +153,73 @@ class _FakeRuntimeManager:
 
     def get_pipeline(self, camera_id: str):
         return self._pipelines.get(camera_id)
+
+    def update_pipeline_thresholds(
+        self,
+        *,
+        camera_ids: list[str] | None = None,
+        anomaly_threshold: float | None = None,
+        severity_changed: bool = False,
+        temporal_changed: bool = False,
+        suppression_changed: bool = False,
+    ) -> tuple[int, dict[str, bool]]:
+        target_ids = list(self._pipelines) if camera_ids is None else list(camera_ids)
+        updated = 0
+        section_hot = {
+            "anomaly_threshold": False,
+            "severity": False,
+            "temporal": False,
+            "suppression": False,
+        }
+        for cid in target_ids:
+            pipeline = self._pipelines.get(cid)
+            if pipeline is None:
+                continue
+            updated += 1
+            result = pipeline.update_thresholds(
+                anomaly_threshold=anomaly_threshold,
+                severity_changed=severity_changed,
+                temporal_changed=temporal_changed,
+                suppression_changed=suppression_changed,
+            )
+            if isinstance(result, dict):
+                for key in section_hot:
+                    if result.get(key):
+                        section_hot[key] = True
+        return updated, section_hot
+
+    def reload_module_for_cameras(
+        self,
+        camera_ids: list[str],
+        key: str,
+        value: bool,
+    ) -> dict[str, int]:
+        seen = 0
+        succeeded = 0
+        failed = 0
+        for cid in camera_ids:
+            pipeline = self._pipelines.get(cid)
+            if pipeline is None:
+                continue
+            seen += 1
+            if pipeline.reload_module(key, value):
+                succeeded += 1
+            else:
+                failed += 1
+        return {"seen": seen, "succeeded": succeeded, "failed": failed}
+
+    def get_system_status_snapshots(self) -> list[dict[str, Any]]:
+        return [
+            {
+                "camera_id": cid,
+                "anomaly_degradation": {
+                    "degraded": bool(pipeline.is_anomaly_degraded()),
+                    "reason": pipeline.get_anomaly_degradation_reason(),
+                    "since": pipeline.get_anomaly_degradation_started_at(),
+                },
+            }
+            for cid, pipeline in self._pipelines.items()
+        ]
 
     def apply_model_release_state(self, camera_id: str) -> dict[str, Any]:
         self.release_state_calls.append(camera_id)
@@ -1014,6 +1082,7 @@ def _prepare_config(
         if usb_device_id is not None:
             camera.usb.device_id = usb_device_id
     camera.zones = []
+    camera.scene_guard.enabled = False
     camera.anomaly.ssim_baseline_frames = 15
     camera.ring_buffer.enabled = True
     if not use_yolo:
@@ -1468,6 +1537,7 @@ def _run_models_and_system_smoke(
     model_dir = work_dir / "models" / camera_id / "default" / "smoke-trained"
     model_dir.mkdir(parents=True, exist_ok=True)
     (model_dir / "model.xml").write_text("<xml/>", encoding="utf-8")
+    (model_dir / "model.bin").write_bytes(b"bin")
     baseline_dir = work_dir / "baselines" / camera_id / "default"
     baseline_dir.mkdir(parents=True, exist_ok=True)
     (baseline_dir / "baseline.png").write_bytes(b"png")
@@ -2057,6 +2127,7 @@ def run_smoke(args: argparse.Namespace) -> dict[str, Any]:
             config_path=None,
             go2rtc_instance=go2rtc,
             stream_registry=stream_registry,
+            alert_dispatcher=dispatcher,
         )
         app.state.recording_store = recording_store
         app.state._release_pipeline = ReleasePipeline(

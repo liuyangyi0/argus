@@ -21,6 +21,7 @@ interface DegradationEvent {
 
 const events = ref<DegradationEvent[]>([])
 const modelEvents = ref<DegradationEvent[]>([])
+const liveSceneGuardEvents = ref<Record<string, DegradationEvent>>({})
 const expanded = ref(false)
 const summaryFailureStartedAt = ref<number | null>(null)
 const modelFailureStartedAt = ref<number | null>(null)
@@ -91,9 +92,47 @@ async function refreshAll() {
   await Promise.allSettled([fetchSummary(), fetchModelDegradations()])
 }
 
-useWebSocket<{ type?: string }>({
-  topics: ['degradation', 'models', 'model_release'],
+interface DegradationWsPayload {
+  type?: string
+  component?: string
+  camera_id?: string | null
+  reason?: string | null
+  started_at?: number | null
+}
+
+useWebSocket<DegradationWsPayload>({
+  topics: ['degradation', 'system_degradation', 'models', 'model_release'],
   onMessage(topic, data) {
+    if (topic === 'system_degradation' && data && typeof data === 'object') {
+      if (data.component === 'scene_guard') {
+        const camKey = data.camera_id || '__system__'
+        if (data.type === 'entered' || data.type === 'blocked') {
+          liveSceneGuardEvents.value = {
+            ...liveSceneGuardEvents.value,
+            [camKey]: {
+              event_id: `scene_guard:${camKey}`,
+              level: 'warning',
+              category: 'scene_guard_blocked',
+              camera_id: data.camera_id ?? null,
+              title: '场景安全门阻断',
+              impact: data.reason || '机位校验未通过，异常评分与告警已暂停',
+              action: '检查机位与场景确认',
+              started_at: data.started_at || Date.now() / 1000,
+            },
+          }
+        } else if (data.type === 'recovered' || data.type === 'resolved') {
+          const next = { ...liveSceneGuardEvents.value }
+          delete next[camKey]
+          liveSceneGuardEvents.value = next
+        }
+        refreshAll()
+        return
+      }
+      if (data.component === 'anomaly') {
+        refreshAll()
+        return
+      }
+    }
     if (
       data?.type === 'degradation.new'
       || data?.type === 'degradation.resolved'
@@ -147,7 +186,22 @@ const queryStatusEvents = computed<DegradationEvent[]>(() => {
   }
   return unknown
 })
-const allEvents = computed(() => [...queryStatusEvents.value, ...modelEvents.value, ...events.value])
+const dedupedLiveSceneGuardEvents = computed(() => {
+  const existingKeys = new Set(
+    events.value
+      .filter(evt => evt.category === 'scene_guard' || evt.category === 'scene_guard_blocked')
+      .map(evt => evt.camera_id || '__system__'),
+  )
+  return Object.entries(liveSceneGuardEvents.value)
+    .filter(([camKey]) => !existingKeys.has(camKey))
+    .map(([, evt]) => evt)
+})
+const allEvents = computed(() => [
+  ...queryStatusEvents.value,
+  ...modelEvents.value,
+  ...dedupedLiveSceneGuardEvents.value,
+  ...events.value,
+])
 const activeCount = computed(() => allEvents.value.length)
 const maxLevel = computed(() => {
   const severity: Record<string, number> = { info: 1, warning: 2, moderate: 3, severe: 4 }

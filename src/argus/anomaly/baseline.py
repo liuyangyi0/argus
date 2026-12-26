@@ -140,6 +140,42 @@ class BaselineManager:
             self._lifecycle.register_version(cam, zone, version)
         return version_dir
 
+    def get_or_create_writable_draft_version(
+        self, camera_id: str, zone_id: str = "default"
+    ) -> Path:
+        """Return a writable versioned ``vNNN`` directory without mutating locked states.
+
+        Reuses the latest existing ``DRAFT`` version directory when one exists;
+        never returns an ``ACTIVE``, ``VERIFIED``, or ``RETIRED`` version. When
+        no writable version exists, creates and registers a new ``DRAFT`` ``vNNN``.
+        """
+        cam = _validate_segment(camera_id, "camera_id")
+        zone = _validate_segment(zone_id, "zone_id")
+        base = self._assert_contained(self.baselines_dir / cam / zone)
+        base.mkdir(parents=True, exist_ok=True)
+        base_resolved = base.resolve()
+
+        candidates: list[tuple[int, Path]] = []
+        for entry in base.iterdir():
+            if not entry.is_dir() or entry.is_symlink():
+                continue
+            m = re.match(r"^v(\d+)$", entry.name)
+            if not m:
+                continue
+            if not entry.resolve().is_relative_to(base_resolved):
+                continue
+            candidates.append((int(m.group(1)), entry))
+
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        for _num, version_dir in candidates:
+            if self._lifecycle is None:
+                return version_dir
+            rec = self._lifecycle.get_version(cam, zone, version_dir.name)
+            if rec is not None and rec.state == BaselineState.DRAFT:
+                return version_dir
+
+        return self.create_new_version(cam, zone)
+
     def set_current_version(self, camera_id: str, zone_id: str, version: str) -> None:
         """Set the current active baseline version."""
         cam = _validate_segment(camera_id, "camera_id")

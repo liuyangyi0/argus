@@ -763,4 +763,58 @@ describe('CameraDetail live stream fallback', () => {
     }])
     expect(message.success).toHaveBeenCalledWith('区域配置已保存')
   })
+
+  it('passes ?raw=1 on ZoneEditor snapshot URL, allows saving zones when stopped, and exposes source controls to operators', async () => {
+    useAuthStore().currentUser = { username: 'operator', role: 'operator' }
+    vi.mocked(getCameraDetail).mockResolvedValue(cameraDetail({
+      connected: true,
+      running: false,
+      lifecycle: { state: 'source_only' },
+      runtime: { pipeline_mode: null },
+    }))
+
+    const wrapper = mount(CameraDetail, {
+      global: {
+        plugins: [pinia],
+        stubs: {
+          ZoneEditor: {
+            props: ['modelValue', 'imageSrc'],
+            template: '<div data-test="zone-editor">{{ imageSrc }}</div>',
+          },
+          CalibrationWizard: true,
+          Message: passthrough,
+        },
+      },
+    })
+    await flushPromises()
+
+    // Operator can manage source controls on CameraDetail
+    expect(wrapper.find('[data-test="start-source"]').exists()).toBe(true)
+
+    // source_only camera shows mode lock pill, disables switcher, and does NOT highlight learning
+    expect(wrapper.get('[data-test="camera-mode-status"]').text()).toContain('仅视频源')
+    const modeButtons = wrapper.findAll('.topbar button').filter(b => ['主动检测', '学习', '维护'].includes(b.text().trim()))
+    expect(modeButtons.length).toBe(3)
+    for (const btn of modeButtons) {
+      expect(btn.attributes('disabled')).toBeDefined()
+    }
+
+    // ZoneEditor snapshot URL includes ?raw=1
+    await wrapper.findAll('button').find(button => button.text().includes('区域编辑'))!.trigger('click')
+    await nextTick()
+    expect(wrapper.get('[data-test="zone-editor"]').text()).toContain('/api/cameras/dev_cam/snapshot?raw=1')
+
+    // Collection mode locks mode switching so operator cannot override collection/training
+    vi.mocked(getCameraDetail).mockResolvedValueOnce(cameraDetail({
+      connected: true,
+      running: true,
+      runtime: { pipeline_mode: 'collection' },
+    }))
+    routeFixture.route!.params.id = 'cam_col'
+    await nextTick()
+    await flushPromises()
+    expect(wrapper.get('[data-test="camera-mode-status"]').text()).toContain('基线采集中')
+    expect(setCameraMode).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
 })

@@ -9,7 +9,8 @@ import type { StoryboardCamera } from '../../types/api'
  * Renders a single camera inside the storyboard grid.
  *
  * Drives its <video> element from the shared masterTime:
- *   localTime = masterTime - camera.trigger_offset_s
+ *   localTime = masterTime - camera.trigger_offset_s + preTriggerOffset
+ * where `preTriggerOffset = trigger_frame_index / fps`.
  * When localTime falls outside [0, duration] the canvas is blanked and a
  * "out of range" badge is shown.
  *
@@ -23,10 +24,12 @@ const props = defineProps<{
   playing: boolean
   speed: number
   isPrimary?: boolean
+  preTriggerOffset?: number
 }>()
 
 const emit = defineEmits<{
   (e: 'duration', alertId: string, seconds: number): void
+  (e: 'pre-trigger-offset', alertId: string, seconds: number): void
 }>()
 
 const containerRef = ref<HTMLDivElement | null>(null)
@@ -52,6 +55,14 @@ const heatmapOpacity = ref(0.4)
 
 const fps = ref(15)
 const frameCount = ref(0)
+const localPreTriggerOffset = ref(0)
+
+function effectivePreTriggerOffset(): number {
+  if (typeof props.preTriggerOffset === 'number' && Number.isFinite(props.preTriggerOffset)) {
+    return Math.max(0, props.preTriggerOffset)
+  }
+  return localPreTriggerOffset.value
+}
 
 /* ── Data loading ── */
 
@@ -67,9 +78,18 @@ async function loadCameraData(): Promise<void> {
     signals.value = sig ? normalizeReplaySignals(sig) : null
     fps.value = meta?.fps || 15
     frameCount.value = meta?.frame_count || 0
-    if (fps.value > 0 && frameCount.value > 0) {
-      emit('duration', props.camera.alert_id, frameCount.value / fps.value)
+    const triggerIdx = typeof meta?.trigger_frame_index === 'number'
+      && Number.isFinite(meta.trigger_frame_index)
+      ? Math.max(0, meta.trigger_frame_index)
+      : 0
+    if (fps.value > 0) {
+      localPreTriggerOffset.value = triggerIdx / fps.value
+      emit('pre-trigger-offset', props.camera.alert_id, localPreTriggerOffset.value)
+      if (frameCount.value > 0) {
+        emit('duration', props.camera.alert_id, frameCount.value / fps.value)
+      }
     }
+    applyMasterTime()
   } catch (e) {
     loadError.value = e instanceof Error ? e.message : '加载失败'
   } finally {
@@ -165,7 +185,7 @@ function applyMasterTime(): void {
   const dur = isFinite(vid.duration) ? vid.duration : frameCount.value / Math.max(fps.value, 1)
   if (!dur) return
 
-  const local = props.masterTime - props.camera.trigger_offset_s
+  const local = props.masterTime - props.camera.trigger_offset_s + effectivePreTriggerOffset()
   const within = local >= 0 && local <= dur
   inRange.value = within
 
@@ -196,7 +216,7 @@ function applyMasterTime(): void {
 }
 
 watch(
-  () => [props.masterTime, props.playing, props.speed],
+  () => [props.masterTime, props.playing, props.speed, props.preTriggerOffset],
   () => applyMasterTime(),
 )
 

@@ -45,6 +45,48 @@ def _baselines_root(request: Request) -> Path:
     return Path("data/baselines")
 
 
+def _validation_root(request: Request) -> Path:
+    config = getattr(request.app.state, "config", None)
+    feedback = getattr(config, "feedback", None) if config is not None else None
+    if feedback is not None and getattr(feedback, "validation_dir", None) is not None:
+        return Path(feedback.validation_dir)
+    return _baselines_root(request).parent / "validation"
+
+
+def _count_untrained_labeled(db, camera_id: str | None = None) -> int:
+    """Count entries with status='labeled' that have not yet been consumed by training."""
+    get_session = getattr(db, "get_session", None)
+    if callable(get_session):
+        try:
+            from sqlalchemy import func as sa_func, select
+            from argus.storage.models import LabelingQueueRecord, LabelingQueueStatus
+
+            with get_session() as session:
+                stmt = (
+                    select(sa_func.count())
+                    .select_from(LabelingQueueRecord)
+                    .where(
+                        LabelingQueueRecord.status == LabelingQueueStatus.LABELED,
+                        LabelingQueueRecord.trained_into.is_(None),
+                    )
+                )
+                if camera_id:
+                    stmt = stmt.where(LabelingQueueRecord.camera_id == camera_id)
+                result = session.execute(stmt).scalar()
+                if isinstance(result, int):
+                    return result
+        except Exception:
+            logger.debug("labeling.count_untrained_query_failed", exc_info=True)
+
+    get_labeled = getattr(db, "get_labeled_entries", None)
+    if callable(get_labeled):
+        try:
+            return len(get_labeled(camera_id=camera_id, trained_into=""))
+        except Exception:
+            logger.debug("labeling.count_untrained_fallback_failed", exc_info=True)
+    return 0
+
+
 def _approved_labeling_image_roots(request: Request) -> list[Path]:
     roots: list[Path] = []
     sampler = getattr(request.app.state, "active_learning_sampler", None)
@@ -138,7 +180,10 @@ async def label_entry(
 
     labeled_by = current_username(request)
     baselines_root = _baselines_root(request)
+    validation_root = _validation_root(request)
     allowed_src_roots = _approved_labeling_image_roots(request)
+    lifecycle = getattr(request.app.state, "baseline_lifecycle", None)
+    baseline_mgr = getattr(request.app.state, "baseline_manager", None)
 
     def _label_and_copy():
         record = db.label_entry(entry_id, label=label, labeled_by=labeled_by)
@@ -150,6 +195,15 @@ async def label_entry(
                 record.frame_path,
                 record.zone_id,
                 baselines_root=baselines_root,
+                allowed_src_roots=allowed_src_roots,
+                lifecycle=lifecycle,
+                baseline_manager=baseline_mgr,
+            )
+        elif label == "anomaly" and record.frame_path:
+            _copy_to_validation(
+                record.camera_id,
+                record.frame_path,
+                validation_root=validation_root,
                 allowed_src_roots=allowed_src_roots,
             )
         return record
@@ -210,7 +264,9 @@ def labeling_stats(
     if db is None:
         return api_unavailable("数据库未初始化")
 
-    stats = db.get_labeling_stats(camera_id=camera_id)
+    stats = dict(db.get_labeling_stats(camera_id=camera_id))
+    if "untrained_labeled" not in stats:
+        stats["untrained_labeled"] = _count_untrained_labeled(db, camera_id=camera_id)
 
     # Also include active learning sampler stats if available
     sampler = getattr(request.app.state, "active_learning_sampler", None)
@@ -277,7 +333,10 @@ async def trigger_retrain(
 
     triggered_by = current_username(request)
     baselines_root = _baselines_root(request)
+    validation_root = _validation_root(request)
     allowed_src_roots = _approved_labeling_image_roots(request)
+    lifecycle = getattr(request.app.state, "baseline_lifecycle", None)
+    baseline_mgr = getattr(request.app.state, "baseline_manager", None)
     config = getattr(request.app.state, "config", None)
 
     def _prepare_and_create_job():
@@ -312,8 +371,20 @@ async def trigger_retrain(
                 target_zone,
                 baselines_root=baselines_root,
                 allowed_src_roots=allowed_src_roots,
+                lifecycle=lifecycle,
+                baseline_manager=baseline_mgr,
             ):
                 copied += 1
+
+        copied_validation = 0
+        for entry in anomaly_entries:
+            if entry.frame_path and _copy_to_validation(
+                entry.camera_id,
+                entry.frame_path,
+                validation_root=validation_root,
+                allowed_src_roots=allowed_src_roots,
+            ):
+                copied_validation += 1
 
         from argus.storage.models import TrainingJobRecord, TrainingJobStatus, TrainingTriggerType
 
@@ -342,6 +413,7 @@ async def trigger_retrain(
             "normal_count": len(normal_entries),
             "anomaly_count": len(anomaly_entries),
             "copied_baselines": copied,
+            "copied_validation": copied_validation,
             "labeling_entry_count": len(entry_ids),
         }
 
@@ -368,6 +440,7 @@ async def trigger_retrain(
         "normal_count": result["normal_count"],
         "anomaly_count": result["anomaly_count"],
         "copied_baselines": result["copied_baselines"],
+        "copied_validation": result["copied_validation"],
         "message": f"已创建训练任务 {result['job_id']}，需要工程师确认后执行",
     })
 
@@ -419,8 +492,16 @@ def _copy_to_baselines(
     *,
     baselines_root: Path | None = None,
     allowed_src_roots: list[Path] | None = None,
+    lifecycle: object | None = None,
+    baseline_manager: object | None = None,
 ) -> bool:
-    """Copy a labeled frame to the configured baselines directory for retraining."""
+    """Copy a labeled normal frame into a writable versioned ``vNNN`` DRAFT baseline dir.
+
+    Never writes into the unversioned ``baselines/<cam>/<zone>/`` parent dir and
+    never mutates an ``ACTIVE``, ``VERIFIED``, or ``RETIRED`` version.
+    """
+    from argus.anomaly.baseline import BaselineManager
+
     effective_zone = zone_id or "default"
     if not (is_safe_segment(camera_id) and is_safe_segment(effective_zone)):
         logger.warning(
@@ -447,10 +528,107 @@ def _copy_to_baselines(
             return False
 
     root = (baselines_root if baselines_root is not None else Path("data/baselines")).resolve()
-    target_dir = (root / camera_id / effective_zone).resolve(strict=False)
+    zone_dir = root / camera_id / effective_zone
+    if has_symlink_between(zone_dir, root):
+        return False
+
+    if isinstance(baseline_manager, BaselineManager) and baseline_manager.baselines_dir.resolve() == root:
+        bm = baseline_manager
+        effective_lifecycle = lifecycle or getattr(bm, "_lifecycle", None)
+        if effective_lifecycle is not None and getattr(bm, "_lifecycle", None) is None:
+            bm._lifecycle = effective_lifecycle
+    else:
+        effective_lifecycle = lifecycle
+        bm = BaselineManager(baselines_dir=root, lifecycle=effective_lifecycle)
+
+    try:
+        target_dir = bm.get_or_create_writable_draft_version(camera_id, effective_zone)
+    except ValueError:
+        logger.warning(
+            "labeling.unsafe_baseline_version",
+            camera_id=camera_id,
+            zone_id=effective_zone,
+            exc_info=True,
+        )
+        return False
+
+    resolved_target = target_dir.resolve(strict=False)
+    if not resolved_target.is_relative_to(root) or resolved_target == root:
+        return False
+    if has_symlink_between(target_dir, root):
+        return False
+
+    safe_name = Path(src.name).name
+    if not is_safe_segment(safe_name):
+        return False
+
+    dst = resolved_target / f"al_{safe_name}"
+    if dst.exists():
+        return False
+
+    try:
+        shutil.copy2(str(src), str(dst))
+        if effective_lifecycle is not None:
+            try:
+                new_count = len(bm.list_images(camera_id, resolved_target.name, zone_id=effective_zone))
+                effective_lifecycle.register_version(
+                    camera_id=camera_id,
+                    zone_id=effective_zone,
+                    version=resolved_target.name,
+                    image_count=new_count,
+                )
+            except Exception:
+                logger.debug("labeling.image_count_sync_failed", exc_info=True)
+        logger.debug(
+            "labeling.frame_copied_to_baselines",
+            camera_id=camera_id,
+            version=resolved_target.name,
+            dst=dst.name,
+        )
+        return True
+    except Exception:
+        logger.warning(
+            "labeling.copy_failed",
+            camera_id=camera_id,
+            exc_info=True,
+        )
+        return False
+
+
+def _copy_to_validation(
+    camera_id: str,
+    frame_path: str,
+    *,
+    validation_root: Path | None = None,
+    allowed_src_roots: list[Path] | None = None,
+) -> bool:
+    """Copy a labeled anomaly frame into ``<validation_root>/<camera_id>/confirmed/``."""
+    if not is_safe_segment(camera_id):
+        logger.warning("labeling.unsafe_validation_target", camera_id=camera_id)
+        return False
+
+    if allowed_src_roots is not None:
+        src = resolve_contained_path(
+            frame_path,
+            allowed_src_roots,
+            must_exist=True,
+            require_file=True,
+            allow_legacy_cwd_relative=True,
+        )
+        if src is None:
+            logger.warning("labeling.unsafe_frame_source", camera_id=camera_id)
+            return False
+    else:
+        src = Path(frame_path)
+        if not src.is_file():
+            return False
+
+    root = (validation_root if validation_root is not None else Path("data/validation")).resolve()
+    target_candidate = root / camera_id / "confirmed"
+    target_dir = target_candidate.resolve(strict=False)
     if not target_dir.is_relative_to(root) or target_dir == root:
         return False
-    if has_symlink_between(root / camera_id / effective_zone, root):
+    if has_symlink_between(target_candidate, root):
         return False
 
     target_dir.mkdir(parents=True, exist_ok=True)
@@ -465,14 +643,14 @@ def _copy_to_baselines(
     try:
         shutil.copy2(str(src), str(dst))
         logger.debug(
-            "labeling.frame_copied_to_baselines",
+            "labeling.frame_copied_to_validation",
             camera_id=camera_id,
             dst=dst.name,
         )
         return True
     except Exception:
         logger.warning(
-            "labeling.copy_failed",
+            "labeling.validation_copy_failed",
             camera_id=camera_id,
             exc_info=True,
         )

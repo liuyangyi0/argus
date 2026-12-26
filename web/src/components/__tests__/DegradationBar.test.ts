@@ -163,4 +163,34 @@ describe('DegradationBar', () => {
     expect(wrapper.text()).not.toContain('模型状态未知')
     wrapper.unmount()
   })
+
+  it('surfaces scene_guard degradations from system_degradation WS events alongside anomaly degradations', async () => {
+    const wrapper = mount(DegradationBar)
+    await flushPromises()
+
+    const wsOptions = vi.mocked(useWebSocket).mock.calls[0]?.[0]
+    expect(wsOptions?.topics).toContain('system_degradation')
+
+    wsOptions?.onMessage?.('system_degradation', {
+      type: 'entered',
+      component: 'scene_guard',
+      camera_id: 'cam_01',
+      reason: 'scene pose mismatch',
+      started_at: 1000,
+    })
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('场景安全门阻断')
+    expect(wrapper.text()).toContain('cam_01')
+    expect(wrapper.text()).toContain('scene pose mismatch')
+
+    wsOptions?.onMessage?.('system_degradation', {
+      type: 'recovered',
+      component: 'scene_guard',
+      camera_id: 'cam_01',
+    })
+    await flushPromises()
+    expect(wrapper.find('.degradation-bar').exists()).toBe(false)
+    wrapper.unmount()
+  })
 })

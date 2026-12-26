@@ -1,5 +1,5 @@
 import { defineStore } from 'pinia'
-import { ref } from 'vue'
+import { computed, ref } from 'vue'
 import { api, unwrap } from '../api/client'
 import { ApiError, type ApiResponse, type UserRole } from '../types/api'
 import { logger } from '../utils/logger'
@@ -22,6 +22,9 @@ export interface CurrentUser {
   username: string
   role: Role
   display_name?: string
+  auth_enabled?: boolean
+  auth_method?: string
+  requires_password_change?: boolean
 }
 
 function isRole(value: unknown): value is Role {
@@ -37,10 +40,27 @@ function validateCurrentUser(value: unknown): CurrentUser {
   if (candidate.display_name !== undefined && typeof candidate.display_name !== 'string') {
     throw new Error('Invalid /api/me display name')
   }
+  if (candidate.auth_enabled !== undefined && typeof candidate.auth_enabled !== 'boolean') {
+    throw new Error('Invalid /api/me auth_enabled flag')
+  }
+  if (candidate.auth_method !== undefined && typeof candidate.auth_method !== 'string') {
+    throw new Error('Invalid /api/me auth_method')
+  }
+  if (
+    candidate.requires_password_change !== undefined
+    && typeof candidate.requires_password_change !== 'boolean'
+  ) {
+    throw new Error('Invalid /api/me requires_password_change flag')
+  }
   return {
     username: candidate.username,
     role: candidate.role,
     ...(candidate.display_name ? { display_name: candidate.display_name } : {}),
+    ...(candidate.auth_enabled !== undefined ? { auth_enabled: candidate.auth_enabled } : {}),
+    ...(candidate.auth_method ? { auth_method: candidate.auth_method } : {}),
+    ...(candidate.requires_password_change !== undefined
+      ? { requires_password_change: candidate.requires_password_change }
+      : {}),
   }
 }
 
@@ -133,6 +153,21 @@ export const useAuthStore = defineStore('auth', () => {
     lastErrorStatus.value = null
   }
 
+  const authEnabled = computed<boolean | null>(() => (
+    typeof currentUser.value?.auth_enabled === 'boolean'
+      ? currentUser.value.auth_enabled
+      : null
+  ))
+  const authMethod = computed<string | null>(() => currentUser.value?.auth_method ?? null)
+  const requiresPasswordChange = computed<boolean>(
+    () => currentUser.value?.requires_password_change === true,
+  )
+  const isHumanSession = computed<boolean>(() => (
+    authEnabled.value !== false
+    && authMethod.value !== 'disabled'
+    && authMethod.value !== 'api_token'
+  ))
+
   function hasRole(roles: string[]): boolean {
     if (!currentUser.value) return false
     return roles.includes(currentUser.value.role)
@@ -140,6 +175,10 @@ export const useAuthStore = defineStore('auth', () => {
 
   return {
     currentUser,
+    authEnabled,
+    authMethod,
+    requiresPasswordChange,
+    isHumanSession,
     isLoading,
     lastFetchedAt,
     authError,

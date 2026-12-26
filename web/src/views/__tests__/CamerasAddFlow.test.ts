@@ -632,4 +632,86 @@ describe('Cameras page add camera flow', () => {
     expect(submitted.protocol).toBe('gige')
     wrapper.unmount()
   })
+
+  it('gates Start/Stop on running and lifecycle state for reconnecting and source_only cameras', async () => {
+    useAuthStore().currentUser = { username: 'operator', role: 'operator' }
+    vi.mocked(getCameras).mockResolvedValue({
+      cameras: [
+        {
+          camera_id: 'reconn_cam',
+          name: 'Reconnecting Cam',
+          connected: false,
+          running: true,
+          lifecycle: { state: 'running' },
+          health: {},
+          stats: null,
+        },
+        {
+          camera_id: 'source_cam',
+          name: 'Source Only Cam',
+          connected: true,
+          running: false,
+          lifecycle: { state: 'source_only' },
+          health: {},
+          stats: null,
+        },
+      ],
+    } as any)
+
+    const wrapper = mount(Cameras, {
+      global: {
+        plugins: [pinia],
+        stubs: { ConnectionTestResult: true, HealthBadge: true, ModeBadge: true },
+      },
+    })
+    await flushPromises()
+
+    // Reconnecting camera (running=true, connected=false) must be stoppable
+    expect(wrapper.find('button[aria-label="停止摄像头 Reconnecting Cam"]').exists()).toBe(true)
+    expect(wrapper.find('button[aria-label="启动摄像头 Reconnecting Cam"]').exists()).toBe(false)
+
+    // source_only camera must allow starting detection AND stopping source
+    expect(wrapper.find('button[aria-label="启动摄像头 Source Only Cam"]').exists()).toBe(true)
+    expect(wrapper.find('button[aria-label="停止摄像头 Source Only Cam"]').exists()).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('preserves Linux /dev/videoN USB device path during edit without coercing to NaN', async () => {
+    vi.mocked(getCameras).mockResolvedValue({
+      cameras: [{ camera_id: 'linux_usb', name: 'Linux USB', connected: true, running: true, health: {}, stats: null }],
+    } as any)
+    vi.mocked(getUsbDevices).mockResolvedValue({ devices: [] })
+    vi.mocked(getCameraConfig).mockResolvedValue({
+      camera_id: 'linux_usb',
+      name: 'Linux USB',
+      region_id: null,
+      source: '/dev/video0',
+      protocol: 'usb',
+      fps_target: 30,
+      resolution: [1920, 1080],
+    })
+    vi.mocked(updateCamera).mockResolvedValue({ message: 'updated' } as any)
+    vi.mocked(testCameraConnection).mockResolvedValue({ ok: true } as any)
+
+    const wrapper = mount(Cameras, {
+      global: {
+        plugins: [pinia],
+        stubs: { ConnectionTestResult: true, HealthBadge: true, ModeBadge: true },
+      },
+    })
+    await flushPromises()
+
+    await wrapper.get('button[aria-label="编辑摄像头 Linux USB"]').trigger('click')
+    await flushPromises()
+
+    const usbInput = wrapper.get('[data-test="usb-device-index"]')
+    expect((usbInput.element as HTMLInputElement).value).toBe('/dev/video0')
+
+    await wrapper.get('[data-test="modal-ok"]').trigger('click')
+    await flushPromises()
+
+    const submitted = formEntries(vi.mocked(updateCamera).mock.calls[0]![1] as FormData)
+    expect(submitted.source).toBe('/dev/video0')
+    wrapper.unmount()
+  })
 })

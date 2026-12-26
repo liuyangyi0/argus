@@ -169,4 +169,34 @@ describe('StoryboardPlayer RVFC playback sync', () => {
 
     wrapper.unmount()
   })
+
+  it('aligns local video time using preTriggerOffset so masterTime=0 seeks to trigger instant', async () => {
+    const wrapper = mount(StoryboardPlayer, {
+      props: {
+        camera: {
+          alert_id: 'a1',
+          camera_id: 'cam_02',
+          trigger_timestamp: 1000.5,
+          metadata_url: '/api/replay/a1/metadata',
+          video_url: '/api/replay/a1/video',
+          signals_url: '/api/replay/a1/signals',
+          trigger_offset_s: 0.5,
+        },
+        masterTime: 0,
+        playing: false,
+        speed: 1,
+        preTriggerOffset: 2,
+      },
+    })
+    await flushPromises()
+
+    const videoEl = wrapper.get('video').element as HTMLVideoElement
+    Object.defineProperty(videoEl, 'duration', { value: 10, configurable: true })
+    await wrapper.get('video').trigger('loadedmetadata')
+    await flushPromises()
+
+    // local = masterTime (0) - trigger_offset_s (0.5) + preTriggerOffset (2.0) = 1.5s
+    expect(videoEl.currentTime).toBeCloseTo(1.5, 4)
+    wrapper.unmount()
+  })
 })

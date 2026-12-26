@@ -1,8 +1,8 @@
 <script setup lang="ts">
-import { computed, ref, onMounted } from 'vue'
+import { computed, h, ref, onMounted, onUnmounted } from 'vue'
 import {
   Card, Space, Button, Typography, Switch, Select, Input, InputNumber,
-  Slider, Table, Tag, message, Popconfirm, Tooltip,
+  Slider, Table, Tag, Modal, message, Popconfirm, Tooltip,
 } from 'ant-design-vue'
 import {
   ReloadOutlined, SaveOutlined, DeleteOutlined, UndoOutlined,
@@ -17,6 +17,7 @@ import {
   listBackups, restoreBackup, deleteBackup,
   type AudioAlertsUpdate, type BackupInfo,
 } from '../../api'
+import { getTasks } from '../../api/tasks'
 import { getCameras } from '../../api/cameras'
 import { useAuthStore } from '../../stores/useAuthStore'
 import { extractErrorMessage } from '../../utils/error'
@@ -213,6 +214,73 @@ const cameraColumns = [
 const backups = ref<BackupInfo[]>([])
 const backupsLoading = ref(false)
 const backupCreateLoading = ref(false)
+const backupRestoreLoading = ref<string | null>(null)
+const authDisabledHint = computed(() => auth.authEnabled === false)
+let disposed = false
+let backupPollTimer: ReturnType<typeof setTimeout> | null = null
+
+const BACKUP_POLL_INTERVAL_MS = 500
+const BACKUP_POLL_MAX_ATTEMPTS = 240
+
+function clearBackupPollTimer() {
+  if (backupPollTimer !== null) {
+    clearTimeout(backupPollTimer)
+    backupPollTimer = null
+  }
+}
+
+function waitPollInterval(): Promise<void> {
+  return new Promise((resolve) => {
+    backupPollTimer = setTimeout(() => {
+      backupPollTimer = null
+      resolve()
+    }, BACKUP_POLL_INTERVAL_MS)
+  })
+}
+
+async function pollBackupTask(taskId: string): Promise<void> {
+  let seen = false
+  for (let attempt = 0; attempt < BACKUP_POLL_MAX_ATTEMPTS; attempt++) {
+    if (disposed) return
+    try {
+      const res = await getTasks()
+      if (disposed) return
+      const task = (res?.tasks ?? []).find(item => item.task_id === taskId)
+      if (task) {
+        seen = true
+        if (task.status === 'complete') {
+          if (task.result && task.result.ok === false) {
+            const errMsg = typeof task.result.error === 'string'
+              ? task.result.error
+              : (task.error || '备份失败')
+            message.error(errMsg)
+          } else {
+            message.success('备份已创建')
+            await loadBackups()
+          }
+          return
+        }
+        if (task.status === 'failed' || task.status === 'aborted') {
+          message.error(task.error || task.message || '备份失败')
+          return
+        }
+      } else if (seen) {
+        // Task left active list after having been observed; refresh backup list to verify.
+        await loadBackups()
+        return
+      }
+    } catch {
+      // Transient polling errors do not fail the backup prematurely; keep polling within budget.
+    }
+    if (attempt + 1 < BACKUP_POLL_MAX_ATTEMPTS) {
+      await waitPollInterval()
+    }
+  }
+  if (!disposed) {
+    message.warning('备份任务仍在后台执行，请稍后刷新备份列表确认结果')
+    await loadBackups()
+  }
+}
 
 async function loadBackups() {
   if (!canManageBackups.value) {
@@ -230,16 +298,45 @@ async function loadBackups() {
   finally { backupsLoading.value = false }
 }
 async function handleCreateBackup() {
-  if (!canManageBackups.value) return
+  if (!canManageBackups.value || backupCreateLoading.value) return
   backupCreateLoading.value = true
-  try { await createBackup(); message.success('备份已创建'); loadBackups() }
+  try {
+    const res = await createBackup()
+    if (res?.task_id) {
+      await pollBackupTask(res.task_id)
+    } else if (res && res.ok === false) {
+      message.error(res.error || '备份失败')
+    } else {
+      message.success('备份已创建')
+      await loadBackups()
+    }
+  }
   catch (e) { message.error(extractErrorMessage(e, '备份失败')) }
   finally { backupCreateLoading.value = false }
 }
 async function handleRestore(name: string) {
   if (!canManageBackups.value) return
-  try { await restoreBackup(name); message.success(`已从 ${name} 恢复，建议重启服务`) }
+  backupRestoreLoading.value = name
+  try { await restoreBackup(name); message.success(`已从 ${name} 恢复，请重启 Argus 服务生效`) }
   catch (e) { message.error(extractErrorMessage(e, '恢复失败')) }
+  finally { backupRestoreLoading.value = null }
+}
+function confirmRestore(name: string) {
+  if (!canManageBackups.value) return
+  Modal.confirm({
+    title: '高危操作：确认恢复实时数据库？',
+    content: () => h('div', [
+      h('p', `即将从备份「${name}」恢复实时数据库与配置。`),
+      h('p', { style: 'color: #cf1322; font-weight: 600' }, '警告：此操作将直接覆盖当前运行中的数据库，覆盖后不可撤销，且可能短暂中断实时告警写入；恢复完成后必须重启 Argus 服务。'),
+      authDisabledHint.value
+        ? h('p', { style: 'color: #d97706; font-size: 12px' }, '提示：当前系统处于无认证模式（auth.enabled=false），恢复数据库需要启用认证并使用个人管理员账号登录。')
+        : null,
+    ]),
+    okText: '确认覆盖恢复',
+    okType: 'danger',
+    cancelText: '取消',
+    onOk: () => handleRestore(name),
+  })
 }
 async function handleDeleteBackup(name: string) {
   if (!canManageBackups.value) return
@@ -264,6 +361,11 @@ onMounted(() => {
     tasks.push(loadBackups())
   }
   void Promise.all(tasks)
+})
+
+onUnmounted(() => {
+  disposed = true
+  clearBackupPollTimer()
 })
 </script>
 
@@ -396,6 +498,13 @@ onMounted(() => {
 
     <!-- Backup management -->
     <Card v-if="canManageBackups" title="数据备份" style="margin-bottom: 16px">
+      <div
+        v-if="authDisabledHint"
+        data-test="backup-auth-disabled-hint"
+        style="margin-bottom: 12px; padding: 8px 12px; border-radius: 6px; background: rgba(217, 119, 6, 0.08); border: 1px solid rgba(217, 119, 6, 0.25); color: #92400e; font-size: 12px"
+      >
+        当前以无认证模式运行（auth.enabled=false）；实时数据库恢复操作需要启用认证并使用个人管理员账号登录。
+      </div>
       <div style="margin-bottom: 12px">
         <Button type="primary" :loading="backupCreateLoading" @click="handleCreateBackup">立即备份</Button>
         <Button style="margin-left: 8px" @click="loadBackups">
@@ -414,9 +523,16 @@ onMounted(() => {
           </template>
           <template v-if="column.key === 'actions'">
             <Space v-if="canManageBackups" size="small">
-              <Popconfirm title="确定从此备份恢复？当前数据库将被覆盖。" @confirm="handleRestore(record.name)">
-                <Button size="small" type="primary" ghost><template #icon><UndoOutlined /></template>恢复</Button>
-              </Popconfirm>
+              <Button
+                size="small"
+                type="primary"
+                ghost
+                data-test="backup-restore-btn"
+                :loading="backupRestoreLoading === record.name"
+                @click="confirmRestore(record.name)"
+              >
+                <template #icon><UndoOutlined /></template>恢复
+              </Button>
               <Popconfirm title="确定删除此备份？不可撤销。" @confirm="handleDeleteBackup(record.name)">
                 <Button size="small" danger><template #icon><DeleteOutlined /></template></Button>
               </Popconfirm>

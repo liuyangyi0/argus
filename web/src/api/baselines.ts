@@ -60,11 +60,21 @@ export const deleteCollection = (
     `/baseline/collections/${encodeURIComponent(camera_id)}/${encodeURIComponent(zone_id)}/${encodeURIComponent(version)}`,
     { params: opts?.confirm ? { confirm: true } : undefined },
   ).then(u)
-export const optimizeBaseline = (data: { camera_id: string; zone_id?: string; target_ratio?: number }) =>
+export const optimizeBaseline = (data: {
+  camera_id: string
+  zone_id?: string
+  version?: string
+  target_ratio?: number
+}) =>
   api
     .post<ApiResponse<BaselineOptimizeResult>>('/baseline/optimize/json', data)
     .then(unwrap)
-export const previewOptimize = (params: { camera_id: string; zone_id?: string; target_ratio?: number }) =>
+export const previewOptimize = (params: {
+  camera_id: string
+  zone_id?: string
+  version?: string
+  target_ratio?: number
+}) =>
   api
     .get<ApiResponse<BaselineOptimizePreview>>('/baseline/optimize/preview', { params })
     .then(unwrap)
@@ -101,7 +111,13 @@ export const getBaselineVersions = (params: { camera_id: string; zone_id?: strin
   api
     .get<ApiResponse<{ versions: BaselineVersionInfo[] }>>('/baseline/versions/json', { params })
     .then(unwrap)
-export const verifyBaseline = (data: { camera_id: string; zone_id?: string; version: string; verified_by: string; verified_by_secondary?: string }) =>
+export const verifyBaseline = (data: {
+  camera_id: string
+  zone_id?: string
+  version: string
+  verified_by?: string
+  verified_by_secondary?: string
+}) =>
   api.post('/baseline/verify', data).then(u)
 export const activateBaseline = (data: { camera_id: string; zone_id?: string; version: string; user?: string }) =>
   api.post('/baseline/activate-baseline', data).then(u)

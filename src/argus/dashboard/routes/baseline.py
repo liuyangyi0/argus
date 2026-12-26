@@ -166,7 +166,7 @@ def baseline_collections_json(request: Request):
     rows: list[dict] = []
 
     for cam_dir in sorted(baselines_dir.iterdir()):
-        if not cam_dir.is_dir():
+        if not cam_dir.is_dir() or cam_dir.name == "_groups":
             continue
         camera_id = cam_dir.name
         for zone_dir in sorted(cam_dir.iterdir()):
@@ -181,7 +181,7 @@ def baseline_collections_json(request: Request):
             for version_dir in sorted(zone_dir.iterdir()):
                 if not version_dir.is_dir():
                     continue
-                if version_dir.name in {"__pycache__"}:
+                if version_dir.name in {"__pycache__", "false_positives"}:
                     continue
                 meta = _read_capture_meta(version_dir)
                 image_count = _count_version_images(version_dir)
@@ -228,7 +228,7 @@ def baseline_collections_json(request: Request):
 def collections_activate(
     request: Request, camera_id: str, zone_id: str, version: str,
 ):
-    """Set a version as the current baseline (痛点 5)."""
+    """Set a verified baseline version as active and sync ``current.txt`` (痛点 5)."""
     if not require_permission(request, "manage_baselines"):
         return api_forbidden("权限不足")
     if not (_safe_segment(camera_id) and _safe_segment(zone_id) and _safe_segment(version)):
@@ -242,8 +242,28 @@ def collections_activate(
         return api_not_found(f"版本不存在: {camera_id}/{zone_id}/{version}")
     if version.startswith("failed_"):
         return api_validation_error("不能激活失败的采集版本")
-    from argus.anomaly.baseline import BaselineManager
-    bm = BaselineManager(baselines_dir=str(baselines_dir))
+
+    lifecycle = _get_lifecycle(request)
+    if lifecycle is not None:
+        from argus.anomaly.baseline_lifecycle import BaselineLifecycleError
+
+        actor = current_username(request)
+        client_ip = request.client.host if request.client else ""
+        try:
+            lifecycle.activate(
+                camera_id,
+                zone_id,
+                version,
+                user=actor,
+                ip_address=client_ip,
+            )
+        except BaselineLifecycleError as e:
+            return api_validation_error(f"状态转换失败: {e}")
+
+    bm = _get_baseline_manager(request)
+    if bm is None:
+        from argus.anomaly.baseline import BaselineManager
+        bm = BaselineManager(baselines_dir=str(baselines_dir), lifecycle=lifecycle)
     bm.set_current_version(camera_id, zone_id, version)
     return api_success({"camera_id": camera_id, "zone_id": zone_id, "version": version})
 
@@ -252,7 +272,7 @@ def collections_activate(
 def collections_retire(
     request: Request, camera_id: str, zone_id: str, version: str,
 ):
-    """Mark a baseline version as retired via the lifecycle state machine."""
+    """Mark an active baseline version as retired via the lifecycle state machine."""
     if not require_permission(request, "manage_baselines"):
         return api_forbidden("权限不足")
     if not (_safe_segment(camera_id) and _safe_segment(zone_id) and _safe_segment(version)):
@@ -260,10 +280,20 @@ def collections_retire(
     lifecycle = _get_lifecycle(request)
     if lifecycle is None:
         return api_unavailable("baseline lifecycle 未启用")
+    from argus.anomaly.baseline_lifecycle import BaselineLifecycleError
+
+    actor = current_username(request)
+    client_ip = request.client.host if request.client else ""
     try:
-        from argus.storage.models import BaselineState
-        lifecycle.transition(camera_id, zone_id, version, BaselineState.RETIRED)
-    except Exception as e:  # noqa: BLE001
+        lifecycle.retire(
+            camera_id,
+            zone_id,
+            version,
+            user=actor,
+            reason="manual retirement",
+            ip_address=client_ip,
+        )
+    except BaselineLifecycleError as e:
         return api_validation_error(f"状态转换失败: {e}")
     return api_success({"camera_id": camera_id, "zone_id": zone_id, "version": version})
 
@@ -273,7 +303,7 @@ def collections_delete(
     request: Request, camera_id: str, zone_id: str, version: str,
     confirm: bool = False,
 ):
-    """Delete a baseline version directory. Active versions require ``confirm=true``."""
+    """Delete a non-active baseline version directory and its lifecycle record."""
     if not require_permission(request, "manage_baselines"):
         return api_forbidden("权限不足")
     if not (_safe_segment(camera_id) and _safe_segment(zone_id) and _safe_segment(version)):
@@ -285,6 +315,13 @@ def collections_delete(
     target = _resolve_baseline_subdir(baselines_dir, camera_id, zone_id, version, require_dir=True)
     if target is None:
         return api_not_found(f"版本不存在: {camera_id}/{zone_id}/{version}")
+
+    lifecycle = _get_lifecycle(request)
+    if lifecycle is not None:
+        ver_rec = lifecycle.get_version(camera_id, zone_id, version)
+        if ver_rec is not None and ver_rec.state == "active":
+            return api_validation_error("生产中的基线版本不能直接删除，请先退役")
+
     current_marker = target.parent / "current.txt"
     is_active = (
         current_marker.exists() and current_marker.read_text().strip() == version
@@ -296,6 +333,12 @@ def collections_delete(
     shutil.rmtree(target, ignore_errors=False)
     if is_active:
         _reset_current_marker_after_delete(target.parent, version)
+    if lifecycle is not None:
+        actor = current_username(request)
+        client_ip = request.client.host if request.client else ""
+        lifecycle.delete_version(
+            camera_id, zone_id, version, user=actor, ip_address=client_ip,
+        )
     return api_success({"camera_id": camera_id, "zone_id": zone_id, "version": version})
 
 
@@ -867,19 +910,46 @@ async def compare_models_route(request: Request):
     if not old_record.model_path or not new_record.model_path:
         return api_validation_error("模型路径不存在")
 
-    # Find a validation set (prefer new record's baseline)
+    # Find a validation set (resolve actual versioned vNNN/ dir, not zone parent)
     config = request.app.state.config
     if not config:
         return api_unavailable("配置不可用")
     baselines_dir = Path(config.storage.baselines_dir)
-    val_dir = _resolve_baseline_subdir(
-        baselines_dir,
-        new_record.camera_id,
-        new_record.zone_id,
-        require_dir=True,
-    )
+    if not (_safe_segment(str(new_record.camera_id)) and _safe_segment(str(new_record.zone_id))):
+        return api_validation_error("基线路径参数不合法")
+
+    val_dir: Path | None = None
+    record_ver = getattr(new_record, "baseline_version", None)
+    if isinstance(record_ver, str) and record_ver and _safe_segment(record_ver):
+        candidate = _resolve_baseline_subdir(
+            baselines_dir,
+            new_record.camera_id,
+            new_record.zone_id,
+            record_ver,
+            require_dir=True,
+        )
+        if candidate is not None and _count_version_images(candidate) > 0:
+            val_dir = candidate
+
     if val_dir is None:
-        return api_validation_error("验证集目录不存在")
+        zone_dir = _resolve_baseline_subdir(
+            baselines_dir,
+            new_record.camera_id,
+            new_record.zone_id,
+            require_dir=True,
+        )
+        if zone_dir is None:
+            return api_validation_error("验证集目录不存在")
+        from argus.anomaly.baseline import BaselineManager
+
+        bm_lookup = BaselineManager(baselines_dir=str(baselines_dir))
+        resolved_ver = bm_lookup.get_baseline_dir(new_record.camera_id, new_record.zone_id)
+        if resolved_ver.is_dir() and _count_version_images(resolved_ver) > 0:
+            val_dir = resolved_ver
+        elif _count_version_images(zone_dir) > 0:
+            val_dir = zone_dir
+        else:
+            return api_validation_error("验证集为空")
 
     def _run_compare():
         from argus.anomaly.baseline import BaselineManager
@@ -904,6 +974,8 @@ async def compare_models_route(request: Request):
 
     if err is not None:
         return api_validation_error(err)
+    if isinstance(result, dict) and result.get("error"):
+        return api_validation_error(str(result["error"]))
     return api_success(result)
 
 
@@ -1099,11 +1171,38 @@ def _get_baseline_manager(request: Request):
     return None
 
 
+def _resolve_optimize_target(
+    baseline_mgr,
+    camera_id: str,
+    zone_id: str,
+    version: str | None,
+) -> tuple[Path | None, str | None, str | None]:
+    """Resolve and validate the target baseline directory for optimize endpoints.
+
+    Returns ``(baseline_dir, resolved_version, error_kind)`` where ``error_kind``
+    is ``None``, ``"validation"``, or ``"not_found"``.
+    """
+    if version is not None and version != "":
+        if not isinstance(version, str) or not _safe_segment(version):
+            return None, None, "validation"
+        root = Path(baseline_mgr.baselines_dir).resolve()
+        resolved = _resolve_baseline_subdir(
+            root, camera_id, zone_id, version, require_dir=True,
+        )
+        if resolved is None:
+            return None, None, "not_found"
+        return resolved, version, None
+
+    baseline_dir = baseline_mgr.get_baseline_dir(camera_id, zone_id)
+    return baseline_dir, baseline_dir.name, None
+
+
 @router.get("/optimize/preview")
 def optimize_preview(
     request: Request,
     camera_id: str = "",
     zone_id: str = "default",
+    version: str | None = None,
     target_ratio: float = 0.2,
 ):
     """Preview how many images would be kept/moved by optimization."""
@@ -1118,17 +1217,35 @@ def optimize_preview(
     if baseline_mgr is None:
         return api_unavailable("基线管理器不可用")
 
-    baseline_dir = baseline_mgr.get_baseline_dir(camera_id, zone_id)
+    baseline_dir, resolved_version, err_kind = _resolve_optimize_target(
+        baseline_mgr, camera_id, zone_id, version,
+    )
+    if err_kind == "validation":
+        return api_validation_error("基线路径参数不合法")
+    if err_kind == "not_found" or baseline_dir is None or resolved_version is None:
+        return api_not_found("基线版本不存在")
+
+    lifecycle = _get_lifecycle(request)
+    if lifecycle is not None:
+        rec = lifecycle.get_version(camera_id, zone_id, resolved_version)
+        if rec is not None and rec.state in {"active", "retired"}:
+            return api_validation_error("生产中或已退役的基线版本不可优化，请先创建新版本")
+
     all_images = sorted(
         list(baseline_dir.glob("*.png")) + list(baseline_dir.glob("*.jpg"))
     )
     total = len(all_images)
     if total == 0:
-        return api_success({"total": 0, "keep": 0, "move": 0})
+        return api_success({"total": 0, "keep": 0, "move": 0, "version": resolved_version})
 
     target_count = max(30, int(total * target_ratio))
     keep = min(target_count, total)
-    return api_success({"total": total, "keep": keep, "move": total - keep})
+    return api_success({
+        "total": total,
+        "keep": keep,
+        "move": total - keep,
+        "version": resolved_version,
+    })
 
 
 @router.post("/optimize/json")
@@ -1138,9 +1255,10 @@ async def optimize_baseline_json(request: Request):
     Params (JSON body):
         camera_id: str (required)
         zone_id: str (default "default")
+        version: str (optional; defaults to current baseline version)
         target_ratio: float (default 0.2)
 
-    Returns: {"selected": N, "moved": M}
+    Returns: {"selected": N, "moved": M, "version": str, "backup_dir": str}
     """
     if not require_permission(request, "manage_baselines"):
         return api_forbidden("权限不足")
@@ -1154,6 +1272,7 @@ async def optimize_baseline_json(request: Request):
 
     camera_id = data.get("camera_id", "")
     zone_id = data.get("zone_id", "default")
+    version = data.get("version")
     try:
         target_ratio = float(data.get("target_ratio", 0.2))
     except (TypeError, ValueError):
@@ -1170,8 +1289,21 @@ async def optimize_baseline_json(request: Request):
     if baseline_mgr is None:
         return api_unavailable("基线管理器不可用")
 
+    baseline_dir, resolved_version, err_kind = _resolve_optimize_target(
+        baseline_mgr, str(camera_id), str(zone_id), version,
+    )
+    if err_kind == "validation":
+        return api_validation_error("基线路径参数不合法")
+    if err_kind == "not_found" or baseline_dir is None or resolved_version is None:
+        return api_not_found("基线版本不存在")
+
+    lifecycle = _get_lifecycle(request)
+    if lifecycle is not None:
+        rec = lifecycle.get_version(str(camera_id), str(zone_id), resolved_version)
+        if rec is not None and rec.state in {"active", "retired"}:
+            return api_validation_error("生产中或已退役的基线版本不可优化，请先创建新版本")
+
     def _run_optimize():
-        baseline_dir = baseline_mgr.get_baseline_dir(camera_id, zone_id)
         all_images = sorted(
             list(baseline_dir.glob("*.png")) + list(baseline_dir.glob("*.jpg"))
         )
@@ -1187,6 +1319,15 @@ async def optimize_baseline_json(request: Request):
             if img_path not in selected_set:
                 shutil.move(str(img_path), str(backup_dir / img_path.name))
                 moved += 1
+        if lifecycle is not None:
+            rec = lifecycle.get_version(str(camera_id), str(zone_id), resolved_version)
+            if rec is not None:
+                lifecycle.register_version(
+                    camera_id=str(camera_id),
+                    zone_id=str(zone_id),
+                    version=resolved_version,
+                    image_count=len(selected),
+                )
         return len(selected), moved, backup_dir.name
 
     outcome = await asyncio.to_thread(_run_optimize)
@@ -1199,6 +1340,7 @@ async def optimize_baseline_json(request: Request):
         "baseline.optimized",
         camera_id=camera_id,
         zone_id=zone_id,
+        version=resolved_version,
         selected=selected_count,
         moved=moved,
     )
@@ -1211,12 +1353,13 @@ async def optimize_baseline_json(request: Request):
             user=current_username(request),
             action="optimize_baseline",
             target_type="baseline",
-            target_id=f"{camera_id}/{zone_id}",
+            target_id=f"{camera_id}/{zone_id}/{resolved_version}",
             detail=f"保留 {selected_count} 张, 移除 {moved} 张",
             ip_address=client_ip,
         )
 
     return api_success({
+        "version": resolved_version,
         "selected": selected_count,
         "moved": moved,
         "backup_dir": backup_name,
@@ -1428,8 +1571,11 @@ async def verify_baseline(request: Request):
         if not isinstance(raw_secondary, str):
             return api_validation_error("verified_by_secondary 必须为字符串")
         verified_by_secondary = raw_secondary.strip() or None
-        if verified_by_secondary is not None and verified_by_secondary == verified_by:
-            return api_validation_error("双人复核人不能与主审批人相同")
+        if verified_by_secondary is not None:
+            if len(verified_by_secondary) > 100:
+                return api_validation_error("双人复核人名称长度不能超过 100 字符")
+            if verified_by_secondary.lower() == verified_by.strip().lower():
+                return api_validation_error("双人复核人不能与主审批人相同")
 
     if not camera_id or not version:
         return api_validation_error("camera_id and version are required")
@@ -1493,6 +1639,14 @@ async def activate_baseline(request: Request):
             user=actor,
             ip_address=client_ip,
         )
+        baseline_mgr = _get_baseline_manager(request)
+        if baseline_mgr is not None:
+            await asyncio.to_thread(
+                baseline_mgr.set_current_version,
+                camera_id,
+                zone_id,
+                version,
+            )
         return api_success({"version": record.to_dict()})
     except Exception as e:
         return api_validation_error(str(e))
