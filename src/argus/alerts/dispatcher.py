@@ -314,7 +314,7 @@ class AlertDispatcher:
 
         # Channel 2: Webhook (non-blocking, queued to background thread, with circuit breaker DET-009)
         if self._config.webhook.enabled:
-            if self._circuit_breaker.allow_request():
+            if self._circuit_breaker.can_request():
                 payload = self._alert_to_dict(
                     alert, snapshot_path, heatmap_path, evidence_unavailable,
                 )
@@ -797,6 +797,8 @@ class AlertDispatcher:
             self._circuit_breaker.record_success()
 
         def send_with_cb(payload: dict) -> None:
+            if not self._config.webhook.enabled or not self._config.webhook.url:
+                return
             if not self._circuit_breaker.allow_request():
                 logger.warning(
                     "dispatch.circuit_open_in_worker",

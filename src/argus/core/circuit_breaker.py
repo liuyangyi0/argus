@@ -62,6 +62,22 @@ class CircuitBreaker:
         with self._lock:
             return self._failure_count
 
+    def can_request(self) -> bool:
+        """Check queue admission without reserving a half-open probe.
+
+        The sender must still call allow_request() immediately before delivery.
+        """
+        with self._lock:
+            if self._state == CircuitState.CLOSED:
+                return True
+            if self._state == CircuitState.OPEN:
+                return (
+                    self._config.half_open_max_attempts > 0
+                    and time.monotonic() - self._last_failure_time
+                    >= self._config.recovery_timeout_seconds
+                )
+            return self._half_open_attempts < self._config.half_open_max_attempts
+
     def allow_request(self) -> bool:
         """Check if a request should be allowed through."""
         with self._lock:
