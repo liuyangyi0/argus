@@ -4,7 +4,8 @@ import json
 
 import pytest
 
-from scripts.audit_fast_pressure import audit, main
+from scripts.audit_fast_pressure import _pass_inventory, _score_passes, audit, main
+from scripts.check_fast_pass_regression import FIXTURE
 
 
 @pytest.fixture
@@ -97,6 +98,51 @@ def test_guard_cannot_issue_detection(sample):
     data["result.json"]["fast_alerts"] = 1
     with pytest.raises(ValueError, match="alert attribution"):
         write()
+
+
+def test_primary_gate_rejects_unrelated_source(sample, tmp_path, capsys):
+    _, write = sample
+    write()
+    with pytest.raises(SystemExit) as exc:
+        main([str(tmp_path), "--fps", "10", "--check-fast-passes"])
+    assert exc.value.code == 2
+    assert "wrong full-length" in capsys.readouterr().err
+
+
+def test_full_primary_inventory_keeps_deadlines_and_alignment():
+    fixture = json.loads(FIXTURE.read_bytes())
+    inventory = _pass_inventory(fixture["source"], fixture["frames"])
+    items, deadlines, truth, _ = inventory
+    # Only the first notification at a matching source frame counts.
+    rows = {i: dict(i=i, end=i / 60 + .025, fast_called=True, shift=[0, 0],
+                    scene="stable", alerts=[]) for i in truth}
+    for p in items:
+        i = deadlines[p["id"]]
+        box = p["boxes_by_frame"][str(i)]
+        rows[i]["alerts"] = [dict(alert_id=p["id"], detection_type="projectile",
+                                   detected_objects=[{"bbox": box}])]
+    summary = _score_passes(rows.values(), inventory, 60)
+    assert summary["passed"] and summary["on_time"] == summary["matched"] == 34
+    assert summary["processed_truth_frames"] == 336
+    p = items[0]
+    first = deadlines[p["id"]]
+    assert summary["passes"][0]["delay_ms"] == round((first - p["start"]) * 1000 / 60 + 25, 3)
+    rows[first]["shift"] = [600, 0]
+    changed = _score_passes(rows.values(), inventory, 60)
+    assert changed["matched"] == 33 and not changed["passed"]
+    del rows[first]
+    later = min(i for i in map(int, p["boxes_by_frame"]) if i > first)
+    rows[later]["alerts"] = [dict(alert_id="late", detection_type="projectile",
+                                  detected_objects=[{"bbox": p["boxes_by_frame"][str(later)]}])]
+    changed = _score_passes(rows.values(), inventory, 60)
+    assert changed["processed_truth_frames"] == 335
+    assert changed["matched"] == 34 and changed["on_time"] == 33 and not changed["passed"]
+    assert changed["passes"][0]["status"] == "late"
+    rows[later]["alerts"][0]["score_eligible"] = False
+    assert _score_passes(rows.values(), inventory, 60)["matched"] == 33
+    rows[later]["alerts"][0]["alert_id"] = items[1]["id"]
+    with pytest.raises(ValueError, match="alert ID"):
+        _score_passes(rows.values(), inventory, 60)
 
 
 @pytest.mark.parametrize("file,index,field,value", [

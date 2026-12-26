@@ -68,7 +68,84 @@ def _resources(path, elapsed):
     }
 
 
-def audit(folder: Path, *, fps: float = 60) -> dict:
+def _pass_inventory(source, frame_count):
+    if __package__:
+        from .check_fast_pass_regression import FIXTURE
+    else:  # python scripts/audit_fast_pressure.py
+        from check_fast_pass_regression import FIXTURE
+
+    fixture = json.loads(FIXTURE.read_bytes())
+    baseline = json.loads(FIXTURE.with_name("all_pass_baseline.json").read_bytes())
+    items, deadlines = fixture["passes"], baseline["first_match"]
+    _check(source == fixture["source"] == baseline["source"] and frame_count == fixture["frames"],
+           "wrong full-length fast pass recording")
+    _check(len(items) == len(deadlines) == 34 and {p["id"] for p in items} == deadlines.keys(),
+           "incomplete primary baseline")
+    truth = set()
+    for p in items:
+        frames = {int(k) for k in p["boxes_by_frame"]}
+        _check(frames and min(frames) == p["start"] and max(frames) == p["end"]
+               and deadlines[p["id"]] in frames and not frames.intersection(truth),
+               "invalid primary trajectory")
+        truth.update(frames)
+    _check(len(truth) == 336, "incomplete primary annotations")
+    return items, deadlines, truth, fixture["fps"]
+
+
+def _score_passes(rows, inventory, fps):
+    """Re-use the primary position gate on the original full-resolution timeline."""
+    from argus.validation.spatial_review import _box, _eligible, _vector
+
+    if __package__:
+        from .check_fast_pass_regression import MIN_IOU, _match
+    else:
+        from check_fast_pass_regression import MIN_IOU, _match
+
+    items, deadlines, truth, _ = inventory
+    # A missing frame is a gap. Keep the original deadline and never interpolate
+    # or advance the onset to the first frame surviving queue overflow.
+    diagnostics = dict.fromkeys(truth, {"reason": "missing"})
+    alerts, ends, seen = {}, {}, set()
+    for row in rows:
+        i = row["i"]
+        for a in row["alerts"]:
+            uid = a["alert_id"]
+            _check(isinstance(uid, str) and uid.strip() and uid not in seen,
+                   f"invalid alert ID at {i}")
+            seen.add(uid)
+        if i not in truth:
+            continue
+        ends[i] = row["end"]
+        _check(_vector(row["shift"], 2), f"invalid alignment at {i}")
+        valid = row["fast_called"] and row["scene"] == "stable" and _eligible(row)
+        diagnostics[i] = dict(alignment=row["shift"], reason=not valid, shadow="")
+        alerts[i] = []
+        for a in row["alerts"]:
+            objects = a["detected_objects"]
+            _check(isinstance(objects, list) and all(isinstance(o, dict) for o in objects),
+                   f"invalid objects at {i}")
+            boxes = [o["bbox"] for o in objects if "bbox" in o and _eligible(o)]
+            _check(all(_box(b) for b in boxes), f"invalid box at {i}")
+            if _eligible(a):
+                alerts[i].append(dict(id=a["alert_id"], type=a["detection_type"], boxes=boxes))
+
+    passes, delays = [], []
+    for p in items:
+        result = _match(dict(p, first_match=deadlines[p["id"]]), diagnostics, alerts)
+        first = result["first_match"]
+        result.pop("alert_id")
+        result["delay_ms"] = None
+        if first is not None:
+            result["delay_ms"] = round((ends[first] - p["start"] / fps) * 1000, 3)
+            delays.append(result["delay_ms"])
+        passes.append(result)
+    on_time = sum(p["status"] == "retained" for p in passes)
+    return dict(passed=on_time == len(items), matched=len(delays), on_time=on_time,
+                total=len(items), processed_truth_frames=len(ends), minimum_iou=MIN_IOU,
+                event_delay_ms=_quantiles(delays) if delays else None, passes=passes)
+
+
+def audit(folder: Path, *, fps: float = 60, check_fast_passes: bool = False) -> dict:
     """Validate one pressure run, keeping losses separate from observable latency."""
     _check(_finite(fps) and fps > 0, "invalid rate")
     meta = json.loads((folder / "result.json").read_bytes())
@@ -100,6 +177,8 @@ def audit(folder: Path, *, fps: float = 60) -> dict:
     )
     lost = set(missing)
     stream = _read(folder / "timings.jsonl")
+    inventory = _pass_inventory(identity["video_sha256"], n) if check_fast_passes else None
+    scoring_rows = []
     last = read_end = 0.0
     calls = notifications = 0
     phases = {k: [] for k in (
@@ -141,6 +220,12 @@ def audit(folder: Path, *, fps: float = 60) -> dict:
                f"incorrect alert attribution at {i}")
         calls += r["fast_called"]
         notifications += len(r["alerts"])
+        if inventory is not None:
+            _, _, truth, media_rate = inventory
+            _check(_finite(r["media_pts"]) and abs(r["media_pts"] - i / media_rate) < 1e-6,
+                   f"wrong source clock at {i}")
+            if i in truth or r["alerts"]:
+                scoring_rows.append(r)
         # Partition ready-to-start time. Never double-count overlapping
         # preparation and processing of the previous frame.
         phases["worker_wait"].append(1000 * (pre - read_end))
@@ -168,7 +253,7 @@ def audit(folder: Path, *, fps: float = 60) -> dict:
         gpu_times.append(1000 * (end - start))
     _check(len(gpu_times) == meta["cuda_calls"] > 0 and meta["cuda_views"] == 28 * len(gpu_times)
            and prior >= last - 0.2, "missing CUDA workload")
-    return {
+    report = {
         "run": folder.name,
         **identity,
         "inputs": n,
@@ -188,6 +273,9 @@ def audit(folder: Path, *, fps: float = 60) -> dict:
         "host": _resources(folder / "resource.jsonl", last),
         "milliseconds": {name: _quantiles(v) for name, v in phases.items()},
     }
+    if inventory is not None:
+        report["primary"] = _score_passes(scoring_rows, inventory, fps)
+    return report
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -195,16 +283,23 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("runs", nargs="+", type=Path)
     parser.add_argument("--fps", type=float, default=60)
     parser.add_argument(
+        "--check-fast-passes", action="store_true",
+        help="Require all 34 original full-resolution passes by their frozen deadlines.",
+    )
+    parser.add_argument(
         "--fail-on-drop", action="store_true",
         help="Keep the JSON report but return status 1 if any run lost frames.",
     )
     args = parser.parse_args(argv)
     try:
-        results = [audit(d, fps=args.fps) for d in args.runs]
+        results = [audit(d, fps=args.fps, check_fast_passes=args.check_fast_passes)
+                   for d in args.runs]
         print(json.dumps(results, indent=2, allow_nan=False))
     except (OSError, TypeError, ValueError, KeyError, IndexError) as exc:
         parser.error(str(exc))
-    return int(args.fail_on_drop and any(row["loss_count"] for row in results))
+    return int(any((args.fail_on_drop and row["loss_count"])
+                   or (args.check_fast_passes and not row["primary"]["passed"])
+                   for row in results))
 
 
 if __name__ == "__main__":
