@@ -79,8 +79,12 @@ def _fast(path, row, audited, truth):
     for p, t in zip(audited["primary"]["passes"], truth, strict=True):
         _require(p["id"] == t["id"], "unexpected baseline order")
         frames = set(map(int, t["boxes_by_frame"]))
+        before = range(max(0, min(frames) - 15), min(frames))
+        after = range(max(frames) + 1, min(len(published), max(frames) + 16))
         labels.append(dict(tag=row["tag"], event=p["id"], annotated=len(frames),
-                           dropped=len(frames & dropped), deadline=p["baseline"],
+                           dropped=len(frames & dropped),
+                           dropped_before_15=len(dropped.intersection(before)),
+                           dropped_after_15=len(dropped.intersection(after)), deadline=p["baseline"],
                            first_match=p["first_match"], status=p["status"], delay_ms=p["delay_ms"]))
     _require(sum(r["annotated"] - r["dropped"] for r in labels) == row["truth_frames"],
              "incorrect annotation coverage")

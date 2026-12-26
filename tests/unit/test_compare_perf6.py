@@ -230,6 +230,7 @@ def test_export_retains_failed_runs_and_raw_evidence(tmp_path, export_trials):
     assert len(passes) == len(rows) == 3 * 34
     assert sum(int(r["annotated"]) for r in rows) == 3 * 336
     assert all(int(r["dropped"]) == 0 for r in rows)
+    assert all(r["dropped_before_15"] == r["dropped_after_15"] == "0" for r in rows)
     lost, hit, late = (passes[t, "0"] for t in ("C1", "S1", "S2"))
     assert lost["status"] == "lost" and lost["first_match"] == lost["delay_ms"] == ""
     assert hit["status"] == "retained" and hit["first_match"] == hit["deadline"] == "2"
@@ -242,6 +243,21 @@ def test_export_retains_failed_runs_and_raw_evidence(tmp_path, export_trials):
         path = compare_perf6._directory(tmp_path, *key)
         for name in ("result.json", "timings.jsonl"):
             assert runs[path.name][name] == hashlib.sha256((path / name).read_bytes()).hexdigest()
+
+
+def test_annotation_context_excludes_the_annotated_interval(tmp_path, export_trials):
+    cases, _ = export_trials
+    raw = cases["C1", "pressure"]
+    folder = compare_perf6._directory(tmp_path, "C1", "pressure")
+    _write(folder, {"result.json": {"dropped": [4, 5, 19, 20, 22, 23, 37, 38]}})
+    item = dict(id="a", baseline=20, first_match=None, status="lost", delay_ms=None)
+    rows = export_perf6._fast(
+        folder, dict(tag="C1", missed=["a"], late=[], truth_frames=1),
+        dict(prediction_coverage_pct=99, primary=dict(passes=[item])),
+        [dict(id="a", boxes_by_frame={"20": [], "21": [], "22": []})],
+    )
+    assert len(raw["published.json"]) > 38
+    assert rows[0]["dropped"] == rows[0]["dropped_before_15"] == rows[0]["dropped_after_15"] == 2
 
 
 def test_export_invalid_last_run_leaves_no_partial_report(tmp_path, export_trials):
