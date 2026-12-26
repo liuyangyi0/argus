@@ -8,6 +8,7 @@ from pathlib import Path
 import structlog
 from sqlalchemy import create_engine, event as sa_event, func as sa_func, inspect as sa_inspect, select, text, update
 from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.orm.attributes import flag_modified
 
 from argus.storage.models import (
     AlertRecord,
@@ -875,6 +876,19 @@ class Database:
             session.commit()
             return True
 
+    @staticmethod
+    def _set_alert_status(record: AlertRecord, status: str) -> None:
+        """Write the disposition as a unit before serializing its outbox event."""
+        record.workflow_status = status
+        if status in ("investigating", "resolved", "closed"):
+            return  # Administrative transitions preserve the reviewer's decision.
+        record.acknowledged = status in ("acknowledged", "confirmed_anomaly")
+        record.false_positive = status == "false_positive"
+        # Two operators may have read the same initial flags. Otherwise the ORM
+        # omits unchanged False values and their updates can leave both flags set.
+        for name in ("workflow_status", "acknowledged", "false_positive"):
+            flag_modified(record, name)
+
     def acknowledge_alert(self, alert_id: str, acknowledged_by: str) -> bool:
         """Mark an alert as acknowledged."""
         with self.get_session() as session:
@@ -883,9 +897,8 @@ class Database:
             )
             if record is None:
                 return False
-            record.acknowledged = True
+            self._set_alert_status(record, AlertWorkflowStatus.ACKNOWLEDGED.value)
             record.acknowledged_by = acknowledged_by
-            record.workflow_status = AlertWorkflowStatus.ACKNOWLEDGED.value
             self._append_alert_outbox(session, record, "acknowledged")
             session.commit()
             return True
@@ -898,8 +911,7 @@ class Database:
             )
             if record is None:
                 return False
-            record.false_positive = True
-            record.workflow_status = AlertWorkflowStatus.FALSE_POSITIVE.value
+            self._set_alert_status(record, AlertWorkflowStatus.FALSE_POSITIVE.value)
             if notes:
                 record.notes = notes
             self._append_alert_outbox(session, record, "false_positive")
@@ -923,17 +935,13 @@ class Database:
             )
             if record is None:
                 return False
-            record.workflow_status = workflow_status
+            self._set_alert_status(record, workflow_status)
             if notes:
                 record.notes = notes
             if assigned_to:
                 record.assigned_to = assigned_to
             if workflow_status in ("resolved", "closed"):
                 record.resolved_at = datetime.now(timezone.utc)
-            if workflow_status == "false_positive":
-                record.false_positive = True
-            if workflow_status == "acknowledged":
-                record.acknowledged = True
             self._append_alert_outbox(session, record, "workflow_changed")
             session.commit()
             return True
