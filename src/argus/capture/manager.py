@@ -953,8 +953,24 @@ class CameraManager:
 
     def stop_camera(self, camera_id: str) -> None:
         """Invalidate pending starts and retain resources until cleanup is confirmed."""
+        self._stop_camera_if_current(camera_id)
+
+    def _stop_camera_if_current(
+        self, camera_id: str, *, watchdog_target: tuple[threading.Thread, int] | None = None,
+    ) -> bool:
+        """Claim cleanup atomically, rejecting a superseded watchdog observation."""
         with self._lock:
             self._ensure_lifecycle_state()
+            if watchdog_target is not None:
+                observed_thread, generation = watchdog_target
+                if (
+                    self._watchdog_stop.is_set() or self._stop_event.is_set()
+                    or self._threads.get(camera_id) is not observed_thread
+                    or self._camera_generations.get(camera_id, 0) != generation
+                    or camera_id in self._stopping_cameras
+                    or observed_thread.is_alive()
+                ):
+                    return False
             self._camera_generations[camera_id] = self._camera_generations.get(camera_id, 0) + 1
             if camera_id in self._stopping_cameras:
                 raise RuntimeError(f"camera {camera_id} stop is already in progress")
@@ -1053,6 +1069,7 @@ class CameraManager:
             self._broadcast_camera_and_wall(camera_id)
         if failures:
             raise RuntimeError(f"camera {camera_id} cleanup incomplete: " + "; ".join(failures))
+        return True
 
     def restart_camera(self, camera_id: str) -> bool:
         """Restart only if no later stop superseded this restart's generation."""
@@ -3698,12 +3715,16 @@ class CameraManager:
                 break
 
             with self._lock:
+                self._ensure_lifecycle_state()
                 dead_cameras = [
-                    cam_id for cam_id, thread in self._threads.items()
+                    (cam_id, thread, self._camera_generations.get(cam_id, 0))
+                    for cam_id, thread in self._threads.items()
                     if not thread.is_alive()
                 ]
 
-            for camera_id in dead_cameras:
+            for camera_id, thread, generation in dead_cameras:
+                if self._watchdog_stop.is_set() or self._stop_event.is_set():
+                    return
                 logger.warning(
                     "watchdog.thread_dead",
                     camera_id=camera_id,
@@ -3712,15 +3733,17 @@ class CameraManager:
                 # Dead threads still own capture/model cleanup. Retire them
                 # through the same retryable path used by explicit stops.
                 try:
-                    with self._lock:
-                        self._ensure_lifecycle_state()
-                        generation = self._camera_generations.get(camera_id, 0)
-                    self.stop_camera(camera_id)
+                    if not self._stop_camera_if_current(
+                        camera_id, watchdog_target=(thread, generation),
+                    ):
+                        continue
                 except Exception as exc:
                     logger.error("watchdog.cleanup_failed", camera_id=camera_id, error=str(exc))
                     continue
 
                 # Attempt restart
+                if self._watchdog_stop.is_set() or self._stop_event.is_set():
+                    return
                 cam_config = next(
                     (c for c in self._cameras if c.camera_id == camera_id), None
                 )
