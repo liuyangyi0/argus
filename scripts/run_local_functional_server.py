@@ -14,12 +14,31 @@ import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
-from run_local_functional_tests import FunctionalGuard, NoModelEngines
-
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def _prepare_config(data: Path, port: int):
+    from argus.config.schema import ArgusConfig, AuthConfig, CameraConfig, DashboardConfig, StorageConfig
+
+    storage = StorageConfig(**{
+        name: data / name.removesuffix("_dir")
+        for name in StorageConfig.model_fields if name.endswith("_dir")
+    }, database_url=f"sqlite:///{(data / 'functional.db').as_posix()}")
+    config = ArgusConfig(
+        auth=AuthConfig(enabled=True, api_token="isolated-local-functional-tests-only"),
+        dashboard=DashboardConfig(host="127.0.0.1", port=port, go2rtc_enabled=False),
+        storage=storage,
+        cameras=[CameraConfig(camera_id="local-camera", name="本机普通功能测试相机（未连接）",
+                              protocol="file", source="disabled-no-source-video")],
+    )
+    config.cameras[0].scene_guard.profiles_dir = str(data / "scene_profiles")
+    config.feedback.validation_dir = data / "validation"
+    return config
+
+
 def main() -> None:
+    from run_local_functional_tests import FunctionalGuard, NoModelEngines
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=18080)
     args = parser.parse_args()
@@ -34,7 +53,6 @@ def main() -> None:
 
     from argus.capture.manager import CameraManager
     from argus.config.loader import save_config
-    from argus.config.schema import ArgusConfig, AuthConfig, CameraConfig, DashboardConfig, StorageConfig
     from argus.core.health import HealthMonitor
     from argus.dashboard.api_response import api_unavailable
     from argus.dashboard.app import create_app
@@ -45,21 +63,11 @@ def main() -> None:
     output = ROOT / ".local-validation"
     output.mkdir(exist_ok=True)
     data = Path(tempfile.mkdtemp(prefix="dashboard-", dir=output))
-    storage = StorageConfig(**{
-        name: data / name.removesuffix("_dir")
-        for name in StorageConfig.model_fields if name.endswith("_dir")
-    }, database_url=f"sqlite:///{(data / 'functional.db').as_posix()}")
-    for name in StorageConfig.model_fields:
+    config = _prepare_config(data, args.port)
+    storage = config.storage
+    for name in type(storage).model_fields:
         if name.endswith("_dir"):
             getattr(storage, name).mkdir(parents=True, exist_ok=True)
-    config = ArgusConfig(
-        auth=AuthConfig(enabled=True, api_token="isolated-local-functional-tests-only"),
-        dashboard=DashboardConfig(host="127.0.0.1", port=args.port, go2rtc_enabled=False),
-        storage=storage,
-        cameras=[CameraConfig(camera_id="local-camera", name="本机普通功能测试相机（未连接）",
-                              protocol="file", source="disabled-no-source-video")],
-    )
-    config.cameras[0].scene_guard.profiles_dir = str(data / "scene_profiles")
     config_path = data / "config.yaml"
     save_config(config, config_path)
     db = Database(storage.database_url)

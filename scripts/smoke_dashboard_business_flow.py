@@ -537,6 +537,7 @@ def _prepare_runtime_config(
     config.storage.model_packages_dir = work_dir / "model_packages"
     config.storage.alerts_dir = work_dir / "alerts"
     config.storage.inference_records_dir = work_dir / "inference_records"
+    config.feedback.validation_dir = work_dir / "validation"
     config.models.yolo_path = camera.person_filter.model_name
     config.models.anomalib_model_dir = work_dir / "models"
     config.models.anomalib_export_dir = work_dir / "exports"

@@ -991,13 +991,14 @@ def _prepare_config(
     config.storage.model_packages_dir = work_dir / "model_packages"
     config.storage.alerts_dir = work_dir / "alerts"
     config.storage.inference_records_dir = work_dir / "inference_records"
+    config.feedback.validation_dir = work_dir / "validation"
 
     if config.cameras:
         camera = config.cameras[0].model_copy(deep=True)
     else:
         from argus.config.schema import CameraConfig
 
-        camera = CameraConfig(camera_id="dev_cam", name="Dev Camera")
+        camera = CameraConfig(camera_id=camera_id, name="Dev Camera", protocol=protocol, source=source)
     camera.camera_id = camera_id
     camera.name = camera_name or (
         "Dev smoke camera" if camera_source is None else "Hardware smoke camera"
