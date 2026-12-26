@@ -8,11 +8,14 @@ replacement instead of opening another reader.
 
 from __future__ import annotations
 
+import errno
 import threading
 import time
 import uuid
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, replace
+
+import cv2
 
 from argus.capture.base import CaptureAdapter
 from argus.capture.camera import CameraState, FrameData
@@ -23,6 +26,21 @@ from argus.capture.frame_hub import (
     SubscriptionMode,
 )
 from argus.core.frame_identity import build_frame_identity
+
+
+def _retryable_read_error(exc: OSError | EOFError | cv2.error) -> bool:
+    """Restrict retries to transport failures and corrupt input from the reader."""
+    if isinstance(exc, cv2.error):
+        # Generic videoio failures can be uncoded. Allocation, argument and
+        # assertion failures must still leave the source failed for inspection.
+        return exc.code in (None, cv2.Error.StsError, cv2.Error.StsParseError)
+    if isinstance(exc, (EOFError, ConnectionError, TimeoutError)):
+        return True
+    return exc.errno in (
+        None, errno.EIO, errno.EINTR, errno.EAGAIN, errno.ENODEV, errno.ENXIO,
+        errno.ETIMEDOUT, errno.ENETRESET, errno.ENETDOWN, errno.ENETUNREACH,
+        errno.ENOTCONN, errno.EHOSTUNREACH,
+    ) and not isinstance(exc, (PermissionError, FileNotFoundError, IsADirectoryError))
 
 
 def create_source_capture(config, *, source_declared: str, stream_id: str | None = None):
@@ -294,17 +312,21 @@ class CameraSourceRuntime:
                         self._error = error
                 return False
 
-    def request_reconnect(self) -> None:
+    def request_reconnect(self) -> bool:
+        """Return whether the live reader accepted the request."""
         with self._lock:
             if self._state not in ("running", "waiting_source"):
-                return
+                return False
             self._state = "waiting_source"
             self.hub.invalidate()
             self._reconnect_event.set()
+            return True
 
-    def _replace_capture(self, generation: int) -> bool:
+    def _replace_capture(self, generation: int, *, recovering_read: bool = False) -> bool:
         """Runs only on the source reader, never concurrently with another read."""
         with self._lock:
+            if generation != self._generation or self._stop_event.is_set():
+                return False
             self._state = "waiting_source"
             self.hub.invalidate()
             self._reconnect_event.set()
@@ -351,9 +373,14 @@ class CameraSourceRuntime:
                 self._epoch += 1
                 self.hub.activate(self._session, self._epoch)
                 self._state = "running"
-                self._error = None
-                self._reconnect_attempts = 0
-                self._reconnect_delay = self._reconnect_initial_delay
+                if recovering_read:
+                    # A working open followed by another read exception must
+                    # not grant a fresh retry budget indefinitely.
+                    self._reconnect_delay = min(delay * 2, 60.0)
+                else:
+                    self._error = None
+                    self._reconnect_attempts = 0
+                    self._reconnect_delay = self._reconnect_initial_delay
                 self._reconnect_event.clear()
             return True
         except Exception as exc:
@@ -366,16 +393,28 @@ class CameraSourceRuntime:
         return self._stop_event.wait(delay)
 
     def _read_loop(self, generation: int) -> None:
+        recovering_read = False
         try:
             while not self._stop_event.is_set():
                 with self._lock:
                     capture = self._capture
                     token = self.source_token
                 if capture is None or not capture.state.connected or self._reconnect_event.is_set():
-                    if not self._replace_capture(generation):
+                    if not self._replace_capture(generation, recovering_read=recovering_read):
                         break
                     continue
-                frame = capture.read()
+                try:
+                    frame = capture.read()
+                except (OSError, EOFError, cv2.error) as exc:
+                    with self._lock:
+                        if generation != self._generation or self._stop_event.is_set():
+                            break
+                        if not _retryable_read_error(exc):
+                            raise
+                        self._error = f"source read failed: {exc}"
+                        recovering_read = True
+                        self.request_reconnect()
+                    continue
                 with self._lock:
                     if generation != self._generation or self._stop_event.is_set():
                         break
@@ -400,6 +439,11 @@ class CameraSourceRuntime:
                         ))
                         if self.hub.publish(frame):
                             self._frames_published += 1
+                            if recovering_read:
+                                self._error = None
+                                self._reconnect_attempts = 0
+                                self._reconnect_delay = self._reconnect_initial_delay
+                                recovering_read = False
                     elif not capture.state.connected:
                         self._state = "waiting_source"
                         self.hub.invalidate()

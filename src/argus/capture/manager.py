@@ -1996,8 +1996,7 @@ class CameraManager:
         """Request capture reconnect through a public manager operation."""
         source = getattr(self, "_sources", {}).get(camera_id)
         if source is not None:
-            source.request_reconnect()
-            return True
+            return source.request_reconnect() is not False
         pipeline = self._pipelines.get(camera_id)
         if pipeline is None:
             return False
