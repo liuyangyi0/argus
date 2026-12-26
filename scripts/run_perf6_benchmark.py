@@ -37,8 +37,10 @@ def _preflight(root, jobs, profile):
     required = {"prep.py", "matched6.py", "launch6.py", "ai6.py", "sched5.py",
                 "pressure6_run.py", "office6_run.py", "perf6_frames.py", "perf6_load.py",
                 "perf6_process.py", "perf6_scene.py", "candidate-manifest.json"}
-    if profile == "sustained":
+    if profile in ("sustained", "focused"):
         required.add("perf6_sustained.py")
+    if profile == "focused":
+        required.add("perf6_focus.py")
     missing = sorted(x for x in required if not (root / x).is_file())
     if missing:
         raise ValueError(f"missing frozen-lab dependencies: {missing}")
@@ -57,7 +59,10 @@ def _child(job, tags, profile):
     expected = dict(plan([job[:-2]]))
     if expected.get(job) != tags:
         raise ValueError("wrong trial tags")
-    if profile == "sustained":
+    if profile == "focused" and job.startswith("S"):
+        import perf6_focus
+        sys.modules["perf6_load"] = perf6_focus
+    elif profile in ("sustained", "focused"):
         import perf6_sustained
         sys.modules["perf6_load"] = perf6_sustained
     script = "matched6.py" if job.startswith("C") else "launch6.py"
@@ -91,14 +96,23 @@ def run(root, labels, profile, cores):
                         or result["args"]["tag"] != tag or stress["cores"] != cores
                         or stress["duty"] != 1 or ("isolation" in result) != job.startswith("S")
                         or (profile == "standard" and "workload" in stress)
-                        or (profile == "sustained" and stress.get("workload") != "numpy-sin-f64")):
+                        or (profile != "standard" and stress.get("workload") != "numpy-sin-f64")):
                     raise RuntimeError(f"incomplete or mismatched job {tag}")
+                if profile == "focused" and job.startswith("S"):
+                    evidence = json.loads((path / "focus.json").read_bytes())
+                    if (evidence["fast_pid"] != result["isolation"]["fast_pid"]
+                            or evidence["load_pid"] != stress["pid"]
+                            or not all(evidence[k] is True for k in (
+                                "active_verified", "gc_restored", "normal_restored", "complete",
+                            ))):
+                        raise RuntimeError(f"incomplete focus restoration for {tag}")
             print("DONE", job, flush=True)
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--profile", choices=["standard", "sustained"], default="standard")
+    parser.add_argument("--profile", choices=["standard", "sustained", "focused"], default="standard",
+                        help="focused changes scheduling and GC only in the split fast parent")
     parser.add_argument("--cores", type=int, choices=[5, 6], default=6)
     parser.add_argument("--child", help=argparse.SUPPRESS)
     parser.add_argument("labels", nargs="+")

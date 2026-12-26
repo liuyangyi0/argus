@@ -91,21 +91,29 @@ def _simulate(cmd, *, cwd, env, stdout, stderr, check, corrupt=None):
         if job.startswith("S"):
             result["isolation"] = dict(fast_pid=101, ai_pid=102)
         stress = dict(cores=int(env["LAB_CORES"]), duty=1.0)
-        if cmd[cmd.index("--profile") + 1] == "sustained":
+        profile = cmd[cmd.index("--profile") + 1]
+        if profile in ("sustained", "focused"):
             stress["workload"] = "numpy-sin-f64"
+        if profile == "focused":
+            stress["pid"] = 103
         if corrupt:
             corrupt(result, stress)
         folder = cwd / tag
         folder.mkdir()
         (folder / "result.json").write_text(json.dumps(result), encoding="utf8")
         (folder / "stress-plan.json").write_text(json.dumps(stress), encoding="utf8")
+        if profile == "focused" and job.startswith("S"):
+            evidence = dict(fast_pid=101, load_pid=103, active_verified=True, gc_restored=True,
+                            normal_restored=True, complete=True)
+            (folder / "focus.json").write_text(json.dumps(evidence), encoding="utf8")
 
 
-@pytest.mark.parametrize("profile,cores", [("standard", 6), ("sustained", 5)])
+@pytest.mark.parametrize("profile,cores", [("standard", 6), ("sustained", 5), ("focused", 6)])
 def test_each_child_follows_its_own_preparation_and_manifest(lab, runner, profile, cores):
     args = []
-    if profile == "sustained":
+    if profile in ("sustained", "focused"):
         (lab / "perf6_sustained.py").touch()
+        (lab / "perf6_focus.py").touch()
         args = ["--profile", profile, "--cores", str(cores)]
     runner.side_effect = _simulate
     bench.main([*args, "C1", "S2"])
@@ -185,16 +193,41 @@ def test_child_rejects_wrong_tags_before_adapter_import(lab, job, tags):
         bench.main(["--child", job, *tags])
 
 
-@pytest.mark.parametrize("profile", ["standard", "sustained"])
+@pytest.mark.parametrize("profile", ["standard", "sustained", "focused"])
 @pytest.mark.parametrize("label,adapter", [("C1", "matched6.py"), ("S1", "launch6.py")])
 def test_child_selects_profile_and_original_adapter(lab, monkeypatch, profile, label, adapter):
     standard, sustained = object(), object()
+    focused = object()
+    monkeypatch.setitem(sys.modules, "perf6_focus", focused)
     monkeypatch.setitem(sys.modules, "perf6_load", standard)
     monkeypatch.setitem(sys.modules, "perf6_sustained", sustained)
     monkeypatch.setattr(sys, "argv", [bench.__file__])
     bench.runpy.run_path.side_effect = None
     job, tags = bench.plan([label])[1]
     bench.main(["--profile", profile, "--child", job, *tags])
-    assert sys.modules["perf6_load"] is (sustained if profile == "sustained" else standard)
+    expected = sustained if profile != "standard" else standard
+    if label == "S1" and profile == "focused":
+        expected = focused
+    assert sys.modules["perf6_load"] is expected
     assert sys.argv == [adapter, *tags]
     bench.runpy.run_path.assert_called_once_with(adapter, run_name="__main__")
+
+
+@pytest.mark.parametrize("key", ["fast_pid", "load_pid", "active_verified", "normal_restored",
+                                 "gc_restored", "complete"])
+def test_focus_requires_restoration_evidence(lab, runner, key):
+    for filename in ("perf6_focus.py", "perf6_sustained.py"):
+        (lab / filename).touch()
+
+    def simulate(*args, **kwargs):
+        _simulate(*args, **kwargs)
+        evidence = lab / "postnextS1_0" / "focus.json"
+        if evidence.exists():
+            report = json.loads(evidence.read_bytes())
+            report[key] = False
+            evidence.write_text(json.dumps(report), encoding="utf8")
+
+    runner.side_effect = simulate
+    with pytest.raises(RuntimeError, match="restoration"):
+        bench.main(["--profile", "focused", "S1"])
+    assert runner.call_count == 2
