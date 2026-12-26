@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from scripts.audit_scheduled_replay import audit, compare, main
+from scripts.audit_scheduled_replay import _repeat_failures, audit, compare, main
 from scripts.perf5_schedule import PtsScheduler
 
 
@@ -52,6 +52,39 @@ def replay(tmp_path):
         return folder
 
     return write, meta, fast, slow, pub
+
+
+def test_repeat_gate_preserves_report_and_requires_each_source(replay, capsys):
+    write, meta, *_ = replay
+    a, b = str(write("a")), str(write("b"))
+    assert main([a, b, "--require-stable"]) == 0
+    assert json.loads(capsys.readouterr().out)["failures"] == []
+    assert main([a, b, "--normal-regression"]) == 1
+    assert "missing normal" in json.loads(capsys.readouterr().out)["failures"][0]
+    meta["video_sha256"] = "c" * 64
+    assert main([a, b, str(write("c")), "--require-stable"]) == 1
+    result = json.loads(capsys.readouterr().out)
+    assert len(result["runs"]) == 3 and len(result["failures"]) == 1
+    with pytest.raises(SystemExit) as err:
+        main([a, a, "--require-stable"])
+    assert err.value.code == 2
+
+
+@pytest.mark.parametrize("key", ["slow_indices", "cuda_indices", "dropped", "period_s",
+                                 "missing_ticks", "overflow", "groups", "notifications",
+                                 "fast_notifications", "slow_notifications"])
+def test_regression_must_not_be_offset_by_other_runs(replay, key):
+    write, *_ = replay
+    a, b = audit(write("a")), audit(write("b"))
+    base = dict(a, run="control", schedule=None)
+    assert not _repeat_failures([base, a, b], require_baseline=True)
+    if key.endswith("_indices"):
+        b[key] = b[key][1:]
+    elif key in ("period_s", "missing_ticks", "overflow"):
+        b["schedule"][key] += 1
+    else:
+        b[key] += 1
+    assert _repeat_failures([base, a, b], require_baseline=True)
 
 
 def test_schedule_matches_real_producer_and_separates_groups(replay, capsys):

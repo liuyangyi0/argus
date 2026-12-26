@@ -203,17 +203,67 @@ def compare(folders: list[Path]) -> dict:
     return dict(runs=runs, comparisons=comparisons)
 
 
+def _repeat_failures(runs: list[dict], *, require_baseline: bool) -> list[str]:
+    """Treat each source/model independently. An easier clip cannot offset a regression."""
+    errors = []
+    groups = {}
+    for r in runs:
+        key = (r["source_sha256"].lower(), r["model_sha256"].lower())
+        groups.setdefault(key, []).append(r)
+    for group in groups.values():
+        scheduled = [r for r in group if r["schedule"] is not None]
+        baselines = [r for r in group if r["schedule"] is None]
+        if len(scheduled) < 2:
+            errors.append(f"{group[0]['run']}: need two scheduled replays per source and model")
+            continue
+        if require_baseline and not baselines:
+            errors.append(f"{group[0]['run']}: missing normal reference replay")
+        first = scheduled[0]
+        for r in scheduled:
+            tag, stats = r["run"], r["schedule"]
+            if r["dropped"] or stats["overflow"] or stats["missing_ticks"]:
+                errors.append(f"{tag}: incomplete frame or tick coverage")
+            if (r["capacity"] != first["capacity"] or
+                    any(stats[k] != first["schedule"][k]
+                        for k in ("capacity", "period_s", "skip_initial"))):
+                errors.append(f"{tag}: schedule changed")
+            for lane in ("slow", "cuda"):
+                if r[lane + "_indices"] != first[lane + "_indices"]:
+                    errors.append(f"{tag}: {lane} frame selection changed")
+            if require_baseline:
+                for key in ("notifications", "groups", "fast_notifications", "slow_notifications"):
+                    if any(r[key] > base[key] for base in baselines):
+                        errors.append(f"{tag}: {key} increased against normal reference")
+    return errors
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("runs", type=Path, nargs="+")
     parser.add_argument("--fail-on-drop", action="store_true",
                         help="Return 1 for fast drops or scheduled FIFO overflows, keeping JSON.")
+    parser.add_argument("--require-stable", action="store_true",
+                        help="Check repeated scheduled runs for complete coverage and identical "
+                             "slow and CUDA frame selections per recording and model.")
+    parser.add_argument("--normal-regression", action="store_true",
+                        help="Also require an unscheduled reference for each known-negative "
+                             "recording with no increase in notifications or event groups.")
     args = parser.parse_args(argv)
     try:
+        strict = args.require_stable or args.normal_regression
+        if strict:
+            _require(len({p.resolve() for p in args.runs}) == len(args.runs),
+                     "duplicate replay directory")
         result = compare(args.runs)
+        if strict:
+            result["failures"] = _repeat_failures(
+                result["runs"], require_baseline=args.normal_regression,
+            )
         print(json.dumps(result, indent=2, allow_nan=False))
     except (OSError, ValueError, OverflowError, IndexError, KeyError, TypeError) as error:
         parser.error(str(error))
+    if result.get("failures"):
+        return 1
     return int(args.fail_on_drop and any(
         r["dropped"] or (r["schedule"] or {}).get("overflow") for r in result["runs"]
     ))
