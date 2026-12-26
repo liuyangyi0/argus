@@ -6,6 +6,7 @@ import argparse
 import base64
 import hashlib
 import json
+import math
 from html import escape
 from pathlib import Path
 
@@ -23,8 +24,8 @@ NORMAL_FRAMES = 54_000
 WIDTH, HEIGHT = 1920, 1080
 
 
-def _snapshots(video, source, indices):
-    """Decode the ten original frames once. Keep all RGB pixels for zooming."""
+def _snapshots(video, source, regions):
+    """Read each frame once. Keep full representative frames and lossless alert crops."""
     with video.open("rb") as file:
         if hashlib.file_digest(file, "sha256").hexdigest() != source:
             raise ValueError("source hash mismatch")
@@ -33,14 +34,14 @@ def _snapshots(video, source, indices):
         if not (cap.isOpened() and cap.get(cv2.CAP_PROP_FRAME_COUNT) == score.STATIC_FRAMES
                 and abs(cap.get(cv2.CAP_PROP_FPS) - score.FPS) < 0.001):
             raise ValueError("unexpected video metadata")
-        for i in indices:
+        for i, (x, y, w, h) in regions.items():
             if not cap.set(cv2.CAP_PROP_POS_FRAMES, i):
                 raise ValueError(f"cannot seek to frame {i}")
             ok, frame = cap.read()
             if not (ok and frame.shape == (HEIGHT, WIDTH, 3)
                     and cap.get(cv2.CAP_PROP_POS_FRAMES) == i + 1):
                 raise ValueError(f"missing or misplaced frame {i}")
-            ok, png = cv2.imencode(".png", frame)
+            ok, png = cv2.imencode(".png", frame[y:y + h, x:x + w])
             if not ok:
                 raise ValueError(f"cannot encode frame {i}")
             yield base64.b64encode(png).decode("ascii")
@@ -48,14 +49,21 @@ def _snapshots(video, source, indices):
         cap.release()
 
 
-def _window(box):
-    """Clamp a 4:3 zoom around the coarse reference, equally for both versions."""
-    left, top, right, bottom = box
-    unit = min(HEIGHT / 3, max(44, (right - left) * 0.4, (bottom - top) * 0.5))
-    w, h = 4 * unit, 3 * unit
-    x = min(WIDTH - w, max(0, (left + right - w) / 2))
-    y = min(HEIGHT - h, max(0, (top + bottom - h) / 2))
-    return f"{x:g} {y:g} {w:g} {h:g}"
+def _region(boxes):
+    """Zoom around all supplied boxes, preserving original frame coordinates."""
+    left = min(b[0] for b in boxes)
+    top = min(b[1] for b in boxes)
+    right = max(b[2] for b in boxes)
+    bottom = max(b[3] for b in boxes)
+    unit = math.ceil(max(44, (right - left) * 0.4, (bottom - top) * 0.5))
+    w, h = min(WIDTH, 4 * unit), min(HEIGHT, 3 * unit)
+    x = min(WIDTH - w, max(0, round((left + right - w) / 2)))
+    y = min(HEIGHT - h, max(0, round((top + bottom - h) / 2)))
+    return x, y, w, h
+
+
+def _window(boxes):
+    return " ".join(map(str, _region(boxes)))
 
 
 def _rect(box, kind):
@@ -64,7 +72,24 @@ def _rect(box, kind):
             f'height="{bottom-y}" fill="none" vector-effect="non-scaling-stroke"/>')
 
 
-def _panel(name, e, rows):
+def _alerts(event, samples):
+    """Resolve the exact issuing track. Another box on this frame cannot substitute."""
+    for kind, label in (("first", "窗内首报"), ("early", "同轨提前告警")):
+        i = event[kind + "_alert"]
+        if i is None:
+            continue
+        track = event[kind + "_track"]
+        rows = [r for r in samples[i] if r["track"] == track and r["alert"]]
+        if len(rows) != 1:
+            raise ValueError(f"missing or ambiguous issuing track {track} at frame {i}")
+        box = rows[0]["box"]
+        iou = score._iou(event["target"], box)
+        if iou != event[kind + "_iou"]:
+            raise ValueError(f"alert box changed at frame {i}")
+        yield label, i, track, box, iou
+
+
+def _panel(name, e, rows, alerts):
     target = e["target"]
     matches = sorted(((score._iou(target, r["box"]), r["box"]) for r in rows), reverse=True)
     overlap = [(v, b) for v, b in matches if v > 0]
@@ -72,16 +97,25 @@ def _panel(name, e, rows):
     boxes = "".join(_rect(b, "candidate") for _, b in overlap)
     notice = "未命中"
     if e["hit"]:
-        notice = f'第 {e["first_alert"]} 帧，距窗起点 {e["delay_s"]:.2f} 秒'
+        notice = f'距窗起点 {e["delay_s"]:.2f} 秒'
     early = "无"
     if e["early_alert"] is not None:
-        early = (f'第 {e["early_alert"]} 帧，提前 {-e["early_delay_s"]:.2f} 秒'
-                 f'，当时 IoU {e["early_iou"]:.3f}')
+        early = f'提前 {-e["early_delay_s"]:.2f} 秒'
+    figures = []
+    for label, i, track, box, iou in alerts:
+        figures.append(f"""<figure><figcaption><b>{label} · 第 {i} 帧</b>
+<small>轨迹 {track} · 参考 IoU {iou:.3f}</small></figcaption>
+<svg viewBox="{_window([target, box])}" role="img" aria-label="{e['id']} {name}{label} 第 {i} 帧">
+<use href="#img-{i}"/>{_rect(box, 'candidate')}{_rect(target, 'truth')}</svg></figure>""")
+    coverage = (f"{e['issued_frames']} / {e['issued_possible']} 帧"
+                if e.get("issued_possible") else "无匹配告警")
     return f"""<section><h3>{name}<small>{best}</small></h3>
-<svg viewBox="{_window(target)}" role="img" aria-label="{e['id']} {name}代表帧">
-<use href="#img-{e['id']}"/>{boxes}{_rect(target, 'truth')}</svg>
+<svg viewBox="{_window([target])}" role="img" aria-label="{e['id']} {name}代表帧">
+<use href="#img-{e['representative']}"/>{boxes}{_rect(target, 'truth')}</svg>
 <dl><dt>窗内定位</dt><dd>{e['matched_frames']} / {e['end'] - e['start'] + 1} 帧</dd>
-<dt>窗内首报</dt><dd>{notice}</dd><dt>同轨提前告警</dt><dd>{early}</dd></dl></section>"""
+<dt>窗内首报</dt><dd>{notice}</dd><dt>同轨提前告警</dt><dd>{early}</dd>
+<dt>发报后同轨覆盖</dt><dd>{coverage}</dd></dl>
+{''.join(figures)}</section>"""
 
 
 def _summary(label, data, normal):
@@ -100,7 +134,8 @@ color:#163243;font:16px/1.65 system-ui,"Microsoft YaHei",sans-serif}h1,h2,h3,p,d
 h1{font-size:1.65rem}h2{font-size:1.12rem}small,p,dl,summary{font-size:.88rem}
 article,header{padding:18px 24px;margin:20px auto;background:white;border:1px solid #d7e1e8;
 border-radius:14px;break-inside:avoid}a,summary{color:#005e75;cursor:pointer}
-nav a{display:inline-block;margin:0 .95em .3em 0}h3{display:flex;align-items:baseline;
+nav a{display:inline-block;margin:0 .95em .3em 0}figure{margin:12px 0 0}figcaption{font-size:.9rem;
+margin-bottom:5px}h3,figcaption{display:flex;flex-wrap:wrap;align-items:baseline;
 justify-content:space-between}small{font-weight:400;color:#446076}table{width:100%;
 border-collapse:collapse;font-size:.9rem}td,th{border-bottom:1px solid #d7e1e8;text-align:left;
 padding:.55rem .4rem}tr:first-child th{background:#eef4f7}
@@ -111,9 +146,12 @@ dl{display:grid;grid-template-columns:auto 1fr;gap:4px 12px}dt{color:#4b6476}dd{
 @media(max-width:680px){body{margin:10px auto;padding:0 7px}header,article{padding:12px}
 .grid{grid-template-columns:1fr;gap:6px}table{font-size:.75rem}td,th{padding:5px 2px}}
 </style><body><header id="top"><h1>静态物品定位与首报复核</h1>
-<p>按原始录像时钟逐帧核对。青色虚线是人工粗标框，橙色实线是该帧与粗标框相交的候选框。
-两侧使用同一张代表帧。窗内首报单独按告警发生帧的单框 IoU ≥ 0.30 判定。</p>
-<p>提前告警按窗内定位成功的同一轨迹单列，可能与其他轨迹的窗内首报并存。时间差相对标注窗起点计算。</p>
+<p>灰度对照使用大面积亮度变化候选，实验分支加入色度和原分辨率小物品候选。两者使用相同的 GPU 特征。</p>
+<p>上图为同一代表帧，橙色实线标出相交候选框。下图取自实际发报帧，只标出发报轨迹的检测框。
+青色虚线沿用代表帧的人工粗标框，在其他帧中仅作位置参考。录像没有逐帧人工标注。</p>
+<p>窗内首报按告警发生帧的单框 IoU ≥ 0.30 判定。同轨提前告警单列，可能与其他轨迹的窗内首报并存。
+时间差相对标注窗起点计算。发报后同轨覆盖只看首个发报框也达到门槛的轨迹，
+从发报帧和窗起点中较晚的一帧算到窗尾。正常片只统计静态分支。</p>
 <table><tr><th>版本</th><th>窗内定位</th><th>窗内首报</th><th>玻璃窗内首报</th>
 <th>提前告警</th><th>正常片误报</th></tr>"""
 
@@ -124,7 +162,7 @@ def render(video, groups, baseline, candidate, output, normal_baseline=None, nor
     if output.exists():
         raise FileExistsError(output)
     labels = json.loads(groups.read_bytes())
-    versions = ("优化前", "优化后")
+    versions = ("灰度对照", "实验分支")
     traces = (baseline, candidate)
     reports = [score.score_static(path, groups) for path in traces]
     normals = [score.score_normal(path, NORMAL_FRAMES) if path else None
@@ -134,28 +172,47 @@ def render(video, groups, baseline, candidate, output, normal_baseline=None, nor
     if not all(type(i) is int and e["start"] <= i <= e["end"]
                for i, e in zip(frames, events, strict=True)):
         raise ValueError("representative frame outside annotation window")
-    samples = []
-    for path in traces:
+    samples, notices = [], []
+    zooms = {}
+    for path, report in zip(traces, reports, strict=True):
+        wanted = set(frames)
+        for e in report["events"]:
+            wanted.update((e["first_alert"], e["early_alert"]))
         with path.open(encoding="utf-8-sig") as file:
-            samples.append({i: json.loads(line)["rows"] for i, line in enumerate(file) if i in frames})
+            rows = {i: json.loads(line)["rows"] for i, line in enumerate(file) if i in wanted}
+        samples.append(rows)
+        issued = [list(_alerts(e, rows)) for e in report["events"]]
+        notices.append(issued)
+        for event, items in zip(report["events"], issued, strict=True):
+            for _, i, _, box, _ in items:
+                zooms.setdefault(i, []).extend((event["target"], box))
     summary = "".join(_summary(*row) for row in zip(versions, reports, normals, strict=True))
     nav = "".join(f'<a href="#{e["id"]}">{e["id"]}</a>' for e in events)
+    regions = {i: _region(boxes) for i, boxes in zooms.items()}
+    regions.update(dict.fromkeys(frames, (0, 0, WIDTH, HEIGHT)))
+    regions = dict(sorted(regions.items()))
+    images = _snapshots(video, labels["source"], regions)
+    definitions = []
+    for (i, (x, y, w, h)), png in zip(regions.items(), images, strict=True):
+        definitions.append(f'<image id="img-{i}" x="{x}" y="{y}" width="{w}" height="{h}" '
+                           f'href="data:image/png;base64,{png}"/>')
     cards = []
-    images = _snapshots(video, labels["source"], frames)
-    for j, (e, png) in enumerate(zip(events, images, strict=True)):
+    for j, e in enumerate(events):
         key, i = e["id"], frames[j]
-        panels = "".join(_panel(name, r["events"][j], rows[i])
-                         for name, r, rows in zip(versions, reports, samples, strict=True))
+        panels = "".join(_panel(name, dict(r["events"][j], representative=i), rows[i], issued[j])
+                         for name, r, rows, issued in zip(
+                             versions, reports, samples, notices, strict=True))
         material = "玻璃区域" if e["glass50"] else "其他区域"
         cards.append(f"""<article id="{key}"><h2>{key} · {escape(e['description'])}</h2>
 <small>{material} · 标注窗 {e['start']}–{e['end']} 帧 · 代表帧 {i}</small>
-<svg width="0" height="0" aria-hidden="true"><defs>
-<image id="img-{key}" width="{WIDTH}" height="{HEIGHT}" href="data:image/png;base64,{png}"/>
-</defs></svg><div class="grid">{panels}</div>
-<details><summary>查看完整原帧</summary><svg viewBox="0 0 {WIDTH} {HEIGHT}">
-<use href="#img-{key}"/></svg></details><a href="#top">回到总览</a></article>""")
+<div class="grid">{panels}</div>
+<details><summary>查看第 {i} 帧完整原图</summary><svg viewBox="0 0 {WIDTH} {HEIGHT}">
+<use href="#img-{i}"/></svg></details><a href="#top">回到总览</a></article>""")
     with output.open("x", encoding="utf8") as file:
         file.write(_HEADER + summary + "</table><nav>" + nav + "</nav></header>")
+        file.write('<svg width="0" height="0" aria-hidden="true"><defs>')
+        file.writelines(definitions)
+        file.write("</defs></svg>")
         file.writelines(cards)
         file.write("</body></html>")
 

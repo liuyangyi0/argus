@@ -57,12 +57,16 @@ def test_complete_static_trace_preserves_timing_and_single_box_rule(tmp_path):
     a, b, c, _, _, f, _, h, j, _ = result["events"]
     assert a["first_iou"] == 0.3 and a["first_alert"] == 100 and a["delay_s"] == 0
     assert (a["best_iou"], a["best_frame"], a["matched_frames"]) == (1, 101, 3)
+    assert (a["issued_frames"], a["issued_frames50"], a["issued_possible"]) == (2, 1, 31)
     assert b["located"] and not b["hit"] and b["early_alert"] is None
+    assert b["issued_alert"] is None
     assert c["best_iou"] == 0.25 and not c["located"]
     assert f["hit"] and f["delay_s"] == 1
     assert not h["located"]
     assert (j["early_alert"], j["early_track"], j["early_delay_s"]) == (870, 10, -1)
     assert j["first_alert"] is None and not j["hit"] and j["matched_frames"] == 2
+    assert (j["issued_alert"], j["issued_track"], j["issued_frames"]) == (870, 10, 2)
+    assert j["issued_possible"] == 31
 
 
 def test_normal_cli_counts_two_alerts_in_one_frame(tmp_path, capsys):

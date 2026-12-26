@@ -51,6 +51,8 @@ def _events(groups_path):
             best_iou=0.0, best_frame=None, best_track=None, best_box=None,
             hit=False, first_alert=None, first_track=None, first_iou=None, delay_s=None,
             early_alert=None, early_track=None, early_delay_s=None, early_iou=None,
+            issued_alert=None, issued_track=None, issued_iou=None,
+            issued_frames=0, issued_frames50=0, issued_possible=0,
         ))
     return result
 
@@ -71,12 +73,23 @@ def _observe(event, i, row, alerts):
     # An already-alerted track can still cover the object throughout the window.
     if track in alerts:
         frame, old_box = alerts[track]
+        initial_iou = _iou(old_box, event["target"])
+        # A separate diagnostic. The actual issuing box and the continuing
+        # track must both match. Do not let another track fill gaps afterwards.
+        if initial_iou >= MIN_IOU:
+            if event["issued_alert"] is None or frame < event["issued_alert"]:
+                event.update(issued_alert=frame, issued_track=track, issued_iou=initial_iou,
+                             issued_frames=0, issued_frames50=0,
+                             issued_possible=event["end"] - max(frame, event["start"]) + 1)
+            if track == event["issued_track"]:
+                event["issued_frames"] += 1
+                event["issued_frames50"] += int(iou >= .50)
         if frame < event["start"] and (
             event["early_alert"] is None or frame < event["early_alert"]
         ):
             event.update(early_alert=frame, early_track=track,
                          early_delay_s=round((frame - event["start"]) / FPS, 4),
-                         early_iou=_iou(old_box, event["target"]))
+                         early_iou=initial_iou)
     return True
 
 

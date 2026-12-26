@@ -29,6 +29,8 @@ UNIT_SUITES = {
         perf5_features perf5_graph perf5_priority perf5_reference
         perf6_ai perf6_frames perf6_load perf6_process perf6_scene audit_perf6
         compare_perf6 perf6_sustained perf6_focus perf6_partition run_perf6_benchmark
+        quality_static_candidates quality_static_decision quality_static_confirm
+        quality_static_score quality_static_review quality_static_finalize
     """.split(),
     "platform": """
         analysis_task_storage analysis_tasks_api analysis_task_runtime frame_hub task_guidance
