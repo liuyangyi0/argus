@@ -25,7 +25,7 @@ UNIT_SUITES = {
         temporal_foreground_equivalence persistent_observations
         webhook_halfopen_dispatch alert_disposition_consistency labeling_training_scope
         smoke_validation_isolation rc1_acceptance audit_split_replay audit_fast_pressure
-        perf5_motion perf5_orb perf5_schedule audit_scheduled_replay
+        perf5_motion perf5_orb perf5_resize perf5_schedule audit_scheduled_replay
     """.split(),
     "platform": """
         analysis_task_storage analysis_tasks_api analysis_task_runtime frame_hub task_guidance
