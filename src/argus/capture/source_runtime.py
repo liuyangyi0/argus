@@ -593,6 +593,13 @@ class SourceCaptureView:
         self._name = name
         self._timeout = timeout
         self._subscription = source_runtime.subscribe(name)
+        self._subscription_lock = threading.Lock()
+        self._view_id = uuid.uuid4().hex
+        self._subscription_generation = 1
+        self._prior_delivered = 0
+        self._prior_dropped = 0
+        self._paused_at: int | None = None
+        self._paused_dropped = 0
 
     @property
     def camera_id(self) -> str:
@@ -613,10 +620,51 @@ class SourceCaptureView:
     def runtime_status(self) -> dict:
         return self._source_runtime.runtime_status()
 
+    def subscription_stats(self) -> dict:
+        """Count queue overwrites across this view's subscriptions, never frame-ID gaps.
+
+        A source reconnect keeps the subscription. A new pipeline owns a new
+        view and starts its own totals. Clearing stale frames on epoch changes
+        is not queue overflow. Pause attribution uses the time of eviction.
+        """
+        with self._subscription_lock:
+            status = self._subscription.status
+            dropped = self._prior_dropped + status.dropped_frames
+            paused = self._paused_dropped
+            if self._paused_at is not None:
+                paused += dropped - self._paused_at
+            return {
+                "view_id": self._view_id,
+                "generation": self._subscription_generation,
+                "mode": status.mode,
+                "capacity": status.capacity,
+                "queued": status.queued,
+                "closed": status.closed,
+                "paused": self._paused_at is not None,
+                "delivered_frames": self._prior_delivered + status.delivered_frames,
+                "dropped_frames": dropped - paused,
+                "paused_dropped_frames": paused,
+            }
+
+    def set_subscription_paused(self, paused: bool) -> None:
+        """Keep intentional pauses out of active detection drop totals."""
+        with self._subscription_lock:
+            dropped = self._prior_dropped + self._subscription.status.dropped_frames
+            if paused and self._paused_at is None:
+                self._paused_at = dropped
+            elif not paused and self._paused_at is not None:
+                self._paused_dropped += dropped - self._paused_at
+                self._paused_at = None
+
     def connect(self) -> bool:
         # Source lifecycle is owned by CameraManager, not task initialization.
-        if self._subscription.status.closed:
-            self._subscription = self._source_runtime.subscribe(self._name)
+        with self._subscription_lock:
+            old = self._subscription.status
+            if old.closed:
+                self._subscription = self._source_runtime.subscribe(self._name)
+                self._prior_delivered += old.delivered_frames
+                self._prior_dropped += old.dropped_frames
+                self._subscription_generation += 1
         return self.state.connected
 
     def read(self) -> FrameData | None:
@@ -644,7 +692,8 @@ class SourceCaptureView:
         self._source_runtime.configure_frame_identity(**kwargs)
 
     def stop(self) -> None:
-        self._source_runtime.hub.unsubscribe(self._name, subscription=self._subscription)
+        with self._subscription_lock:
+            self._source_runtime.hub.unsubscribe(self._name, subscription=self._subscription)
 
     def stop_capture_thread(self) -> None:
         self.stop()

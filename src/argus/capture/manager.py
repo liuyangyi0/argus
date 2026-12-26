@@ -1098,6 +1098,14 @@ class CameraManager:
         for cam_config in cameras:
             pipeline = pipelines.get(cam_config.camera_id)
             if pipeline:
+                capture_status = (
+                    pipeline.get_capture_status() if hasattr(pipeline, "get_capture_status") else None
+                )
+                subscription = self._subscription_stats(pipeline)
+                if subscription is not None:
+                    # Snapshot with the original pipeline, even if it is
+                    # replaced before this status is serialized.
+                    capture_status = {**(capture_status or {}), "subscription": subscription}
                 statuses.append(CameraStatus(
                     camera_id=cam_config.camera_id,
                     name=cam_config.name,
@@ -1108,11 +1116,7 @@ class CameraManager:
                     ),
                     lifecycle=lifecycle[cam_config.camera_id],
                     stats=pipeline.stats,
-                    capture_status=(
-                        pipeline.get_capture_status()
-                        if hasattr(pipeline, "get_capture_status")
-                        else None
-                    ),
+                    capture_status=capture_status,
                 ))
             else:
                 source = sources.get(cam_config.camera_id)
@@ -1136,8 +1140,20 @@ class CameraManager:
         Route-specific fields such as region labels can still be layered on
         top by the dashboard.
         """
-        with self._bp_lock:
-            dropped = self._frames_dropped.get(status.camera_id, 0)
+        capture_status = status.capture_status
+        subscription = capture_status.get("subscription") if isinstance(capture_status, dict) else None
+        if subscription is None and status.lifecycle is None:
+            # Older callers construct a live status directly, without the
+            # generation-specific snapshot returned by get_status().
+            pipeline = getattr(self, "_pipelines", {}).get(status.camera_id)
+            subscription = self._subscription_stats(pipeline)
+            if subscription is not None:
+                capture_status = {**(capture_status or {}), "subscription": subscription}
+        if isinstance(subscription, dict) and "dropped_frames" in subscription:
+            dropped = subscription["dropped_frames"]
+        else:
+            with self._bp_lock:
+                dropped = self._frames_dropped.get(status.camera_id, 0)
 
         pipeline_mode = self.get_pipeline_mode(status.camera_id)
         if not isinstance(pipeline_mode, str):
@@ -1164,7 +1180,7 @@ class CameraManager:
             "lifecycle": status.lifecycle,
             "pipeline_mode": pipeline_mode,
             "health": health,
-            "capture_status": status.capture_status,
+            "capture_status": capture_status,
             "stats": {
                 "frames_captured": stats.frames_captured,
                 "frames_analyzed": stats.frames_analyzed,
@@ -1309,6 +1325,9 @@ class CameraManager:
             with self._lock:
                 if self._pipelines.get(camera_id) is not pipeline:
                     return False
+                view = getattr(pipeline, "_camera", None)
+                if isinstance(view, SourceCaptureView):
+                    view.set_subscription_paused(not enabled)
                 self._legacy_task_enabled[camera_id] = enabled
         self._broadcast_camera_and_wall(camera_id)
         return True
@@ -2538,10 +2557,15 @@ class CameraManager:
             "samples_collected": status.samples_collected,
         }
 
+    @staticmethod
+    def _subscription_stats(pipeline) -> dict | None:
+        view = getattr(pipeline, "_camera", None)
+        return view.subscription_stats() if isinstance(view, SourceCaptureView) else None
+
     def get_backpressure_stats(self) -> dict[str, dict]:
-        """Get per-camera backpressure statistics."""
+        """Report actual view overwrites, retaining the old fallback for other adapters."""
         with self._bp_lock:
-            return {
+            result = {
                 cam_id: {
                     "pending": self._pending_frames.get(cam_id, 0),
                     "dropped": self._frames_dropped.get(cam_id, 0),
@@ -2549,6 +2573,16 @@ class CameraManager:
                 }
                 for cam_id in [c.camera_id for c in self._cameras]
             }
+        pipelines = getattr(self, "_pipelines", {})
+        for cam_id, stats in result.items():
+            subscription = self._subscription_stats(pipelines.get(cam_id))
+            if subscription is not None:
+                # A skipped poll may coincide with zero, one or many queue
+                # overwrites. Adding the counts would double count some frames.
+                stats["skipped_polls"] = stats["dropped"]
+                stats["dropped"] = subscription["dropped_frames"]
+                stats["subscription"] = subscription
+        return result
 
     def _broadcast_wall_update(self) -> None:
         """Broadcast full wall status to all WebSocket subscribers.
@@ -3310,6 +3344,9 @@ class CameraManager:
                     if self._sources.get(camera_id) is not source_runtime:
                         return False
                     self._legacy_task_locks.setdefault(camera_id, threading.RLock())
+                    view = getattr(pipeline, "_camera", None)
+                    if isinstance(view, SourceCaptureView):
+                        view.set_subscription_paused(not self._legacy_task_enabled.get(camera_id, True))
                     self._threads[camera_id] = thread
                     # Starting under the publication lock prevents stop from
                     # attempting to join a not-yet-started published thread.
