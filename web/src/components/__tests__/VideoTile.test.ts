@@ -81,6 +81,23 @@ describe('VideoTile stream lifecycle & KeepAlive budget release', () => {
     vi.unstubAllGlobals()
   })
 
+  it('distinguishes a busy detector from cumulative drops and hides stale offline counts', async () => {
+    const wrapper = mount(VideoTile, { props: { camera: makeCamera(), layout: '2x2' } })
+    const badge = () => wrapper.find('[role="note"]')
+    expect(badge().exists()).toBe(false)
+    await wrapper.setProps({ camera: makeCamera({ backpressured: true, frames_dropped: 0 }) })
+    expect(badge().text()).toBe('检测繁忙')
+    await wrapper.setProps({ camera: makeCamera({ backpressured: true, frames_dropped: 4 }) })
+    expect(badge().text()).toBe('丢帧 4')
+    expect(badge().attributes('aria-label')).toContain('当前检测队列已满')
+    await wrapper.setProps({ camera: makeCamera({ frames_dropped: 4 }) })
+    expect(badge().attributes('aria-label')).toBe('检测累计丢帧 4 帧')
+    expect(badge().attributes('tabindex')).toBe('0')
+    await wrapper.setProps({ camera: makeCamera({ status: 'offline', frames_dropped: 4 }) })
+    expect(badge().exists()).toBe(false)
+    wrapper.unmount()
+  })
+
   it('stops active stream on KeepAlive deactivation and restarts only when active and intersecting', async () => {
     const show = ref(true)
     const cam = ref(makeCamera())

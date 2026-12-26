@@ -86,6 +86,15 @@ const modelBackendWarning = computed(() => {
 
 // go2rtc WebRTC/MSE player
 const cameraIdRef = computed(() => props.camera.camera_id)
+const dropWarning = computed(() => {
+  const { status, frames_dropped: dropped, backpressured } = props.camera
+  if (status !== 'online') return null
+  if (dropped && dropped > 0) {
+    const detail = backpressured ? '，当前检测队列已满' : ''
+    return { label: `丢帧 ${dropped}`, title: `检测累计丢帧 ${dropped} 帧${detail}` }
+  }
+  return backpressured ? { label: '检测繁忙', title: '当前检测队列已满' } : null
+})
 const _go2rtc = useGo2RTC(cameraIdRef)
 const videoRef = _go2rtc.videoRef
 const mjpegRef = _go2rtc.mjpegRef
@@ -267,9 +276,13 @@ function handleAlertBadgeClick(e: MouseEvent) {
         {{ camera.fps || '--' }} FPS
       </div>
       <!-- Backpressure warning badge -->
-      <Tooltip v-if="camera.frames_dropped && camera.frames_dropped > 0" :title="`丢帧: ${camera.frames_dropped}`">
-        <div class="absolute top-1 left-1 px-1.5 py-px rounded-[3px] text-[10px] text-white pointer-events-none" :class="camera.backpressured ? 'bg-red-500/90 animate-[pulse-red_2s_ease-in-out_infinite]' : 'bg-amber-500/85'">
-          {{ camera.frames_dropped }}
+      <Tooltip v-if="dropWarning" :title="dropWarning.title" :trigger="['hover', 'focus']">
+        <div
+          tabindex="0" role="note" :aria-label="dropWarning.title"
+          class="absolute top-1 left-1 px-1.5 py-px rounded-[3px] text-[11px] font-semibold tabular-nums text-white cursor-help"
+          :class="camera.backpressured ? 'bg-red-800/95' : 'bg-amber-900/95'"
+        >
+          {{ dropWarning.label }}
         </div>
       </Tooltip>
       <div class="absolute bottom-1 left-1 flex flex-col gap-1 pointer-events-none">
