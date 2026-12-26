@@ -13,6 +13,10 @@ from argus.prefilter.trajectory_shadow import _Point, _velocity
 
 _GRID = (480, 270)
 _CLOSE = np.ones((3, 3), np.uint8)
+_TILE_ROWS, _TILE_COLS = 6, 8
+_TILE_H, _TILE_W = _GRID[1] // _TILE_ROWS, _GRID[0] // _TILE_COLS
+_MIN_ACTIVE_TILES = (_TILE_ROWS * _TILE_COLS) // 3 + 1
+_MIN_TILE_PIXELS = (_TILE_H * _TILE_W) // 100 + 1
 
 
 def _extent(values):
@@ -31,12 +35,17 @@ def _foreground(now, history, threshold):
     reference = cv2.max(cv2.min(a, b), cv2.min(cv2.max(a, b), c))
     delta = cv2.absdiff(now, reference)
     raw = (delta > threshold).astype(np.uint8)
-    # Distinguish a local, large object from distributed image changes.
-    tiles = raw.reshape(6, 45, 8, 60).mean(axis=(1, 3))
-    if raw.mean() > 0.05 or np.count_nonzero(tiles > 0.01) > tiles.size // 3:
+    pixels = cv2.countNonZero(raw)
+    if pixels > raw.size // 20:  # Strictly more than 5% breaks the history.
         return None
-    if not raw.any():
+    if pixels < 16:  # Closing cannot create the 16 raw support pixels required below.
         return []
+    # More than a third of tiles above 1% needs at least 17 * 28 changed pixels.
+    if pixels >= _MIN_ACTIVE_TILES * _MIN_TILE_PIXELS:
+        tiles = raw.reshape(_TILE_ROWS, _TILE_H, _TILE_COLS, _TILE_W)
+        counts = tiles.sum(axis=(1, 3), dtype=np.int32)
+        if np.count_nonzero(counts >= _MIN_TILE_PIXELS) >= _MIN_ACTIVE_TILES:
+            return None
     changed = cv2.absdiff(now, history[-1]) > threshold
     mask = cv2.morphologyEx(raw, cv2.MORPH_CLOSE, _CLOSE)
     _, labels, stats, centers = cv2.connectedComponentsWithStats(mask)
