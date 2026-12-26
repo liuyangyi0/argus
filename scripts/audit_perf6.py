@@ -82,6 +82,44 @@ def _stress(folder, iso, elapsed):
                 max_gap_s=round(longest, 4), cpu_s=cpu, mean_logical_cpus=round(cpu / last, 4))
 
 
+def _scheduling(folder, iso, stress):
+    """Check evidence written at context exit, after result.json is published."""
+    focus = folder / "focus.json"
+    parent, child = folder / "partition.json", folder / "ai-partition.json"
+    split = parent.exists() or child.exists()
+    if not focus.exists():
+        _require(not split, "missing focus evidence for CPU partition")
+        return "shared"
+    state = json.loads(focus.read_bytes())
+    load = int(stress["mask"], 16)
+    camera = int(state["fast_mask"], 16)
+    _require(state["fast_pid"] == iso["fast_pid"] and state["load_pid"] == stress["pid"]
+             and int(state["load_mask"], 16) == load and camera > 0 and not (camera & load)
+             and (camera | load).bit_count() == 20 and state["priority_class"] == 0x8000
+             and all(state[k] is True for k in (
+                 "active_verified", "normal_restored", "gc_restored", "complete")),
+             "invalid fast process scheduling or restoration")
+    if not split:
+        return "focused"
+    _require(parent.is_file() and child.is_file(), "incomplete CPU partition logs")
+    parts = json.loads(parent.read_bytes())
+    ai = json.loads(child.read_bytes())
+    fast_mask, ai_mask = int(parts["fast_mask"], 16), int(parts["ai_mask"], 16)
+    _require(parts["fast_pid"] == iso["fast_pid"] and parts["load_pid"] == stress["pid"]
+             and parts["ai_pid"] == ai["ai_pid"] == iso["ai_pid"] and ai["priority_class"] == 0x20
+             and int(parts["load_mask"], 16) == load and int(parts["camera_mask"], 16) == camera
+             and fast_mask > 0 and ai_mask > 0
+             and fast_mask.bit_count() == 6 and ai_mask.bit_count() == 2
+             and not (fast_mask & ai_mask) and (fast_mask | ai_mask) == camera
+             and all(parts[k] == ai[k] for k in (
+                 "fast_mask", "ai_mask", "camera_mask", "load_mask"))
+             and parts["ai_restored"] is True and all(
+                 evidence[k] is True for evidence in (parts, ai)
+                 for k in ("active_verified", "restored", "complete")),
+             "invalid CPU partition or restoration")
+    return "partitioned"
+
+
 def _scene(folder):
     waits, times = [], []
     prefetched = 0
@@ -130,6 +168,7 @@ def audit(folder: Path) -> dict:
     result["isolation"] = iso
     result["fast_elapsed_s"] = meta["fast_elapsed"]
     result["stress"] = _stress(folder, iso, meta["fast_elapsed"])
+    result["scheduling"] = _scheduling(folder, iso, result["stress"])
     result["scene"] = _scene(folder)
     return result
 

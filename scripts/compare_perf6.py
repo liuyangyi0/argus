@@ -69,12 +69,14 @@ def _summary(tag, clip, result):
     )
     if "scene" in result:
         scene = result["scene"]
-        row.update(scene_count=scene["count"], scene_prefetched=scene["prefetched"],
+        row.update(scheduling=result["scheduling"], scene_count=scene["count"],
+                   scene_prefetched=scene["prefetched"],
                    scene_wait_p95_ms=scene["wait_ms"]["p95"],
                    scene_compute_p95_ms=scene["compute_ms"]["p95"])
     if pressure_run:
         p = result["primary"]
         row.update(frame_p95_ms=result["milliseconds"]["frame_delay"]["p95"],
+                   input_late_p95_ms=result["milliseconds"]["input_lateness"]["p95"],
                    serial_mean_ms=result["milliseconds"]["processing"]["mean"],
                    cuda_p95_ms=result["cuda_ms"]["p95"],
                    event_p95_ms=(p["event_delay_ms"] or {}).get("p95"),
@@ -103,7 +105,7 @@ def compare(root: Path, control: str, *candidates: str) -> dict:
              and all(re.fullmatch(r"[A-Za-z0-9]+", t) for t in tags),
              "need distinct control and at least two candidate tags")
     failures, runs, pairs = [], [], []
-    load = model = device = None
+    load = model = device = scheduling = None
     sources = {}
     for clip in ("pressure", "A", "B"):
         folders = [_directory(root, tag, clip) for tag in tags]
@@ -150,6 +152,20 @@ def compare(root: Path, control: str, *candidates: str) -> dict:
                 result = _control(folder, meta, plan, scheduled_result)
             else:
                 result = perf6.audit(folder)
+                if scheduling is None:
+                    scheduling = result["scheduling"]
+                _require(result["scheduling"] == scheduling,
+                         f"{name}: inconsistent candidate scheduling across repeats")
+                manifest = root / (tag + ("-p" if clip == "pressure" else "-o") + ".inputs.json")
+                if manifest.is_file():
+                    settings = json.loads(manifest.read_bytes())
+                    # Earlier shared-core trials have only a command-line record.
+                    if "profile" in settings:
+                        expected = dict(standard="shared", sustained="shared",
+                                        focused="focused", partitioned="partitioned")
+                        _require(expected.get(settings["profile"]) == scheduling
+                                 and settings["cores"] == plan["cores"] and name in settings["tags"],
+                                 f"{name}: inconsistent benchmark manifest")
                 _require(result["isolation"]["mode"] ==
                          ("pressure" if clip == "pressure" else "office"),
                          f"{name}: wrong replay type")

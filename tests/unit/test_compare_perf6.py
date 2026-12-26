@@ -3,7 +3,7 @@
 import json
 
 import pytest
-from test_audit_perf6 import _case, _write
+from test_audit_perf6 import _case, _partitioned_case, _write
 
 from scripts import check_fast_pass_regression, compare_perf6
 
@@ -84,6 +84,24 @@ def test_matrix_uses_control_only_as_reference(tmp_path, trials, capsys):
     # 60 actual detector calls per second, even without drops.
     assert len(result["failures"]) == 2
     assert all("60 fast calls" in f and "C1" not in f for f in result["failures"])
+
+
+def test_missing_evidence_for_declared_partition(tmp_path, trials):
+    _write(tmp_path, {"S1-p.inputs.json": {
+        "tags": ["postnextS1_0"], "profile": "partitioned", "cores": 6,
+    }})
+    with pytest.raises(ValueError, match="benchmark manifest"):
+        compare_perf6.compare(tmp_path, "C1", "S1", "S2")
+
+
+def test_mixed_candidate_scheduling_is_not_a_repeat(tmp_path, trials):
+    cases, update = trials
+    trial = cases["S2", "B"]
+    trial["focus.json"] = _partitioned_case()["focus.json"]
+    trial["focus.json"]["load_pid"] = trial["stress-plan.json"]["pid"]
+    update("S2", "B")
+    with pytest.raises(ValueError, match="inconsistent candidate scheduling"):
+        compare_perf6.compare(tmp_path, "C1", "S1", "S2")
 
 
 def test_reports_all_failures_even_if_totals_unchanged(tmp_path, trials):

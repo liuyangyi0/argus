@@ -73,6 +73,52 @@ def _write(folder, data):
     return folder
 
 
+def _partitioned_case():
+    data = _case()
+    restored = dict(active_verified=True, complete=True, restored=True)
+    masks = dict(load_mask="0xfff", fast_mask="0x3f000", ai_mask="0xc0000", camera_mask="0xff000")
+    data["focus.json"] = dict(fast_pid=11, load_pid=33, priority_class=0x8000, load_mask="0xfff",
+                              fast_mask="0xff000", active_verified=True, complete=True,
+                              normal_restored=True, gc_restored=True)
+    data["partition.json"] = dict(**restored, **masks, fast_pid=11, load_pid=33,
+                                  ai_pid=22, ai_restored=True)
+    data["ai-partition.json"] = dict(**restored, **masks, ai_pid=22, priority_class=0x20)
+    return data
+
+
+def test_audit_scheduling_at_context_exit(tmp_path):
+    trial = _partitioned_case()
+    assert audit_perf6.audit(_write(tmp_path, trial))["scheduling"] == "partitioned"
+    for name in ("partition.json", "ai-partition.json"):
+        (tmp_path / name).unlink()
+    assert audit_perf6.audit(tmp_path)["scheduling"] == "focused"
+    (tmp_path / "focus.json").unlink()
+    assert audit_perf6.audit(tmp_path)["scheduling"] == "shared"
+
+
+@pytest.mark.parametrize("file", ["focus", "partition", "ai-partition"])
+def test_rejects_partial_partition_evidence(tmp_path, file):
+    trial = _partitioned_case()
+    del trial[file + ".json"]
+    with pytest.raises(ValueError):
+        audit_perf6.audit(_write(tmp_path, trial))
+
+
+@pytest.mark.parametrize("file,field,value", [
+    ("focus", "priority_class", 32), ("focus", "normal_restored", 1),
+    ("focus", "gc_restored", False), ("focus", "fast_mask", "0xffff"),
+    ("partition", "fast_pid", 33), ("partition", "load_pid", 22),
+    ("partition", "ai_restored", False), ("partition", "fast_mask", "0xff000"),
+    ("ai-partition", "ai_mask", "0xff000"), ("ai-partition", "ai_pid", 11),
+    ("ai-partition", "priority_class", 32768), ("ai-partition", "restored", False),
+])
+def test_rejects_invalid_partition_evidence(tmp_path, file, field, value):
+    trial = _partitioned_case()
+    trial[file + ".json"][field] = value
+    with pytest.raises(ValueError):
+        audit_perf6.audit(_write(tmp_path, trial))
+
+
 def test_full_office_isolation_and_cuda_selection(tmp_path, capsys):
     data = _case()
     path = _write(tmp_path, data)
