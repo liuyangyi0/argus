@@ -1864,13 +1864,19 @@ class Database:
         label: str | None = None,
         trained_into: str | None = None,
         limit: int = 500,
+        *,
+        zone_id: str | None = None,
+        single_scope: bool = False,
     ) -> list[LabelingQueueRecord]:
-        """Get labeled entries, optionally filtered. Used for incremental training."""
+        """Return oldest labels, optionally selecting one camera/zone before limiting.
+
+        A single-scope training job uses the largest eligible group, breaking
+        ties by the oldest label. Legacy empty zones belong to "default".
+        """
         with self.get_session() as session:
             stmt = (
                 select(LabelingQueueRecord)
                 .where(LabelingQueueRecord.status == LabelingQueueStatus.LABELED)
-                .order_by(LabelingQueueRecord.labeled_at.asc())
             )
             if camera_id:
                 stmt = stmt.where(LabelingQueueRecord.camera_id == camera_id)
@@ -1881,7 +1887,24 @@ class Database:
                     stmt = stmt.where(LabelingQueueRecord.trained_into.is_(None))
                 else:
                     stmt = stmt.where(LabelingQueueRecord.trained_into == trained_into)
-            stmt = stmt.limit(limit)
+            zone = sa_func.coalesce(sa_func.nullif(LabelingQueueRecord.zone_id, ""), "default")
+            if zone_id is not None:
+                stmt = stmt.where(zone == (zone_id or "default"))
+            if single_scope and (not camera_id or zone_id is None):
+                camera = LabelingQueueRecord.camera_id
+                best = (
+                    stmt.with_only_columns(camera, zone.label("zone_id"))
+                    .group_by(camera, zone)
+                    .order_by(
+                        sa_func.count().desc(),
+                        sa_func.min(LabelingQueueRecord.labeled_at),
+                        sa_func.min(LabelingQueueRecord.id),
+                    )
+                    .limit(1)
+                    .subquery()
+                )
+                stmt = stmt.join(best, (camera == best.c.camera_id) & (zone == best.c.zone_id))
+            stmt = stmt.order_by(LabelingQueueRecord.labeled_at, LabelingQueueRecord.id).limit(limit)
             return list(session.scalars(stmt).all())
 
     def mark_labeling_trained(

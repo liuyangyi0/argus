@@ -224,7 +224,8 @@ async def trigger_retrain(
 ) -> JSONResponse:
     """Trigger incremental retraining using accumulated labels.
 
-    Body: {"camera_id": "cam_01", "model_type": "patchcore"} (optional)
+    Body: {"camera_id": "cam_01", "zone_id": "default", "model_type": "patchcore"} (optional)
+    Omitted filters select the largest matching single-camera, single-zone group.
     """
     if not require_permission(request, "manage_training"):
         return api_forbidden("权限不足")
@@ -255,7 +256,9 @@ async def trigger_retrain(
         )
 
     requested_zone = body.get("zone_id")
-    if requested_zone is not None and requested_zone != "":
+    if "zone_id" in body:
+        if requested_zone is None or requested_zone == "":
+            requested_zone = "default"
         if not isinstance(requested_zone, str) or not is_safe_segment(requested_zone):
             return api_validation_error("zone_id 参数不合法")
 
@@ -278,29 +281,35 @@ async def trigger_retrain(
     config = getattr(request.app.state, "config", None)
 
     def _prepare_and_create_job():
-        labeled = db.get_labeled_entries(camera_id=camera_id, trained_into="")
-        if len(labeled) < 5:
-            return "validation", f"标注数量不足: {len(labeled)} 条 (需要 >= 5 条未训练标注)"
+        # The trainer reads one baseline directory. Scope the query before
+        # limiting the batch so older labels from other zones cannot hide it.
+        target_entries = db.get_labeled_entries(
+            camera_id=camera_id, zone_id=requested_zone, trained_into="", single_scope=True,
+        )
+        if len(target_entries) < 5:
+            return (
+                "validation",
+                f"同一摄像头、同一区域未训练标注不足: {len(target_entries)} 条 (需要 >= 5 条)",
+            )
 
-        target_camera = camera_id or (labeled[0].camera_id if labeled else "")
+        target_camera = target_entries[0].camera_id
+        target_zone = target_entries[0].zone_id or "default"
         if not target_camera or not is_safe_segment(target_camera):
             return "validation", "camera_id 参数不合法"
         if config and config.cameras and not any(c.camera_id == target_camera for c in config.cameras):
             return "validation", f"摄像头 '{target_camera}' 在配置中不存在"
-
-        target_zone = requested_zone or (labeled[0].zone_id if labeled else "default") or "default"
         if not is_safe_segment(target_zone):
             return "validation", "zone_id 参数不合法"
 
-        normal_entries = [e for e in labeled if e.label == "normal"]
-        anomaly_entries = [e for e in labeled if e.label == "anomaly"]
+        normal_entries = [e for e in target_entries if e.label == "normal"]
+        anomaly_entries = [e for e in target_entries if e.label == "anomaly"]
 
         copied = 0
         for entry in normal_entries:
             if entry.frame_path and _copy_to_baselines(
                 entry.camera_id,
                 entry.frame_path,
-                entry.zone_id,
+                target_zone,
                 baselines_root=baselines_root,
                 allowed_src_roots=allowed_src_roots,
             ):
@@ -309,7 +318,7 @@ async def trigger_retrain(
         from argus.storage.models import TrainingJobRecord, TrainingJobStatus, TrainingTriggerType
 
         job_id = f"al-{uuid.uuid4().hex[:12]}"
-        entry_ids = [e.id for e in labeled]
+        entry_ids = [e.id for e in target_entries]
         job_hyperparams = dict(hyperparameters)
         job_hyperparams["labeling_entry_ids"] = entry_ids
 
