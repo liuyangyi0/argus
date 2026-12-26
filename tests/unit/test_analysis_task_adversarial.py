@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+import time
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -95,6 +96,9 @@ def _scene_pipeline():
     """Run scene orchestration with a fake geometric decision, never a model."""
     pipeline = DetectionPipeline.__new__(DetectionPipeline)
     pipeline.camera_config = SimpleNamespace(camera_id="cam1", scene_guard=SceneGuardConfig())
+    pipeline._capture_runtime_bound = True
+    pipeline._scene_guard_last_capture = None
+    pipeline._scene_guard_checked_capture = None
     pipeline._scene_guard_lock = threading.RLock()
     pipeline._scene_guard_last_result = None
     pipeline._scene_guard_last_check_frame = 0
@@ -135,6 +139,18 @@ def _scene_pipeline():
     return pipeline
 
 
+def _scene_frame(pipeline):
+    captured = time.monotonic()
+    return SimpleNamespace(
+        frame=pipeline._scene_guard_reference_frame, camera_id="cam1",
+        timestamp=captured, frame_number=1,
+        identity=SimpleNamespace(
+            source_session_id="session", source_epoch=1, frame_index=1,
+            source_frame_index=None, capture_monotonic_ts=captured,
+        ),
+    )
+
+
 @pytest.mark.parametrize("metadata", [
     {}, {"operator_approved": False}, {"operator_approved": 1},
     {"validation_only": True}, {"validation_only": 0},
@@ -153,10 +169,7 @@ def test_managed_scene_never_inherits_permissive_legacy_reference_authority(meta
     # the new managed require_profile evidence must be tightened.
     pipeline.camera_config.scene_guard.require_operator_approved_profile = False
     pipeline.camera_config.scene_guard.require_profile_model_binding = False
-    frame = SimpleNamespace(
-        frame=pipeline._scene_guard_reference_frame, camera_id="cam1",
-        identity=SimpleNamespace(source_session_id="session", source_epoch=1),
-    )
+    frame = _scene_frame(pipeline)
     _, legacy_usable = pipeline._apply_scene_guard(frame.frame, frame, FrameDiagnostics(1, 10, "cam1"))
     assert legacy_usable and pipeline._scene_guard_last_usable
     assert pipeline.get_managed_scene_guard_observation()["reason_code"] == "SCENE_PROFILE_UNAPPROVED"
@@ -169,10 +182,7 @@ def test_managed_scene_never_inherits_permissive_legacy_reference_authority(meta
 
 def test_managed_scene_model_version_change_invalidates_same_artifact_evidence():
     pipeline = _scene_pipeline()
-    frame = SimpleNamespace(
-        frame=pipeline._scene_guard_reference_frame, camera_id="cam1",
-        identity=SimpleNamespace(source_session_id="session", source_epoch=1),
-    )
+    frame = _scene_frame(pipeline)
     pipeline._apply_scene_guard(frame.frame, frame, FrameDiagnostics(1, 10, "cam1"))
     assert pipeline.get_managed_scene_guard_observation()["usable"]
     pipeline._model_version_id = "another-model-with-same-bytes"
@@ -188,10 +198,7 @@ def test_managed_scene_model_version_change_invalidates_same_artifact_evidence()
 ])
 def test_malformed_managed_scene_evidence_is_blocked_without_touching_legacy(invalid):
     pipeline = _scene_pipeline()
-    frame = SimpleNamespace(
-        frame=pipeline._scene_guard_reference_frame, camera_id="cam1",
-        identity=SimpleNamespace(source_session_id="session", source_epoch=1),
-    )
+    frame = _scene_frame(pipeline)
     pipeline._apply_scene_guard(frame.frame, frame, FrameDiagnostics(1, 10, "cam1"))
     assert pipeline.get_managed_scene_guard_observation()["usable"]
     pipeline._managed_scene_evidence.update(invalid)

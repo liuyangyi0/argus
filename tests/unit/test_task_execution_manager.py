@@ -675,6 +675,9 @@ def scene_pipeline():
 
     pipeline = DetectionPipeline.__new__(DetectionPipeline)
     pipeline.camera_config = SimpleNamespace(camera_id="cam", scene_guard=SceneGuardConfig())
+    pipeline._capture_runtime_bound = True
+    pipeline._scene_guard_last_capture = None
+    pipeline._scene_guard_checked_capture = None
     pipeline._scene_guard_lock = threading.RLock()
     pipeline._scene_processing_lock = threading.RLock()
     pipeline._scene_guard_last_result = None
@@ -719,11 +722,12 @@ def test_pipeline_records_source_token_only_after_actual_mock_guard_processing()
     pipeline = scene_pipeline()
     pipeline.get_latest_frame_identity = Mock(side_effect=AssertionError("preview identity is not guard evidence"))
     assert not pipeline.get_managed_scene_guard_observation()["usable"]
-    frame = synthetic_frame()
+    frame = synthetic_frame(timestamp=time.monotonic())
     _, usable = pipeline._apply_scene_guard(frame.frame, frame, FrameDiagnostics(1, 10, "cam"))
     assert usable and pipeline._scene_guard.evaluate.call_count == 1
     observation = pipeline.get_managed_scene_guard_observation()
     assert observation["usable"] and observation["source_token"] == ("session", 1)
+    pipeline._capture_runtime_bound = False
     frame.identity.source_session_id = None
     pipeline._scene_guard_last_result = None
     pipeline._scene_guard_last_stream_key = None
@@ -737,7 +741,7 @@ def test_managed_observation_expires_and_does_not_change_legacy_usable_decision(
     from argus.core.diagnostics import FrameDiagnostics
 
     pipeline = scene_pipeline()
-    frame = synthetic_frame()
+    frame = synthetic_frame(timestamp=time.monotonic())
     pipeline._apply_scene_guard(frame.frame, frame, FrameDiagnostics(1, 10, "cam"))
     pipeline._managed_scene_evidence["observed_monotonic"] -= pipeline.camera_config.scene_guard.check_interval_seconds + 1
     assert pipeline._scene_guard_last_usable is True
@@ -750,7 +754,7 @@ def test_managed_raw_frame_tasks_reject_alignment_only_geometry_without_changing
 
     pipeline = scene_pipeline()
     pipeline.camera_config.scene_guard.allow_alignable = True
-    frame = synthetic_frame()
+    frame = synthetic_frame(timestamp=time.monotonic())
     pipeline._apply_scene_guard(frame.frame, frame, FrameDiagnostics(1, 10, "cam"))
     pipeline._scene_guard_last_result.state = SimpleNamespace(value=state)
     pipeline._scene_guard_last_result.raw_state = SimpleNamespace(value=raw)

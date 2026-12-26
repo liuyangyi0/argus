@@ -314,6 +314,55 @@ class PipelineStats:
             }
 
 
+@dataclass(frozen=True, slots=True)
+class _SceneCapture:
+    """A local capture position, independent of the consumer's frame count."""
+
+    token: tuple[str, int]
+    index: int
+    captured_at: float
+    source_index: int | None
+
+    @classmethod
+    def from_frame(
+        cls, frame: FrameData, now: float, ttl: float, previous: _SceneCapture | None,
+    ) -> _SceneCapture | None:
+        identity = frame.identity
+        if identity is None:
+            return None
+        session, epoch = identity.source_session_id, identity.source_epoch
+        index, source_index = identity.frame_index, identity.source_frame_index
+        captured = identity.capture_monotonic_ts
+        if (not isinstance(session, str) or not session or type(epoch) is not int or epoch < 1
+                or type(index) is not int or index < 0 or type(frame.frame_number) is not int
+                or index != frame.frame_number
+                or (source_index is not None and (type(source_index) is not int or source_index < 0))
+                or type(captured) not in (float, int) or type(frame.timestamp) not in (float, int)
+                or captured != frame.timestamp or not math.isfinite(captured)
+                or not 0 <= now - captured <= ttl):
+            return None
+        token = (session, epoch)
+        if previous is not None and session == previous.token[0]:
+            if epoch < previous.token[1]:
+                return None
+            if token == previous.token and (
+                index <= previous.index or captured <= previous.captured_at
+                or (source_index is not None and previous.source_index is not None
+                    and source_index <= previous.source_index)
+            ):
+                return None
+        return cls(token, index, captured, source_index)
+
+    def geometry_due(
+        self, checked: _SceneCapture | None, now: float, seconds: float, frames: int,
+    ) -> bool:
+        return (checked is None or self.token != checked.token
+                or now - checked.captured_at >= seconds
+                or self.index - checked.index >= frames
+                or (self.source_index is not None and checked.source_index is not None
+                    and self.source_index - checked.source_index >= frames))
+
+
 class DetectionPipeline:
     """Single-camera three-stage detection pipeline.
 
@@ -1260,6 +1309,8 @@ class DetectionPipeline:
         self._scene_guard_last_quick_shift_px: float | None = None
         self._scene_guard_last_reconnect_count: int | None = None
         self._scene_guard_last_stream_key: tuple | None = None
+        self._scene_guard_last_capture: _SceneCapture | None = None
+        self._scene_guard_checked_capture: _SceneCapture | None = None
         self._managed_scene_reference_metadata = {}
         self._managed_scene_evidence = None
         if not cfg.enabled:
@@ -1904,14 +1955,19 @@ class DetectionPipeline:
                     or metadata.get("model_artifact_hash_scheme") != RUNTIME_ARTIFACT_HASH_SCHEME):
                 return {**blocked, "reason_code": "SCENE_PROFILE_UNAPPROVED"}
             observed_at = evidence.get("observed_monotonic")
+            captured_at = evidence.get("capture_monotonic")
+            geometry_at = evidence.get("geometry_capture_monotonic")
             token = evidence.get("source_token")
-            if (type(observed_at) not in {int, float} or not math.isfinite(observed_at)
+            if (any(type(ts) not in (int, float) or not math.isfinite(ts)
+                    for ts in (observed_at, captured_at, geometry_at))
                     or not isinstance(token, tuple) or len(token) != 2
                     or not isinstance(token[0], str) or not token[0]
                     or type(token[1]) is not int or token[1] < 1):
                 return blocked
-            age = time.monotonic() - observed_at
-            if not 0 <= age <= config.check_interval_seconds:
+            now = time.monotonic()
+            # A quick sentinel may reuse geometry, but cannot renew its lease.
+            if not (geometry_at <= captured_at <= observed_at <= now
+                    and now - geometry_at <= config.check_interval_seconds):
                 return {**blocked, "reason_code": "SCENE_EVIDENCE_EXPIRED"}
             return {"enabled": True, "usable": True, "reference_available": True,
                     "profile_id": evidence["profile_id"], "source_token": token,
@@ -2128,15 +2184,12 @@ class DetectionPipeline:
         previous_usable = self._scene_guard_last_usable
 
         try:
-            check_now = time.monotonic()
             reconnect_count = getattr(getattr(self._camera, "state", None), "reconnect_count", None)
             reconnected = bool(
                 reconnect_count is not None
                 and self._scene_guard_last_reconnect_count is not None
                 and reconnect_count != self._scene_guard_last_reconnect_count
             )
-            if reconnect_count is not None:
-                self._scene_guard_last_reconnect_count = int(reconnect_count)
             identity = frame_data.identity
             stream_key = (
                 getattr(identity, "source_runtime", None),
@@ -2149,9 +2202,33 @@ class DetectionPipeline:
                 self._scene_guard_last_stream_key is not None
                 and stream_key != self._scene_guard_last_stream_key
             )
-            self._scene_guard_last_stream_key = stream_key
-
             with self._scene_guard_lock:
+                check_now = time.monotonic()
+                # Only a bound local capture view provides a managed clock.
+                # Standalone replay may run ahead of or behind this process.
+                capture = None
+                cfg = self.camera_config.scene_guard
+                if getattr(self, "_capture_runtime_bound", False):
+                    capture = _SceneCapture.from_frame(
+                        frame_data, check_now, cfg.check_interval_seconds,
+                        self._scene_guard_last_capture,
+                    )
+                    if capture is None:
+                        # Drop this observation before it can advance a recovery
+                        # streak, switch streams or overwrite the sequence cursor.
+                        self._managed_scene_evidence = None
+                        diag.scene_guard_state = "blocked"
+                        diag.stages.append(StageResult(
+                            stage_name="scene_guard",
+                            duration_ms=(time.monotonic() - started) * 1000,
+                            skipped=True, skip_reason="invalid_scene_capture",
+                            metadata={"checked": False, "usable": False},
+                        ))
+                        return frame, False
+                    self._scene_guard_last_capture = capture
+                if reconnect_count is not None:
+                    self._scene_guard_last_reconnect_count = int(reconnect_count)
+                self._scene_guard_last_stream_key = stream_key
                 previous = self._scene_guard_last_result
                 if reconnected or stream_changed:
                     # A capture reconnect or stream identity change may point
@@ -2181,6 +2258,10 @@ class DetectionPipeline:
                     or self._scene_guard_runtime_error is not None
                     or reconnected
                     or stream_changed
+                    or (capture is not None and capture.geometry_due(
+                        self._scene_guard_checked_capture, check_now,
+                        cfg.check_interval_seconds, cfg.check_interval_frames,
+                    ))
                     or check_now - self._scene_guard_last_check_monotonic
                     >= self.camera_config.scene_guard.check_interval_seconds
                     or self._frame_counter - self._scene_guard_last_check_frame
@@ -2233,6 +2314,7 @@ class DetectionPipeline:
                     self._scene_guard_last_result = result
                     self._scene_guard_last_check_frame = self._frame_counter
                     self._scene_guard_last_check_monotonic = check_now
+                    self._scene_guard_checked_capture = capture
                     self._scene_guard_runtime_error = None
                     aligned = None
                 else:
@@ -2243,16 +2325,16 @@ class DetectionPipeline:
                 self._scene_guard_last_quick_shift_px = quick_shift_px
                 policy_usable = self._scene_policy_usable(result, checked=checked)
                 self._scene_guard_last_usable = policy_usable
-                session = getattr(identity, "source_session_id", None)
-                epoch = getattr(identity, "source_epoch", 0)
+                geometry = self._scene_guard_checked_capture
                 self._managed_scene_evidence = {
-                    "source_token": (session, epoch), "profile_id": self._scene_guard_profile_id,
+                    "source_token": capture.token, "profile_id": self._scene_guard_profile_id,
                     "reference_sha256": self._scene_guard_reference_sha256,
                     "model_artifact_sha256": self._model_artifact_sha256,
                     "model_version_id": getattr(self, "_model_version_id", None),
                     "observed_monotonic": check_now,
-                } if (policy_usable and isinstance(session, str) and session
-                      and type(epoch) is int and epoch > 0
+                    "capture_monotonic": capture.captured_at,
+                    "geometry_capture_monotonic": geometry.captured_at,
+                } if (policy_usable and capture is not None and geometry is not None
                       and result.state.value == "stable" and result.raw_state.value == "stable") else None
 
         except Exception as exc:
