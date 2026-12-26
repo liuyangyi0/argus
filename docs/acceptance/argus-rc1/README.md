@@ -4,6 +4,7 @@
 
 | 需要回答的问题 | 入口 |
 |---|---|
+| 玻璃前实物有无漏检，提前告警与严格窗内命中有何差别 | [逐件复核和全帧离线验证](quality1.md) · [10 件静态](quality-static.csv) · [两轮 34 段快速](quality-fast.csv) · [原图与实际首报框](../../../.local-validation/quality1/static-review.html) |
 | 快速检测与 AI 分进程后，满载时能否稳定实时 | [PERF6 实机复测](perf6.md) · [9 次快速物品](pressure6.csv) · [18 次正常回放](normal6.csv) · [逐段命中与前后丢帧](passes6.csv) |
 | 加入可控 CPU 压力后，快速检测与慢通道能否反复保持稳定 | [PERF5 压力和取帧复验](perf5.md) · [12 轮快速物品](pressure5.csv) · [22 次正常回放](office5.csv) · [34 段首报](performance34.csv) |
 | 上一轮能否保持零丢帧、按期首报和误报不增加 | [PERF4 连续检测复验](continuity.md) · [6 轮逐段结果](continuity34.csv) |

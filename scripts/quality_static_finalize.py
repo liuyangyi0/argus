@@ -1,4 +1,4 @@
-"""Review person-sized notices in the paired offline traces, without reading labels."""
+"""Review person overlap and local background alignment, without reading labels."""
 from __future__ import annotations
 
 import argparse
@@ -6,10 +6,15 @@ import json
 from contextlib import ExitStack
 from pathlib import Path
 
+import cv2
+import numpy as np
+
 if __package__:
+    from .quality_static_confirm import Camera
     from .quality_static_people import WEIGHTS, digest
     from .quality_static_score import _box, _iou
 else:
+    from quality_static_confirm import Camera
     from quality_static_people import WEIGHTS, digest
     from quality_static_score import _box, _iou
 
@@ -62,7 +67,40 @@ def person_overlap(box, people):
     return None
 
 
-def apply(source, request, response, destination):
+def local_background(camera, i, box):
+    """Check for residual parallax only after a measured change of camera pose."""
+    if i != camera.index:
+        camera._register(camera._read(i))
+        camera.index = i
+    if camera.transform == "identity":
+        return {}
+    x, y, r, b = box
+    dx, dy = map(round, camera.shift)
+    # Bound the residual search to 0.5% of image height around the measured shift.
+    h, w = camera.origin.shape[:2]
+    radius = round(h * .005)
+    left, top = max(0, x - dx - radius), max(0, y - dy - radius)
+    right, bottom = min(w, r - dx + radius), min(h, b - dy + radius)
+    if right - left < r - x or bottom - top < b - y:
+        return {}
+    target = camera.frame[y:b, x:r]
+    search = camera.origin[top:bottom, left:right]
+    if cv2.cvtColor(target, cv2.COLOR_BGR2GRAY).std() < 10:
+        return {}
+    scores = cv2.matchTemplate(search, target, cv2.TM_CCOEFF_NORMED)
+    _, corr, _, (u, v) = cv2.minMaxLoc(scores)
+    before = search[v:v + b - y, u:u + r - x]
+    delta = cv2.absdiff(before, target).max(axis=2)
+    median = float(np.median(delta))
+    changed = float((delta > 30).mean())
+    # Check the whole footprint as well as correlation. A new coloured item
+    # against a sharp shelf edge can otherwise inherit the edge's high score.
+    same = corr >= .90 and median <= 10 and changed <= .05
+    return dict(local_shift=[x - left - u, y - top - v], correlation=corr,
+                median_error=median, changed=changed, matches_reference=same)
+
+
+def apply(source, request, response, destination, video=None):
     meta = _read(source)
     req = json.loads(request.read_bytes())
     res = json.loads(response.read_bytes())
@@ -78,9 +116,16 @@ def apply(source, request, response, destination):
             len(p) == 6 and _box(p[:4]) and .25 <= p[4] <= 1 and p[5] == 0 for p in people
         ):
             raise ValueError("invalid detector output")
+    if video is not None and digest(video) != meta["source"]:
+        raise ValueError("wrong local reference video")
     seen, blocked = set(), []
     destination.mkdir()
     with ExitStack() as stack:
+        camera = None
+        if video is not None and frames:
+            cap = cv2.VideoCapture(str(video), cv2.CAP_FFMPEG, [cv2.CAP_PROP_N_THREADS, 1])
+            stack.callback(cap.release)
+            camera = Camera(cap, meta["frames"])
         audit = stack.enter_context((destination / "notices.jsonl").open("x", encoding="utf8"))
         for name in VERSIONS:
             target = stack.enter_context((destination / (name + ".jsonl")).open("x", encoding="utf8"))
@@ -93,10 +138,14 @@ def apply(source, request, response, destination):
                         raise ValueError("missing notice frame")
                     seen.add(i)
                     overlap = person_overlap(row["box"], res["frames"][str(i)])
-                    row["alert"] = overlap is None
-                    check = dict(verdict="confirmed" if row["alert"] else "person", **(overlap or {}))
+                    local = local_background(camera, i, row["box"]) if camera else {}
+                    verdict = "person" if overlap else "confirmed"
+                    if not overlap and local.get("matches_reference"):
+                        verdict = "registered_background"
+                    row["alert"] = verdict == "confirmed"
+                    check = dict(verdict=verdict, **(overlap or {}), **local)
                     event = dict(i=i, version=name, row=row, check=check)
-                    if overlap:
+                    if not row["alert"]:
                         blocked.append(event)
                     audit.write(json.dumps(event, allow_nan=False) + "\n")
                 target.write(json.dumps(t, separators=(",", ":"), allow_nan=False) + "\n")
@@ -104,10 +153,10 @@ def apply(source, request, response, destination):
         raise ValueError("additional review frames")
     summary = dict(frames=meta["frames"], source=meta["source"], inputs=meta["outputs"],
                    verifier=digest(Path(__file__)), response=digest(response),
-                   reviewed_frames=len(seen), gpu=res["gpu"], blocked=blocked,
+                   reviewed_frames=len(seen), gpu=res["gpu"], blocked=blocked, local_check=video is not None,
                    outputs={p.name: digest(p) for p in destination.glob("*.jsonl")})
     (destination / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf8")
-    print(destination, len(seen), "frames reviewed,", len(blocked), "person-sized notices withheld")
+    print(destination, len(seen), "frames reviewed,", len(blocked), "notices withheld")
 
 
 if __name__ == "__main__":
@@ -119,5 +168,7 @@ if __name__ == "__main__":
         cmd.set_defaults(func=func)
         for parameter in parameters:
             cmd.add_argument(parameter, type=Path)
+        if func is apply:
+            cmd.add_argument("--video", type=Path)
     kwargs = vars(parser.parse_args())
     kwargs.pop("func")(**kwargs)

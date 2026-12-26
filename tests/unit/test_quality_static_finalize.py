@@ -1,9 +1,45 @@
 """Paired offline person review must never quietly accept incomplete checks."""
 import json
+from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
-from scripts.quality_static_finalize import WEIGHTS, VERSIONS, apply, digest, person_overlap, prepare
+from scripts.quality_static_finalize import (
+    VERSIONS,
+    WEIGHTS,
+    apply,
+    digest,
+    local_background,
+    person_overlap,
+    prepare,
+)
+
+
+def test_matching_existing_background_requires_measured_drift_and_similar_pixels():
+    rng = np.random.default_rng(270)
+    ref = rng.integers(0, 180, size=(1080, 128, 3), dtype=np.uint8)
+    current = np.roll(ref, -16, axis=1)
+    camera = SimpleNamespace(index=1, frame=current, origin=ref, shift=(-14, 2), transform="identity")
+    box = [20, 100, 84, 164]
+    assert not local_background(camera, 1, box)
+    camera.transform = "translation"
+    same = local_background(camera, 1, box)
+    assert same["matches_reference"] and same["local_shift"] == [-16, 0]
+    current[120:150, 40:70] = [0, 255, 20]
+    assert not local_background(camera, 1, box)["matches_reference"]
+    camera.frame = np.roll(ref, -16, axis=1) + 50
+    shifted = local_background(camera, 1, box)
+    assert shifted["correlation"] > .99 and not shifted["matches_reference"]
+    camera.frame.fill(120)
+    assert not local_background(camera, 1, box)
+
+
+def test_local_check_rejects_wrong_source_before_writing(tmp_path):
+    args = pair(tmp_path)
+    with pytest.raises(ValueError, match="local reference video"):
+        apply(*args, video=args[1])
+    assert not args[-1].exists()
 
 
 def test_nearby_or_smaller_item_and_weak_person_are_retained():
