@@ -54,6 +54,7 @@ def test_distinguishes_drop_skip_and_coalescing(logs):
 
 @pytest.mark.parametrize("field,value", [
     ("eof", False), ("complete", False), ("fast_elapsed", 0.02),
+    ("sampled", True), ("args", {"stride": 2}), ("args", {"stride": True}),
     ("backend", {"expected": "torch-cuda", "actual": "openvino"}),
     ("dropped", []), ("dropped", [1, 1]), ("dropped", [7]),
     ("peak_q", 3), ("cuda_views", 0), ("slow_replaced", 0), ("fast_alerts", 0),
@@ -95,12 +96,21 @@ def test_rejects_corrupt_trace(logs, change):
 
 @pytest.mark.parametrize("field,value", [
     ("fast_called", 1), ("pass_slow", "false"), ("q", True), ("ms", 1),
+    ("stages", {}), ("stages", {"motion": -1}), ("direct", True),
     ("start", float("nan")), ("end", float("inf")),
 ])
 def test_rejects_invalid_fast_fields(logs, field, value):
     write, _, fast, _, _ = logs
     fast[-1][field] = value
     with pytest.raises(ValueError):
+        audit(write())
+
+
+def test_rejects_fast_notification_without_detection(logs):
+    write, _, fast, _, _ = logs
+    fast[-1]["alerts"].clear()
+    fast[0]["alerts"] = [{"frame_number": 0, "detection_type": "projectile"}]
+    with pytest.raises(ValueError, match="without fast call"):
         audit(write())
 
 

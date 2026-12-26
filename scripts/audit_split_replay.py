@@ -70,6 +70,12 @@ def _audit(folder: Path, timelines: dict[str, bytes]) -> dict[str, Any]:
     meta = json.loads((folder / "result.json").read_bytes())
     _require(isinstance(meta, dict), "invalid replay metadata")
     _require(meta["complete"] is True and meta["eof"] is True, "incomplete replay")
+    # Early split runners omitted 'sampled' but recorded the source stride.
+    args = meta.get("args", {})
+    _require(isinstance(args, dict), "invalid replay arguments")
+    stride = args.get("stride", 1)
+    _require(meta.get("sampled", False) is False and type(stride) is int and stride == 1,
+             "sampled replay")
     for key in ("video_sha256", "model_sha256"):
         digest = meta[key]
         _require(
@@ -128,6 +134,18 @@ def _audit(folder: Path, timelines: dict[str, bytes]) -> dict[str, Any]:
             type(row["fast_called"]) is bool and type(row["pass_slow"]) is bool,
             f"invalid fast routing at {i}",
         )
+        _require(row["fast_called"] or not row["alerts"], f"alert without fast call at {i}")
+        if "stages" in row:
+            stages = row["stages"]
+            _require(isinstance(stages, dict) and row["fast_called"] == ("motion" in stages)
+                     and (not row["fast_called"] or
+                          (_number(stages["motion"]) and stages["motion"] >= 0)),
+                     f"fast stage mismatch at {i}")
+        if "direct" in row:
+            direct = row["direct"]
+            _require(type(direct) is bool and not (direct and row["pass_slow"])
+                     and (not row["fast_called"] or direct or row["pass_slow"]),
+                     f"conflicting fast routing at {i}")
         if "decode_start" in row or "decoded" in row:
             _require(
                 _number(row.get("decode_start")) and _number(row.get("decoded"))

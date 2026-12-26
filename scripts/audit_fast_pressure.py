@@ -74,6 +74,13 @@ def audit(folder: Path, *, fps: float = 60) -> dict:
     meta = json.loads((folder / "result.json").read_bytes())
     _check(meta["complete"] is True and meta["eof"] is True and meta["sampled"] is False,
            "partial replay")
+    args = meta.get("args", {})
+    _check(isinstance(args, dict), "invalid replay arguments")
+    stride = args.get("stride", 1)
+    _check(type(stride) is int and stride == 1, "sampled input")
+    for key in ("input_frames", "fast_frames", "fast_called", "fast_alerts",
+                "cuda_calls", "cuda_views"):
+        _check(type(meta[key]) is int and meta[key] >= 0, f"invalid count: {key}")
     identity = {key: meta[key] for key in ("video_sha256", "office_sha256", "model_sha256")}
     _check(all(re.fullmatch(r"[0-9a-fA-F]{64}", v) for v in identity.values()),
            "invalid replay or model identity")
@@ -121,13 +128,17 @@ def audit(folder: Path, *, fps: float = 60) -> dict:
             f"invalid timing at {i}",
         )
         _check(type(r["q"]) is int and 0 <= r["q"] <= meta["peak_q"], f"queue overflow at {i}")
-        _check(
-            type(r["fast_called"]) is bool
-            and (not r["fast_called"] or "recover" in r["stages"]),
-            f"missing recovery at {i}",
-        )
-        _check(all(a["frame_number"] == i and a["detection_type"] == "projectile"
-                   for a in r["alerts"]), f"incorrect alert attribution at {i}")
+        stages, called = r["stages"], r["fast_called"]
+        _check(type(called) is bool and isinstance(stages, dict)
+               and called == ("motion" in stages) == ("recover" in stages),
+               f"inconsistent fast stages at {i}")
+        if called:
+            _check(all(_finite(stages[k]) and stages[k] >= 0 for k in ("motion", "recover")),
+                   f"invalid fast duration at {i}")
+        _check(isinstance(r["alerts"], list) and (called or not r["alerts"])
+               and all(type(a["frame_number"]) is int and a["frame_number"] == i
+                       and a["detection_type"] == "projectile" for a in r["alerts"]),
+               f"incorrect alert attribution at {i}")
         calls += r["fast_called"]
         notifications += len(r["alerts"])
         # Partition ready-to-start time. Never double-count overlapping
@@ -141,7 +152,7 @@ def audit(folder: Path, *, fps: float = 60) -> dict:
         last = end
 
     _check(next(stream, None) is None and last == meta["fast_elapsed"] > 0
-           and n - len(lost) == meta["fast_frames"] and calls == meta["fast_called"]
+           and n - len(lost) == meta["fast_frames"] and calls == meta["fast_called"] > 0
            and notifications == meta["fast_alerts"], "inconsistent fast totals")
     prior = 0.0
     gpu_times, gaps = [], []
@@ -163,6 +174,7 @@ def audit(folder: Path, *, fps: float = 60) -> dict:
         "inputs": n,
         "processed": n - len(lost),
         "fast_calls": calls,
+        "guard_skipped": n - len(lost) - calls,
         "notifications": notifications,
         "loss_count": len(lost),
         "loss_pct": round(100 * len(lost) / n, 4),
